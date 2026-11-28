@@ -1,0 +1,5 @@
+{
+  "strategy_id": "S_markov_switching_qqq_crash_timing_tv2",
+  "required": ["prices"],
+  "optional": []
+}

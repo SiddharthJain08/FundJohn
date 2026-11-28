@@ -58,6 +58,9 @@ _IMPL_MAP = {
         'S_HV20_iv_dispersion_reversion': ('strategies.implementations.shv20_iv_dispersion_reversion', 'IVDispersionReversion'),
     'S1_event_driven_new_news':       ('strategies.implementations.s1_event_driven_new_news',       'EventDrivenNewNews'),
     'S_markov_frontier_regimes':      ('strategies.implementations.S_markov_frontier_regimes',      'MarkovFrontierRegimes'),
+    'S_markov_switching_qqq_crash_timing': ('strategies.implementations.S_markov_switching_qqq_crash_timing', 'MarkovSwitchingQqqCrashTiming'),
+    # Zajac & Dyrek 2026: 2-state Markov-switching-variance fit (constant mean, expanding-then-capped window), posterior-blended-variance half-Kelly sizing on QQQ, continuous shrink + FLAT only above 0.75 (variant 2 of 2)
+    'S_markov_switching_qqq_crash_timing_tv2': ('strategies.implementations.S_markov_switching_qqq_crash_timing_tv2', 'MarkovSwitchingQqqCrashTimingTv2'),
     'S_regime_specialist_vol':        ('strategies.implementations.S_regime_specialist_vol',        'RegimeSpecialistVol'),
     'S_epistemic_rank_gate':          ('strategies.implementations.S_epistemic_rank_gate',          'EpistemicRankGate'),
     'S_price_path_convexity':         ('strategies.implementations.S_price_path_convexity',         'PricePathConvexity'),
@@ -518,6 +521,10 @@ _IMPL_MAP = {
     'S_nco_schur_bridge_minvar': ('strategies.implementations.S_nco_schur_bridge_minvar', 'NcoSchurBridgeMinVar'),
     # Melchor Alaiz 2026: fixed-delta constant-correlation shrinkage, long-only global min-variance (variant 1 of 2)
     'S_covariance_shrinkage_minvar': ('strategies.implementations.S_covariance_shrinkage_minvar', 'CovarianceShrinkageMinVar'),
+    # Chen 2026: long-only min-variance re-solved under an explicit effective-breadth floor (N_eff >= 25% of universe), calibrated by bisecting a ridge-shrinkage intensity instead of a Wasserstein penalty (variant 1 of 2)
+    'S_wasserstein_breadth_minvar': ('strategies.implementations.S_wasserstein_breadth_minvar', 'WassersteinBreadthMinVar'),
+    # Chen 2026: long-only min-variance re-solved under an explicit effective-breadth floor (N_eff >= 1.25x the correlation matrix's participation ratio), enforced by power-tempering the min-variance solution; monthly rebalance, stress-regime-only (variant 2 of 2)
+    'S_wasserstein_breadth_minvar_tv2': ('strategies.implementations.S_wasserstein_breadth_minvar_tv2', 'WassersteinBreadthMinVarTv2'),
     # quantt.co.uk 2026: ADF (p<0.05) + Hurst<0.5 (R/S on returns) + finite OU half-life (3-60d) triple test, zscore vs rolling log-mean sized to half-life (variant 1 of 2)
     'S_adf_hurst_half_life_mean_reversion': ('strategies.implementations.S_adf_hurst_half_life_mean_reversion', 'AdfHurstHalfLifeMeanReversion'),
     # Melchor Alaiz 2026 (hmaquant.substack.com): per-ticker dealer GEX sign (options_eod OI x gamma) gates momentum (GEX<0) vs mean-reversion (GEX>=0) on the daily close-to-close return

@@ -1,17 +1,35 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-11-25T00:34:43.035695+00:00",
+  "updated_at": "2026-11-28T20:36:35.020Z",
   "strategies": {
     "S_diversified_risk_perception_es_tv2": {
-      "state": "candidate",
-      "state_since": "2026-11-14T19:10:00Z",
+      "state": "live",
+      "state_since": "2026-11-28T19:49:28.698Z",
       "metadata": {
         "canonical_file": "S_diversified_risk_perception_es_tv2.py",
         "class": "DiversifiedRiskPerceptionEsTv2",
         "description": "Long the lowest log-sum-exp aggregated multi-model ES (DRP-ES) quintile, variant 2 (Liu, Liu & Shen 2026)",
-        "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
+        "universe_filter_ref": "src.strategies.universe_default:tier_liquid",
+        "eligible_regimes": [
+          "TRANSITIONING"
+        ]
       },
-      "history": [],
+      "history": [
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:49:28.698Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": null,
+            "eligible_regimes_after": [
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
+        }
+      ],
       "instrument_class": "equity"
     },
     "S_retail_dip_buy_lag_tv2": {
@@ -26,14 +44,13 @@
       "instrument_class": "equity"
     },
     "S_leadlag_cluster_minirocket_v2": {
-      "state": "candidate",
-      "state_since": "2026-11-23T05:00:19.252000+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:51:48.868Z",
       "metadata": {
         "canonical_file": "S_leadlag_cluster_minirocket_v2.py",
         "class": "LeadLagClusterMinirocketV2",
         "description": "Liquidity-prefiltered lead-lag clustering via MiniRocket-style features + KMeans, weekly refresh; LONG/SHORT followers on a multi-lag out-strength-centrality leader's prior return (variant 2 of source paper's ambiguous parameters).",
         "eligible_regimes": [
-          "TRANSITIONING",
           "CRISIS"
         ],
         "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
@@ -61,6 +78,23 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_weekly_cron",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:51:48.868Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "TRANSITIONING",
+              "CRISIS"
+            ],
+            "eligible_regimes_after": [
+              "CRISIS"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "equity"
@@ -2968,14 +3002,14 @@
       "instrument_class": "etp"
     },
     "S_btc_momentum": {
-      "state": "candidate",
-      "state_since": "2026-11-16T05:00:18.920326+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:47:24.280Z",
       "metadata": {
         "canonical_file": "S_btc_momentum.py",
         "class": "BtcMomentum",
         "description": "90-day momentum on spot BTC-USD; abs-momentum cash gate + 20% vol-target; reference crypto strategy.",
         "eligible_regimes": [
-          "HIGH_VOL"
+          "TRANSITIONING"
         ],
         "backtest_tickers": [
           "BTC-USD"
@@ -3025,6 +3059,22 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_weekly_cron",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:47:24.280Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "HIGH_VOL"
+            ],
+            "eligible_regimes_after": [
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "crypto"
@@ -3276,14 +3326,13 @@
       "instrument_class": "etp"
     },
     "S_ast_turn_of_the_month_in_equity_indexes": {
-      "state": "candidate",
-      "state_since": "2026-11-25T00:34:42.847357+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:47:02.114Z",
       "metadata": {
         "canonical_file": "S_ast_turn_of_the_month_in_equity_indexes.py",
         "class": "AstTurnOfTheMonthInEquityIndexes",
         "description": "Long SPY on the last trading day of each month; exit on the 3rd trading day of the new month (turn-of-month institutional flow anomaly).",
         "eligible_regimes": [
-          "LOW_VOL",
           "TRANSITIONING"
         ],
         "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
@@ -3314,100 +3363,26 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_shrink_marks_fix",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:47:02.114Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "LOW_VOL",
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_after": [
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "etp"
-    },
-    "S_ast_trend_following_effect_in_stocks": {
-      "state": "candidate",
-      "state_since": "2026-11-05T22:56:27.344071+00:00",
-      "metadata": {
-        "canonical_file": "S_ast_trend_following_effect_in_stocks.py",
-        "class": "AstTrendFollowingEffectInStocks",
-        "description": "Stocks hitting all-time-high closes exhibit momentum continuation; enter on ATH breakout and trail a 10-period ATR stop to ride the trend.",
-        "eligible_regimes": [
-          "LOW_VOL"
-        ],
-        "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
-      },
-      "history": [
-        {
-          "from_state": "candidate",
-          "to_state": "live",
-          "timestamp": "2026-07-13T20:51:56.749Z",
-          "actor": "system:sunday-auto-approval",
-          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
-          "metadata": {
-            "eligible_regimes_before": [
-              "HIGH_VOL",
-              "CRISIS"
-            ],
-            "eligible_regimes_after": [
-              "HIGH_VOL",
-              "CRISIS"
-            ],
-            "eligible_regimes_source": "gate_auto_qualifying"
-          }
-        },
-        {
-          "from_state": "live",
-          "to_state": "candidate",
-          "timestamp": "2026-08-15T18:59:39.829255+00:00",
-          "actor": "strategy_weights_engine",
-          "reason": "auto_demote_after_lifecycle_change",
-          "metadata": {}
-        },
-        {
-          "from_state": "candidate",
-          "to_state": "live",
-          "timestamp": "2026-08-22T22:27:22.963Z",
-          "actor": "system:sunday-auto-approval",
-          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
-          "metadata": {
-            "eligible_regimes_before": [
-              "HIGH_VOL",
-              "CRISIS"
-            ],
-            "eligible_regimes_after": [
-              "CRISIS"
-            ],
-            "eligible_regimes_source": "gate_auto_qualifying"
-          }
-        },
-        {
-          "from_state": "live",
-          "to_state": "candidate",
-          "timestamp": "2026-09-28T04:00:31.898577+00:00",
-          "actor": "strategy_weights_engine",
-          "reason": "auto_demote_after_weekly_cron",
-          "metadata": {}
-        },
-        {
-          "from_state": "candidate",
-          "to_state": "live",
-          "timestamp": "2026-10-03T19:58:53.201Z",
-          "actor": "system:sunday-auto-approval",
-          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
-          "metadata": {
-            "eligible_regimes_before": [
-              "CRISIS"
-            ],
-            "eligible_regimes_after": [
-              "LOW_VOL"
-            ],
-            "eligible_regimes_source": "gate_auto_qualifying"
-          }
-        },
-        {
-          "from_state": "live",
-          "to_state": "candidate",
-          "timestamp": "2026-11-05T22:56:27.344071+00:00",
-          "actor": "strategy_weights_engine",
-          "reason": "auto_demote_after_weekly_cron",
-          "metadata": {}
-        }
-      ],
-      "instrument_class": "equity"
     },
     "oxf_adaptive_ma": {
       "state": "deprecated",
@@ -3926,73 +3901,6 @@
           "timestamp": "2026-06-30T16:13:17.759Z",
           "actor": "manual:botjohn-f2",
           "reason": "W4 F2 sub-floor sign-off (operator 2026-06-30): backtest Sharpe +0.030 below 0.5 floor, no live track record",
-          "metadata": {}
-        }
-      ],
-      "instrument_class": "etp"
-    },
-    "S_wti_brent_spread_mean_reversion": {
-      "state": "candidate",
-      "state_since": "2026-11-05T22:56:27.375559+00:00",
-      "metadata": {
-        "canonical_file": "S_wti_brent_spread_mean_reversion.py",
-        "class": "WtiBrentSpreadMeanReversion",
-        "description": "Fade USO/BNO spread deviations from their 20-day SMA; exit on reversion to fair value.",
-        "eligible_regimes": [
-          "CRISIS"
-        ],
-        "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
-      },
-      "history": [
-        {
-          "from_state": "candidate",
-          "to_state": "live",
-          "timestamp": "2026-07-13T12:52:59.127Z",
-          "actor": "system:sunday-auto-approval",
-          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
-          "metadata": {
-            "eligible_regimes_before": [
-              "LOW_VOL",
-              "TRANSITIONING",
-              "HIGH_VOL",
-              "CRISIS"
-            ],
-            "eligible_regimes_after": [
-              "CRISIS"
-            ],
-            "eligible_regimes_source": "gate_auto_qualifying"
-          }
-        },
-        {
-          "from_state": "live",
-          "to_state": "candidate",
-          "timestamp": "2026-09-28T04:00:31.933943+00:00",
-          "actor": "strategy_weights_engine",
-          "reason": "auto_demote_after_weekly_cron",
-          "metadata": {}
-        },
-        {
-          "from_state": "candidate",
-          "to_state": "live",
-          "timestamp": "2026-10-03T20:01:23.062Z",
-          "actor": "system:sunday-auto-approval",
-          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
-          "metadata": {
-            "eligible_regimes_before": [
-              "CRISIS"
-            ],
-            "eligible_regimes_after": [
-              "CRISIS"
-            ],
-            "eligible_regimes_source": "gate_auto_qualifying"
-          }
-        },
-        {
-          "from_state": "live",
-          "to_state": "candidate",
-          "timestamp": "2026-11-05T22:56:27.375559+00:00",
-          "actor": "strategy_weights_engine",
-          "reason": "auto_demote_after_weekly_cron",
           "metadata": {}
         }
       ],
@@ -4848,8 +4756,8 @@
       "instrument_class": "equity"
     },
     "S_volume_shock_overnight_drift": {
-      "state": "candidate",
-      "state_since": "2026-11-25T00:34:42.908976+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:54:41.352Z",
       "metadata": {
         "canonical_file": "S_volume_shock_overnight_drift.py",
         "class": "VolumeShockOvernightDrift",
@@ -4857,6 +4765,7 @@
         "origin": "manual_research_2026_07_12",
         "spec_doc": "docs/superpowers/specs/2026-07-12-manual-research-run-design.md",
         "eligible_regimes": [
+          "HIGH_VOL",
           "CRISIS"
         ],
         "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
@@ -4909,6 +4818,23 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_shrink_marks_fix",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:54:41.352Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "CRISIS"
+            ],
+            "eligible_regimes_after": [
+              "HIGH_VOL",
+              "CRISIS"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "equity"
@@ -5684,17 +5610,14 @@
       "instrument_class": "etp"
     },
     "S_intraday_first_half_hour_momentum_etf": {
-      "state": "candidate",
-      "state_since": "2026-11-23T05:00:19.305137+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:51:25.235Z",
       "metadata": {
         "canonical_file": "S_intraday_first_half_hour_momentum_etf.py",
         "class": "S_intraday_first_half_hour_momentum_etf",
         "description": "The first 30-minute return of SPY/QQQ predicts the last 30-minute return of the same session, generating a positive-expectation intraday trend signal that survives extension of the original sample.",
         "eligible_regimes": [
-          "LOW_VOL",
-          "TRANSITIONING",
-          "HIGH_VOL",
-          "CRISIS"
+          "LOW_VOL"
         ],
         "universe_filter_ref": "src.strategies.universe_default:tier_liquid",
         "universe_filter_source": "fused_approval_default"
@@ -5764,6 +5687,25 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_weekly_cron",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:51:25.235Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "LOW_VOL",
+              "TRANSITIONING",
+              "HIGH_VOL",
+              "CRISIS"
+            ],
+            "eligible_regimes_after": [
+              "LOW_VOL"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "equity"
@@ -6098,89 +6040,15 @@
       ],
       "instrument_class": "etp"
     },
-    "S_btc_kelly_powerlaw_vol_decay": {
-      "state": "candidate",
-      "state_since": "2026-11-02T05:00:28.066344+00:00",
-      "metadata": {
-        "canonical_file": "S_btc_kelly_powerlaw_vol_decay.py",
-        "class": "BtcKellyPowerlawVolDecay",
-        "description": "Power-law growth + vol-decay exponent (gamma~1/2) imply a near time-invariant Kelly-optimal BTC-USD allocation fraction (interpretation variant 2 of 2: 9yr vol window, weekly sampling, ledger-inception age origin, 0.15 portfolio cap).",
-        "backtest_results": {
-          "run_date": "2026-09-26",
-          "regime_partition": {
-            "LOW_VOL": {
-              "trade_count": 0,
-              "sharpe": 0,
-              "avg_r_multiple": 0,
-              "win_rate": 0
-            },
-            "TRANSITIONING": {
-              "trade_count": 1,
-              "sharpe": 0,
-              "avg_r_multiple": -10.59,
-              "win_rate": 0
-            },
-            "HIGH_VOL": {
-              "trade_count": 0,
-              "sharpe": 0,
-              "avg_r_multiple": 0,
-              "win_rate": 0
-            },
-            "CRISIS": {
-              "trade_count": 0,
-              "sharpe": 0,
-              "avg_r_multiple": 0,
-              "win_rate": 0
-            }
-          },
-          "eligible_regimes_proposed": [],
-          "gate_result": "requires_regime_qualification",
-          "failure_reason": "Structural constant-fraction sizing rule (not a market-timing signal, per source paper) is active continuously once min_lookback is satisfied -- a binary active/inactive backtest harness records only 1 enter/exit transition over 2016-2026, below min_trade_count=20. eligible_regimes set manually per source-paper literature support (regime_applicability unspecified in spec -> applied across all 4 canonical regimes, matching the class's active_in_regimes)."
-        },
-        "eligible_regimes": [
-          "LOW_VOL"
-        ],
-        "backtest_tickers": [
-          "BTC-USD"
-        ]
-      },
-      "history": [
-        {
-          "from_state": "candidate",
-          "to_state": "live",
-          "timestamp": "2026-09-26T19:04:34.945Z",
-          "actor": "system:sunday-auto-approval",
-          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
-          "metadata": {
-            "eligible_regimes_before": [
-              "LOW_VOL"
-            ],
-            "eligible_regimes_after": [
-              "LOW_VOL"
-            ],
-            "eligible_regimes_source": "gate_auto_qualifying"
-          }
-        },
-        {
-          "from_state": "live",
-          "to_state": "candidate",
-          "timestamp": "2026-11-02T05:00:28.066344+00:00",
-          "actor": "strategy_weights_engine",
-          "reason": "auto_demote_after_weekly_cron",
-          "metadata": {}
-        }
-      ],
-      "instrument_class": "crypto"
-    },
     "S_covariance_shrinkage_minvar": {
-      "state": "candidate",
-      "state_since": "2026-11-16T05:00:18.975347+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:47:46.593Z",
       "metadata": {
         "canonical_file": "S_covariance_shrinkage_minvar.py",
         "class": "CovarianceShrinkageMinVar",
         "description": "Shrinks the sample covariance 40% toward a constant-correlation target and solves for long-only global minimum-variance weights (interpretation variant 1 of 2: fixed delta=0.40 taken literally from the paper, constant-correlation target matrix, simple returns, no clustering/blending overlay).",
         "eligible_regimes": [
-          "CRISIS"
+          "HIGH_VOL"
         ],
         "universe_filter_ref": "src.strategies.universe_default:sp500"
       },
@@ -6208,6 +6076,22 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_weekly_cron",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:47:46.593Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "CRISIS"
+            ],
+            "eligible_regimes_after": [
+              "HIGH_VOL"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "equity"
@@ -6249,52 +6133,6 @@
         }
       ],
       "instrument_class": "equity"
-    },
-    "S_crypto_time_series_momentum": {
-      "state": "candidate",
-      "state_since": "2026-11-05T22:56:27.406086+00:00",
-      "metadata": {
-        "canonical_file": "S_crypto_time_series_momentum.py",
-        "class": "CryptoTimeSeriesMomentum",
-        "description": "Sign of trailing 1-month return on BTC-USD/ETH-USD: LONG when positive, FLAT otherwise. Weekly (Friday) rebalance, inverse-vol weighted sizing (Liu & Tsyvinski 2020).",
-        "eligible_regimes": [
-          "LOW_VOL",
-          "TRANSITIONING"
-        ],
-        "backtest_tickers": [
-          "BTC-USD",
-          "ETH-USD"
-        ]
-      },
-      "history": [
-        {
-          "from_state": "candidate",
-          "to_state": "live",
-          "timestamp": "2026-10-03T19:59:14.253Z",
-          "actor": "system:sunday-auto-approval",
-          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
-          "metadata": {
-            "eligible_regimes_before": [
-              "LOW_VOL",
-              "TRANSITIONING"
-            ],
-            "eligible_regimes_after": [
-              "LOW_VOL",
-              "TRANSITIONING"
-            ],
-            "eligible_regimes_source": "gate_auto_qualifying"
-          }
-        },
-        {
-          "from_state": "live",
-          "to_state": "candidate",
-          "timestamp": "2026-11-05T22:56:27.406086+00:00",
-          "actor": "strategy_weights_engine",
-          "reason": "auto_demote_after_weekly_cron",
-          "metadata": {}
-        }
-      ],
-      "instrument_class": "crypto"
     },
     "S_window_dress_loser_reversal": {
       "state": "live",
@@ -6603,8 +6441,8 @@
       "instrument_class": "equity"
     },
     "S_oas_extended_covariance_shrinkage": {
-      "state": "candidate",
-      "state_since": "2026-11-25T00:34:42.975585+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:53:40.298Z",
       "metadata": {
         "canonical_file": "S_oas_extended_covariance_shrinkage.py",
         "backtest_universe_cap": "tier_liquid",
@@ -6637,6 +6475,24 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_shrink_marks_fix",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:53:40.298Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "HIGH_VOL",
+              "CRISIS"
+            ],
+            "eligible_regimes_after": [
+              "HIGH_VOL",
+              "CRISIS"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "equity"
@@ -6811,15 +6667,14 @@
       "instrument_class": "etp"
     },
     "S_stock_bond_corr_crash_warning": {
-      "state": "candidate",
-      "state_since": "2026-11-25T00:34:43.018797+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:54:02.360Z",
       "metadata": {
         "canonical_file": "S_stock_bond_corr_crash_warning.py",
         "class": "StockBondCorrCrashWarning",
         "description": "Rising 60-day stock-bond return correlation signals that Treasuries are likely to fail as an equity-selloff hedge, warranting a shift out of equity risk before the drawdown.",
         "eligible_regimes": [
-          "HIGH_VOL",
-          "CRISIS"
+          "HIGH_VOL"
         ],
         "universe_filter_ref": "src.strategies.universe_default:tier_liquid",
         "universe_filter_source": "fused_approval_default"
@@ -6890,6 +6745,23 @@
           "actor": "strategy_weights_engine",
           "reason": "auto_demote_after_shrink_marks_fix",
           "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:54:02.360Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "HIGH_VOL",
+              "CRISIS"
+            ],
+            "eligible_regimes_after": [
+              "HIGH_VOL"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
       ],
       "instrument_class": "equity"
@@ -7031,17 +6903,6 @@
       ],
       "instrument_class": "etp"
     },
-    "S_characteristics_lasso_pricing_tv2": {
-      "state": "candidate",
-      "state_since": "2026-11-07T00:00:00.000Z",
-      "metadata": {
-        "canonical_file": "S_characteristics_lasso_pricing_tv2.py",
-        "class": "CharacteristicsLassoPricingTv2",
-        "description": "S-LASSO variant 2: Lasso group-selection then OLS refit on surviving characteristics (1m reversal, 12-1 momentum, size, earnings yield, profitability, leverage, size^3, vol-size and momentum-leverage interactions); long top decile / short bottom decile, quarterly refit, rank-based confidence tiers"
-      },
-      "history": [],
-      "instrument_class": "equity"
-    },
     "S_retail_scale_multimarket_trend_tv2": {
       "state": "live",
       "state_since": "2026-11-07T20:01:14.918Z",
@@ -7104,82 +6965,6 @@
       ],
       "instrument_class": "equity"
     },
-    "S_index_trend_filtered_orb": {
-      "state": "candidate",
-      "state_since": "2026-11-07T20:22:35.883685+00:00",
-      "metadata": {
-        "canonical_file": "S_index_trend_filtered_orb.py",
-        "class": "IndexTrendFilteredORB",
-        "description": "9:30 opening-range breakout on SPY/QQQ/IWM, taken long-only and only when price is above its 50-day SMA; the source paper found no edge in breakout shorts or counter-trend longs.",
-        "universe_filter_ref": "src.strategies.universe_default:tier_liquid",
-        "universe_filter_source": "fused_approval_default"
-      },
-      "history": [
-        {
-          "from_state": null,
-          "to_state": "staging",
-          "timestamp": "2026-10-31T18:50:49.235Z",
-          "actor": "saturday_brain_finisher",
-          "reason": "Tier-B from finisher: data fetchable, awaiting operator approval",
-          "metadata": {
-            "decision": {
-              "tier": "B",
-              "reasons": [
-                "intraday_features: reachable but not backfilled (providers alpaca)",
-                "prices: backfilled (2016-01-04→2026-10-28, providers polygon/alpaca/yahoo/alpha_vantage)"
-              ],
-              "missing_columns": [
-                "intraday_features"
-              ],
-              "provider_route": [
-                {
-                  "provider": "alpaca",
-                  "column": "intraday_features",
-                  "gap_from": "2026-02-21",
-                  "gap_to": "2026-10-31"
-                }
-              ]
-            },
-            "candidate_id": "646b4f7d-281e-45a2-b958-25755395b1d6"
-          }
-        },
-        {
-          "from_state": "staging",
-          "to_state": "candidate",
-          "timestamp": "2026-11-07T20:18:13.285469+00:00",
-          "actor": "auto_backtest",
-          "reason": "Auto-backtest: Sharpe -3.77, DD 11.7%, trades 147",
-          "metadata": {}
-        }
-      ],
-      "instrument_class": "etp"
-    },
-    "S_eigenportfolio_collision_penalty": {
-      "state": "candidate",
-      "state_since": "2026-11-07T19:37:14.024125+00:00",
-      "metadata": {
-        "canonical_file": "S_eigenportfolio_collision_penalty.py",
-        "class": "EigenportfolioCollisionPenalty",
-        "description": "Cross-asset ETF momentum tilt penalized by projection onto the panel's leading eigenportfolio (crowded common-return mode); weekly rebalance.",
-        "eligible_regimes": [
-          "CRISIS"
-        ]
-      },
-      "history": [],
-      "instrument_class": "etp"
-    },
-    "S_eigenportfolio_collision_penalty_tv2": {
-      "state": "candidate",
-      "state_since": "2026-11-07T19:30:00.000000+00:00",
-      "metadata": {
-        "canonical_file": "S_eigenportfolio_collision_penalty_tv2.py",
-        "class": "EigenportfolioCollisionPenaltyTv2",
-        "description": "Cross-asset ETF short-term-reversal book, tolled per-asset by loading on the panel's leading eigenportfolio (crowded common-return mode); weekly rebalance.",
-        "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
-      },
-      "history": [],
-      "instrument_class": "etp"
-    },
     "S_mpc_score_rebalanced_equity_tv2": {
       "state": "live",
       "state_since": "2026-11-14T21:07:20.350Z",
@@ -7216,21 +7001,6 @@
       ],
       "instrument_class": "equity"
     },
-    "S_br_quality_value_sma_crossover_tv2": {
-      "state": "candidate",
-      "state_since": "2026-11-07T19:45:00.000000+00:00",
-      "metadata": {
-        "canonical_file": "S_br_quality_value_sma_crossover_tv2.py",
-        "class": "BrQualityValueSmaCrossoverTv2",
-        "description": "Above-median quality/value z-score screen (P/E, ROE, Net Margin, assets/liabilities solvency proxy, income-implied P/BV) gates a continuously-held SMA(9)/SMA(46) state test, monthly rebalance. do Nascimento de Freitas et al. 2026, variant 2 of 2.",
-        "eligible_regimes": [
-          "LOW_VOL",
-          "TRANSITIONING"
-        ]
-      },
-      "history": [],
-      "instrument_class": "equity"
-    },
     "S_garch_copula_cvar_scenario": {
       "state": "live",
       "state_since": "2026-11-14T21:06:24.632Z",
@@ -7264,14 +7034,32 @@
       "instrument_class": "etp"
     },
     "S_garch_copula_cvar_scenario_tv2": {
-      "state": "candidate",
-      "state_since": "2026-11-14T00:00:00Z",
+      "state": "live",
+      "state_since": "2026-11-28T19:50:24.493Z",
       "metadata": {
         "canonical_file": "S_garch_copula_cvar_scenario_tv2.py",
         "class": "GarchCopulaCvarScenarioTv2",
-        "description": "LONG-only tangency mean-variance allocation across 30 equity-sector/factor ETFs from AR(1)-GARCH + Student-t copula return scenarios, turnover-budget capped monthly rebalance (Mensah et al. 2026, variant 2/2)."
+        "description": "LONG-only tangency mean-variance allocation across 30 equity-sector/factor ETFs from AR(1)-GARCH + Student-t copula return scenarios, turnover-budget capped monthly rebalance (Mensah et al. 2026, variant 2/2).",
+        "eligible_regimes": [
+          "TRANSITIONING"
+        ]
       },
-      "history": [],
+      "history": [
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:50:24.493Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": null,
+            "eligible_regimes_after": [
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
+        }
+      ],
       "instrument_class": "etp"
     },
     "S_adaptive_hedge_ratio_ensemble": {
@@ -7346,15 +7134,35 @@
       "instrument_class": "equity"
     },
     "S_momentum_lowvol_interaction_tv2": {
-      "state": "candidate",
-      "state_since": "2026-11-14T21:00:00Z",
+      "state": "live",
+      "state_since": "2026-11-28T19:52:36.792Z",
       "metadata": {
         "canonical_file": "S_momentum_lowvol_interaction_tv2.py",
         "class": "MomentumLowVolInteractionTv2",
         "description": "Smooth (product-of-ranks) momentum x low-vol rank interaction, LONG top decile, equal-weighted, rolling 21-trading-day rebalance (variant 2 of 2) — Wang, Rachev & Fabozzi (2026).",
-        "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
+        "universe_filter_ref": "src.strategies.universe_default:tier_liquid",
+        "eligible_regimes": [
+          "TRANSITIONING",
+          "HIGH_VOL"
+        ]
       },
-      "history": [],
+      "history": [
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:52:36.792Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": null,
+            "eligible_regimes_after": [
+              "TRANSITIONING",
+              "HIGH_VOL"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
+        }
+      ],
       "instrument_class": "equity"
     },
     "S_five_min_orb_sp500": {
@@ -7412,13 +7220,74 @@
       "instrument_class": "etp"
     },
     "S_cvar_minvar_etf_diversification_tv2": {
-      "state": "candidate",
-      "state_since": "2026-11-21T00:00:00+00:00",
+      "state": "live",
+      "state_since": "2026-11-28T19:48:22.207Z",
       "metadata": {
         "canonical_file": "S_cvar_minvar_etf_diversification_tv2.py",
         "class": "CvarMinVarEtfDiversificationTv2",
         "description": "LONG-only minimum-EVaR (historical-CVaR) monthly allocation across 30 equity-bond ETFs from the raw empirical historical-return loss distribution; active only in HIGH_VOL/CRISIS regimes (Afroz et al. 2026, variant 2/2).",
-        "universe_filter_ref": "src.strategies.universe_default:tier_liquid"
+        "universe_filter_ref": "src.strategies.universe_default:tier_liquid",
+        "eligible_regimes": [
+          "TRANSITIONING"
+        ]
+      },
+      "history": [
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-11-28T19:48:22.207Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": null,
+            "eligible_regimes_after": [
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
+        }
+      ],
+      "instrument_class": "etp"
+    },
+    "S_wasserstein_breadth_minvar_tv2": {
+      "state": "candidate",
+      "state_since": "2026-11-28T00:00:00+00:00",
+      "metadata": {
+        "canonical_file": "S_wasserstein_breadth_minvar_tv2.py",
+        "class": "WassersteinBreadthMinVarTv2",
+        "description": "Long-only minimum-variance portfolio re-solved under an explicit effective-breadth floor (N_eff >= 1.25x the correlation matrix's participation ratio), enforced by power-tempering the min-variance solution instead of covariance shrinkage (interpretation variant 2 of 2: correlation-structure-derived breadth target, weight-tempering mechanism, monthly rebalance, TRANSITIONING/HIGH_VOL/CRISIS only)."
+      },
+      "history": [],
+      "instrument_class": "equity"
+    },
+    "S_markov_switching_qqq_crash_timing": {
+      "state": "candidate",
+      "state_since": "2026-11-28T19:47:01.446680+00:00",
+      "metadata": {
+        "canonical_file": "S_markov_switching_qqq_crash_timing.py",
+        "class": "MarkovSwitchingQqqCrashTiming",
+        "description": "Weekly 2-state Markov-switching fit (constant mean, switching variance) on QQQ daily log returns; FLAT when posterior P(crash regime) > 0.5, else LONG at a half-Kelly size from the calm regime's own mean/variance. Interpretation variant 1 of 2: rolling (not expanding-from-1990) estimation window, 0.50 posterior threshold, mu/sigma^2 half-Kelly formula.",
+        "backtest_tickers": [
+          "QQQ"
+        ],
+        "eligible_regimes": [
+          "LOW_VOL",
+          "TRANSITIONING"
+        ]
+      },
+      "history": [],
+      "instrument_class": "etp"
+    },
+    "S_markov_switching_qqq_crash_timing_tv2": {
+      "state": "candidate",
+      "state_since": "2026-11-28T00:00:00+00:00",
+      "metadata": {
+        "canonical_file": "S_markov_switching_qqq_crash_timing_tv2.py",
+        "class": "MarkovSwitchingQqqCrashTimingTv2",
+        "description": "Weekly 2-state Markov-switching-variance fit (constant, non-switching mean) on QQQ daily log returns over an expanding-then-capped window; half-Kelly sized from the posterior-probability-weighted blend of both states' variance, continuously shrunk as P(crash regime) rises, FLAT only once P(crash) > 0.75. Interpretation variant 2 of 2: expanding (capped) estimation window, constant-mean/switching-variance model, calendar-week refit, continuous blended-variance Kelly sizing instead of a binary 0.50 cutoff.",
+        "backtest_tickers": [
+          "QQQ"
+        ]
       },
       "history": [],
       "instrument_class": "etp"
