@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-11-28T20:36:35.020Z",
+  "updated_at": "2026-11-28T23:57:51.391Z",
   "strategies": {
     "S_diversified_risk_perception_es_tv2": {
       "state": "live",
@@ -7291,6 +7291,197 @@
       },
       "history": [],
       "instrument_class": "etp"
+    },
+    "S_btc_kelly_powerlaw_vol_decay": {
+      "state": "candidate",
+      "state_since": "2026-11-28T23:57:51.391Z",
+      "metadata": {
+        "canonical_file": "S_btc_kelly_powerlaw_vol_decay.py",
+        "class": "BtcKellyPowerlawVolDecay",
+        "description": "Power-law growth + vol-decay exponent (gamma~1/2) imply a near time-invariant Kelly-optimal BTC-USD allocation fraction (interpretation variant 2 of 2: 9yr vol window, weekly sampling, ledger-inception age origin, 0.15 portfolio cap).",
+        "backtest_results": {
+          "run_date": "2026-09-26",
+          "regime_partition": {
+            "LOW_VOL": {
+              "trade_count": 0,
+              "sharpe": 0,
+              "avg_r_multiple": 0,
+              "win_rate": 0
+            },
+            "TRANSITIONING": {
+              "trade_count": 1,
+              "sharpe": 0,
+              "avg_r_multiple": -10.59,
+              "win_rate": 0
+            },
+            "HIGH_VOL": {
+              "trade_count": 0,
+              "sharpe": 0,
+              "avg_r_multiple": 0,
+              "win_rate": 0
+            },
+            "CRISIS": {
+              "trade_count": 0,
+              "sharpe": 0,
+              "avg_r_multiple": 0,
+              "win_rate": 0
+            }
+          },
+          "eligible_regimes_proposed": [],
+          "gate_result": "requires_regime_qualification",
+          "failure_reason": "Structural constant-fraction sizing rule (not a market-timing signal, per source paper) is active continuously once min_lookback is satisfied -- a binary active/inactive backtest harness records only 1 enter/exit transition over 2016-2026, below min_trade_count=20. eligible_regimes set manually per source-paper literature support (regime_applicability unspecified in spec -> applied across all 4 canonical regimes, matching the class's active_in_regimes)."
+        },
+        "eligible_regimes": [
+          "LOW_VOL"
+        ],
+        "backtest_tickers": [
+          "BTC-USD"
+        ]
+      },
+      "history": [
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-09-26T19:04:34.945Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "LOW_VOL"
+            ],
+            "eligible_regimes_after": [
+              "LOW_VOL"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
+        },
+        {
+          "from_state": "live",
+          "to_state": "candidate",
+          "timestamp": "2026-11-02T05:00:28.066344+00:00",
+          "actor": "strategy_weights_engine",
+          "reason": "auto_demote_after_weekly_cron",
+          "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "ejected",
+          "timestamp": "2026-11-28T20:36:35.000Z",
+          "actor": "system:candidate-reaper",
+          "reason": "candidate-reaper 3-weekend rule (aa7914ca)",
+          "metadata": {}
+        },
+        {
+          "from_state": "ejected",
+          "to_state": "candidate",
+          "timestamp": "2026-11-28T23:57:51.391Z",
+          "actor": "operator",
+          "reason": "resurrected 2026-11-28 for a re-gate on the widened crypto research set; 21-day candidate clock reset",
+          "metadata": {
+            "backtest_tickers": [
+              "BTC-USD"
+            ]
+          }
+        }
+      ],
+      "instrument_class": "crypto"
+    },
+    "S_crypto_time_series_momentum": {
+      "state": "candidate",
+      "state_since": "2026-11-28T23:57:51.391Z",
+      "metadata": {
+        "canonical_file": "S_crypto_time_series_momentum.py",
+        "class": "CryptoTimeSeriesMomentum",
+        "description": "Sign of trailing 1-month return on BTC-USD/ETH-USD: LONG when positive, FLAT otherwise. Weekly (Friday) rebalance, inverse-vol weighted sizing (Liu & Tsyvinski 2020).",
+        "eligible_regimes": [
+          "LOW_VOL",
+          "TRANSITIONING"
+        ],
+        "backtest_tickers": [
+          "BTC-USD",
+          "ETH-USD",
+          "ADA-USD",
+          "DOGE-USD",
+          "XRP-USD",
+          "SOL-USD",
+          "AVAX-USD",
+          "BAT-USD",
+          "BCH-USD",
+          "LINK-USD",
+          "LTC-USD",
+          "UNI-USD",
+          "PAXG-USD",
+          "AAVE-USD",
+          "GRT-USD",
+          "SUSHI-USD",
+          "YFI-USD"
+        ]
+      },
+      "history": [
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-10-03T19:59:14.253Z",
+          "actor": "system:sunday-auto-approval",
+          "reason": "auto-promotion: per-regime qualification gate (Sunday second pass)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "LOW_VOL",
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_after": [
+              "LOW_VOL",
+              "TRANSITIONING"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
+        },
+        {
+          "from_state": "live",
+          "to_state": "candidate",
+          "timestamp": "2026-11-05T22:56:27.406086+00:00",
+          "actor": "strategy_weights_engine",
+          "reason": "auto_demote_after_weekly_cron",
+          "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "ejected",
+          "timestamp": "2026-11-28T20:36:35.000Z",
+          "actor": "system:candidate-reaper",
+          "reason": "candidate-reaper 3-weekend rule (aa7914ca)",
+          "metadata": {}
+        },
+        {
+          "from_state": "ejected",
+          "to_state": "candidate",
+          "timestamp": "2026-11-28T23:57:51.391Z",
+          "actor": "operator",
+          "reason": "resurrected 2026-11-28 for a re-gate on the widened crypto research set; 21-day candidate clock reset",
+          "metadata": {
+            "backtest_tickers": [
+              "BTC-USD",
+              "ETH-USD",
+              "ADA-USD",
+              "DOGE-USD",
+              "XRP-USD",
+              "SOL-USD",
+              "AVAX-USD",
+              "BAT-USD",
+              "BCH-USD",
+              "LINK-USD",
+              "LTC-USD",
+              "UNI-USD",
+              "PAXG-USD",
+              "AAVE-USD",
+              "GRT-USD",
+              "SUSHI-USD",
+              "YFI-USD"
+            ]
+          }
+        }
+      ],
+      "instrument_class": "crypto"
     }
   },
   "decommissioned": {

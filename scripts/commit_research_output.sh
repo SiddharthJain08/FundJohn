@@ -20,6 +20,7 @@ PATHS=(
   src/strategies/manifest.json
   src/strategies/registry.py
   src/strategies/strategy_signatures.json
+  src/strategies/strategy_signatures_ejected.json
 )
 
 # Automated commits are attributed to a clear bot identity (also serves as the

@@ -2018,39 +2018,6 @@
     "ejected": true,
     "ejected_at": "2026-11-28"
   },
-  "S_btc_kelly_powerlaw_vol_decay": {
-    "regime_set_hash": "c722b3f150c07554",
-    "direction_hash": "a8f3862b96300e62",
-    "formula_tokens": [
-      "gamma",
-      "regime",
-      "value"
-    ],
-    "regimes": [
-      "HIGH_VOL",
-      "LOW_VOL",
-      "TRANSITIONING"
-    ],
-    "ejected": true,
-    "ejected_at": "2026-11-28"
-  },
-  "S_crypto_time_series_momentum": {
-    "regime_set_hash": "c722b3f150c07554",
-    "direction_hash": "a8f3862b96300e62",
-    "formula_tokens": [
-      "momentum",
-      "regime",
-      "value",
-      "weighted"
-    ],
-    "regimes": [
-      "HIGH_VOL",
-      "LOW_VOL",
-      "TRANSITIONING"
-    ],
-    "ejected": true,
-    "ejected_at": "2026-11-28"
-  },
   "S_eigenportfolio_collision_penalty": {
     "regime_set_hash": "c722b3f150c07554",
     "direction_hash": "ad8944b86def7516",
