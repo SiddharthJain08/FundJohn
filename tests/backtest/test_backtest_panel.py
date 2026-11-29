@@ -218,7 +218,10 @@ def test_rebuild_single_strategy_reads_only_its_trade_tickers(monkeypatch):
     monkeypatch.setenv('POSTGRES_URI', 'postgresql://stub')
     stats = _bp2.rebuild('S_x')
     assert stats == {'built': 1, 'skipped': 0, 'failed': 0}
-    assert seen['tickers'] == {'AAA', 'BBB', _bp2.BENCHMARK_TICKER}
+    # 2026-11-29: every class bench rides along (SPY + BTC-USD) so a crypto
+    # strategy's panel can overlay BTC without a second parquet read.
+    assert seen['tickers'] == {'AAA', 'BBB'} | set(_bp2.ALL_BENCHMARK_TICKERS)
+    assert _bp2.BENCHMARK_TICKER in seen['tickers']
 
 
 # ── 2026-08-30: true close-path marks + SPY total-return benchmark ───────────
@@ -301,3 +304,131 @@ def test_equity_curve_from_marks_matches_buy_and_hold_for_a_pure_holder():
 
 def test_benchmark_is_spy_total_return():
     assert _bp3.BENCHMARK_TICKER == 'SPY'
+
+
+# ── 2026-11-29: per-class benchmark + regime axis (crypto → BTC-USD, crypto tiers) ──
+import json as _json
+import backtest.backtest_panel as _bp4
+from strategies import crypto_historical_regimes as _chr, historical_regimes as _hr
+
+
+def test_benchmark_ticker_for_class():
+    assert _bp4.benchmark_ticker_for('crypto') == 'BTC-USD'
+    for ic in ('equity', 'etp', 'option', None, 'bogus'):
+        assert _bp4.benchmark_ticker_for(ic) == 'SPY'
+    assert set(_bp4.ALL_BENCHMARK_TICKERS) == {'SPY', 'BTC-USD'}
+
+
+def test_regime_series_for_class():
+    assert _bp4.regime_series_for('crypto') is _chr.regime_series
+    assert _bp4.regime_series_for('equity') is _hr.regime_series
+    assert _bp4.regime_series_for(None) is _hr.regime_series
+
+
+def test_instrument_class_for_reads_manifest(tmp_path, monkeypatch):
+    mf = tmp_path / 'manifest.json'
+    mf.write_text(_json.dumps({'strategies': {
+        'S_c': {'instrument_class': 'crypto'}, 'S_e': {'instrument_class': 'equity'}, 'S_none': {}}}))
+    monkeypatch.setattr(_bp4, 'MANIFEST_PATH', mf)
+    monkeypatch.setattr(_bp4, '_INSTRUMENT_CLASS_CACHE', {})
+    assert _bp4.instrument_class_for('S_c') == 'crypto'
+    assert _bp4.instrument_class_for('S_e') == 'equity'
+    assert _bp4.instrument_class_for('S_none') == 'equity'
+    assert _bp4.instrument_class_for('S_missing') == 'equity'
+
+
+class _FakeCur:
+    """Minimal cursor: first execute → the run row, second → trades, third → sigma gate."""
+    def __init__(self, trades):
+        self._trades = trades; self._n = 0
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, params=None):
+        self._n += 1
+    def fetchone(self):
+        if self._n == 1:
+            return {'run_id': 'r1', 'total_sharpe': 1.0, 'avg_holding_days': 3.0}
+        return ('2.0',)
+    def fetchall(self):
+        return self._trades
+
+
+class _FakeConn:
+    def __init__(self, trades): self._t = trades
+    def cursor(self, **kw): return _FakeCur(self._t)
+
+
+def _crypto_trades():
+    return [{'ticker': 'BTC-USD', 'direction': 'long', 'entry_date': '2025-01-02',
+             'exit_date': '2025-01-20', 'pnl_pct': 0.10, 'holding_days': 12, 'entry_regime': 'CRISIS'},
+            {'ticker': 'BTC-USD', 'direction': 'long', 'entry_date': '2025-02-02',
+             'exit_date': '2025-02-20', 'pnl_pct': -0.05, 'holding_days': 12, 'entry_regime': 'CRISIS'}]
+
+
+def _bench_frames():
+    idx = pd.date_range('2024-12-01', periods=200, freq='D')
+    spy = pd.Series([0.0] * 200, index=idx)              # flat
+    btc = pd.Series([0.01] * 200, index=idx)             # drifts
+    return spy, btc
+
+
+def test_build_panel_crypto_uses_btc_bench_and_crypto_regimes(monkeypatch):
+    spy, btc = _bench_frames()
+    monkeypatch.setattr(_bp4, 'instrument_class_for', lambda sid: 'crypto')
+    seen = {}
+    def fake_crypto_regimes(dates):
+        seen['crypto_called'] = True
+        return pd.Series(['CRISIS'] * len(list(dates)), index=list(dates))
+    monkeypatch.setattr(_bp4.crypto_historical_regimes, 'regime_series', fake_crypto_regimes)
+    monkeypatch.setattr(_bp4.historical_regimes, 'regime_series',
+                        lambda dates: (_ for _ in ()).throw(AssertionError('equity regimes must not be used')))
+    panel = _bp4.build_panel('S_c', _FakeConn(_crypto_trades()), pd.DataFrame(columns=['ticker', 'date', 'close']),
+                             hv21_for=lambda t, d: None, bench_ret=spy, closes_for=lambda t: None,
+                             bench_ret_by_ticker={'SPY': spy, 'BTC-USD': btc})
+    assert panel['bench_ticker'] == 'BTC-USD'
+    assert panel['instrument_class'] == 'crypto'
+    assert seen.get('crypto_called')
+    curve = panel['equity_curve']
+    assert curve and curve[0]['spx_equity'] == 1.0
+    assert curve[-1]['spx_equity'] > 1.0                  # BTC drift, not the flat SPY
+    assert all(pt['regime'] == 'CRISIS' for pt in curve)
+
+
+def test_build_panel_equity_keeps_spy(monkeypatch):
+    spy, btc = _bench_frames()
+    monkeypatch.setattr(_bp4, 'instrument_class_for', lambda sid: 'equity')
+    monkeypatch.setattr(_bp4.historical_regimes, 'regime_series',
+                        lambda dates: pd.Series(['LOW_VOL'] * len(list(dates)), index=list(dates)))
+    panel = _bp4.build_panel('S_e', _FakeConn(_crypto_trades()), pd.DataFrame(columns=['ticker', 'date', 'close']),
+                             hv21_for=lambda t, d: None, bench_ret=spy, closes_for=lambda t: None,
+                             bench_ret_by_ticker={'SPY': spy, 'BTC-USD': btc})
+    assert panel['bench_ticker'] == 'SPY'
+    assert all(abs(pt['spx_equity'] - 1.0) < 1e-9 for pt in panel['equity_curve'])
+
+
+def test_build_panel_crypto_falls_back_to_spy_when_btc_absent(monkeypatch):
+    spy, _ = _bench_frames()
+    monkeypatch.setattr(_bp4, 'instrument_class_for', lambda sid: 'crypto')
+    monkeypatch.setattr(_bp4.crypto_historical_regimes, 'regime_series',
+                        lambda dates: pd.Series(['CRISIS'] * len(list(dates)), index=list(dates)))
+    panel = _bp4.build_panel('S_c', _FakeConn(_crypto_trades()), pd.DataFrame(columns=['ticker', 'date', 'close']),
+                             hv21_for=lambda t, d: None, bench_ret=spy, closes_for=lambda t: None,
+                             bench_ret_by_ticker={'SPY': spy})
+    assert panel['bench_ticker'] == 'SPY'              # honest label: built against SPY
+
+
+def test_persist_panel_writes_bench_ticker():
+    class _Cur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params): self.sql, self.params = sql, params
+    class _Conn:
+        def __init__(self): self.cur = _Cur()
+        def cursor(self): return self.cur
+        def commit(self): pass
+    conn = _Conn()
+    _bp4.persist_panel(conn, {'strategy_id': 'S_c', 'run_id': 'r', 'effective_sharpe': 1.0, 'cadence_days': 1.0,
+                              'oue_over': 0, 'oue_under': 0, 'oue_expected': 1, 'oue_by_regime': {},
+                              'oue_sigma_gate': 2.0, 'equity_curve': [], 'n_trades': 1, 'bench_ticker': 'BTC-USD'})
+    assert 'bench_ticker' in conn.cur.sql
+    assert conn.cur.params[-1] == 'BTC-USD'

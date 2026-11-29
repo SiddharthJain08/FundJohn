@@ -3110,17 +3110,21 @@ app.get('/api/portfolio/regime-history', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ── Precomputed backtest equity curve (vs SPY total return, regime-tagged; was ^GSPC price-only until 2026-08-30) ──────────────
+// ── Precomputed backtest equity curve (vs a per-class benchmark, regime-tagged) ──────────────
 // Returns strategy_backtest_panel.equity_curve JSONB for the expansion-panel
-// chart. Each element: { date, strat_equity, spx_equity, regime }.
-// Returns { rows: [] } for strategies without a panel row.
+// chart. Each element: { date, strat_equity, spx_equity, regime } — the
+// `spx_equity` key is historical; it holds whatever bench the panel was built
+// against, named by `bench_ticker` (mig 172: 'BTC-USD' for crypto strategies,
+// 'SPY' total return otherwise; NULL = legacy row built against SPY).
+// Returns { rows: [], bench_ticker: 'SPY' } for strategies without a panel row.
 app.get('/api/strategies/:id/backtest-curve', async (req, res) => {
   const sid = String(req.params.id || '');
   if (!sid) return res.status(400).json({ error: 'strategy id required' });
   try {
     const r = (await dbQuery(
-      `SELECT equity_curve FROM strategy_backtest_panel WHERE strategy_id=$1`, [sid])).rows[0];
-    res.json({ rows: (r && r.equity_curve) ? r.equity_curve : [] });
+      `SELECT equity_curve, bench_ticker FROM strategy_backtest_panel WHERE strategy_id=$1`, [sid])).rows[0];
+    res.json({ rows: (r && r.equity_curve) ? r.equity_curve : [],
+               bench_ticker: (r && r.bench_ticker) || 'SPY' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -9618,7 +9622,9 @@ function _renderStrategyPage() {
   document.getElementById('st-active-sub').textContent    = live + ' live / ' + stale + ' stale / ' + waiting + ' waiting';
   document.getElementById('st-inactive-tile').textContent = inactive.length;
   document.getElementById('st-candidate-tile').textContent= candidate.length;
-  document.getElementById('st-active-count').textContent  = active.length + ' strategies';
+  const _activeCrypto = active.filter(r => r.instrument_class === 'crypto').length;
+  document.getElementById('st-active-count').textContent  = active.length + ' strategies ('
+    + (active.length - _activeCrypto) + ' equity/ETP · ' + _activeCrypto + ' crypto)';
   document.getElementById('st-inactive-count').textContent= inactive.length + ' strategies';
 
   // Data tile: count of fine-grained financial parameters ingested
@@ -10224,7 +10230,15 @@ function _renderActiveStack(rows) {
       return String(a.strategy_id).localeCompare(String(b.strategy_id));
     });
   }
-  const { shown, footer } = _collapseRows('st-active-wrap', sorted);
+  // 2026-11-29 (operator): crypto strategies render in their OWN group below
+  // the equities/ETPs — they are gated on the crypto regime and judged against
+  // S_beta_btc, so mixing them into one table hid that. Collapse-to-top-N
+  // applies to the equity group only; the crypto group (a handful) is always
+  // shown in full. Sort state is shared (one header click re-sorts both).
+  const _isCryptoRow = (r) => r.instrument_class === 'crypto';
+  const _equityRows  = sorted.filter(r => !_isCryptoRow(r));
+  const _cryptoRows  = sorted.filter(_isCryptoRow);
+  const { shown, footer } = _collapseRows('st-active-wrap', _equityRows);
   // Active strategy lookup for cross-references (similar-strategies panel).
   const activeStrategiesById = {};
   for (const er of enriched) activeStrategiesById[er.strategy_id] = er;
@@ -10234,8 +10248,8 @@ function _renderActiveStack(rows) {
   const _scopeLabel = _scope === 'ALL' ? 'All regimes'
     : _scope === 'ELIGIBLE' ? 'Eligible regimes'
     : _scope + ' only';
-  el.innerHTML = \`<div class="st-scope-caption" style="font-size:9.5px;color:var(--dim);padding:2px 4px 6px;letter-spacing:.04em">Metrics scope: <b style="color:var(--muted)">\${_scopeLabel}</b> — Sharpe / Closed / Win / ARR / ADR / ACT reflect this regime selection (all BACKTEST-sourced; the weekly re-backtest folds in prior live signals). "By Regime" always shows all four.</div>
-  <table class="db-table st-active-table" style="min-width:1180px">
+  const _groupHead = (label, n, hint) => \`<div class="st-stack-group-head" style="display:flex;justify-content:space-between;align-items:baseline;padding:8px 4px 4px;font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--border2)"><span>\${label} <span style="color:var(--dim);font-weight:400">(\${n})</span></span><span style="font-size:9px;font-weight:400;text-transform:none;letter-spacing:0;color:var(--dim)">\${hint}</span></div>\`;
+  const _tableFor = (rowsToShow) => \`<table class="db-table st-active-table" style="min-width:1180px">
     <tr>
       <th data-sort-key="strategy_id" data-sort-type="str">Strategy</th>
       <th data-sort-key="_active_rank" data-sort-type="num" title="Waiting(0)<Stale(1)<Live(2)">Status</th>
@@ -10250,7 +10264,7 @@ function _renderActiveStack(rows) {
       <th data-sort-key="last_signal_date" data-sort-type="date">Last Signal</th>
       <th>Actions</th>
     </tr>
-    \${shown.map(r => {
+    \${rowsToShow.map(r => {
       const sub = _activeSub(r);
       const subLabel = sub.toUpperCase();
       const title = sub === 'waiting'
@@ -10312,7 +10326,11 @@ function _renderActiveStack(rows) {
         <td>\${promoteBtn}<button class="st-action-btn st-unstack-btn" onclick="event.stopPropagation();stUnstack('\${_escStr(r.strategy_id)}')">Unstack</button></td>
       </tr>\${expandRow}\`;
     }).join('')}
-  </table>\${footer}\`;
+  </table>\`;
+  el.innerHTML = \`<div class="st-scope-caption" style="font-size:9.5px;color:var(--dim);padding:2px 4px 6px;letter-spacing:.04em">Metrics scope: <b style="color:var(--muted)">\${_scopeLabel}</b> — Sharpe / Closed / Win / ARR / ADR / ACT reflect this regime selection (all BACKTEST-sourced; the weekly re-backtest folds in prior live signals). "By Regime" always shows all four.</div>
+  \${_groupHead('Equities &amp; ETPs', _equityRows.length, 'gated on the equity regime · bench S_beta_spy / SPY')}
+  \${_equityRows.length ? _tableFor(shown) + footer : '<div class="empty">No equity strategies in the Active Stack.</div>'}
+  \${_cryptoRows.length ? _groupHead('Crypto', _cryptoRows.length, 'gated on the crypto regime · bench S_beta_btc / BTC-USD') + _tableFor(_cryptoRows) : ''}\`;
   _bindSortable('st-active-wrap', _renderActiveStack);
   _bindCollapse('st-active-wrap', _renderActiveStack);
   // If a row is currently expanded, paint its detail panel (chart +
@@ -10452,7 +10470,7 @@ async function _stPaintExpand(sid) {
         </div>
       </div>
       <div class="st-expand-section st-arr-wrap">
-        <div class="st-expand-section-title"><span>Backtest equity vs SPY (total return)</span><span style="color:var(--dim);font-size:9px">regime-shaded</span></div>
+        <div class="st-expand-section-title"><span id="st-eq-title-\${sid}">Backtest equity vs \${r.instrument_class === 'crypto' ? 'BTC-USD' : 'SPY'}</span><span style="color:var(--dim);font-size:9px">\${r.instrument_class === 'crypto' ? 'crypto-regime-shaded' : 'regime-shaded'}</span></div>
         <div class="st-arr-canvas-wrap"><canvas id="st-eq-chart-\${sid}"></canvas></div>
         <div class="st-flow-row">
           <div class="st-flow-meta"><span style="color:var(--dim);font-size:9.5px">Backtest positions closed per regime</span><span></span></div>
@@ -10482,16 +10500,25 @@ async function _stPaintExpand(sid) {
   _stRenderClosedPerRegimeChart(sid, r);   // r.backtest_regime_breakdown
 }
 
-// Backtest equity-vs-SP500 line chart. Two datasets (strategy solid-blue
-// fill + SP500 dashed grey) over the precomputed backtest equity curve, with
+// Backtest equity-vs-benchmark line chart. Two datasets (strategy solid-blue
+// fill + bench dashed grey) over the precomputed backtest equity curve, with
 // the regimeBands plugin painting a per-point regime backdrop. Y-axis is
-// formatted as a growth multiple (Nx).
+// formatted as a growth multiple (Nx). The bench is whatever the panel was
+// BUILT against (payload.bench_ticker: BTC-USD buy-and-hold for crypto
+// strategies, SPY total return otherwise) — the title + legend follow it, so
+// a crypto panel not yet rebuilt still says SPY.
 let _stEqChart = null;
+function _stBenchLabel(bench) {
+  return bench === 'SPY' ? 'SPY (total return)' : bench + ' (buy & hold)';
+}
 function _stRenderEquityChart(sid, payload) {
   const canvas = document.getElementById('st-eq-chart-' + sid);
   if (!canvas) return;
   if (_stEqChart) { try { _stEqChart.destroy(); } catch (_) {} _stEqChart = null; }
   const rows = (payload && payload.rows) || [];
+  const bench = (payload && payload.bench_ticker) || 'SPY';
+  const titleEl = document.getElementById('st-eq-title-' + sid);
+  if (titleEl) titleEl.textContent = 'Backtest equity vs ' + _stBenchLabel(bench);
   const wrap = canvas.parentElement;
   if (!rows.length) { if (wrap) wrap.style.display = 'none'; return; }
   if (wrap) wrap.style.display = '';
@@ -10505,7 +10532,7 @@ function _stRenderEquityChart(sid, payload) {
     data: { labels, datasets: [
       { label:'strategy', data:strat, borderColor:'#58a6ff', backgroundColor:'rgba(88,166,255,0.10)',
         borderWidth:1.6, pointRadius:0, fill:true, tension:0.15 },
-      { label:'SPY (total return)', data:spx, borderColor:'#8b949e', borderWidth:1.2, pointRadius:0,
+      { label:_stBenchLabel(bench), data:spx, borderColor:'#8b949e', borderWidth:1.2, pointRadius:0,
         borderDash:[4,3], fill:false, tension:0.15 },
     ]},
     options: {

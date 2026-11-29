@@ -46,3 +46,12 @@ assert.strictEqual(row.metrics_by_scope.ALL.closed_count, row.closed_count);
 assert.strictEqual(row.metrics_by_scope.ALL.win_rate, row.win_rate);
 assert.strictEqual(row.metrics_by_scope.ALL.arr_pct, row.arr_pct);
 console.log('ok');
+
+// 2026-11-29: instrument_class rides on the row (Active Stack split + chart bench).
+assert.strictEqual(row.instrument_class, 'equity', 'default class is equity');
+const cryptoRow = buildStrategyRow({
+  sid: 'S_beta_btc', rec: { state: 'live', instrument_class: 'crypto', metadata: {} },
+  isStale: false, regimeActive: true, activeRegimes: ['CRISIS'], eligRaw: null, currentRegime: 'CRISIS',
+  run: {}, regimeBreakdown: {}, panel: null, bestWorst: {}, lastSignalDate: null,
+});
+assert.strictEqual(cryptoRow.instrument_class, 'crypto');

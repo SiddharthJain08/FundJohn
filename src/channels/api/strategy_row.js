@@ -15,6 +15,9 @@ function buildStrategyRow(x) {
   return {
     strategy_id: x.sid,
     status: x.rec?.state || 'unknown',
+    // Manifest top-level instrument_class (equity|etp|option|crypto); the
+    // Strategies page splits the Active Stack on it and picks the chart bench.
+    instrument_class: x.rec?.instrument_class || 'equity',
     state: x.rec?.state || 'unknown',
     is_stale: x.isStale,
     regime_active: x.regimeActive,

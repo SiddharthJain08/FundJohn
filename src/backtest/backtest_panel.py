@@ -1,8 +1,12 @@
 """Precompute the per-strategy BACKTEST dashboard panel:
 effective Sharpe, GBM-σ OUE counts (overall + per regime), and a
-weekly-downsampled equity curve vs buy-and-hold SPY (dividend-adjusted
-total return, the same series the sizer's S_m is computed from) with
-per-point regime.
+weekly-downsampled equity curve vs a buy-and-hold benchmark with per-point
+regime. The benchmark + regime axis follow the strategy's instrument_class
+(2026-11-29): equity/etp/option → SPY dividend-adjusted total return (the series
+the sizer's S_m is computed from) shaded by the equity VIX regime; crypto →
+BTC-USD buy-and-hold shaded by the crypto realised-vol tier regime (the same
+table the crypto backtest's entry_regime uses). The bench actually used is
+persisted as strategy_backtest_panel.bench_ticker (mig 172).
 
 2026-08-30: the curve is built from TRUE daily marks along each trade's
 close path (scaled so the lot compounds to its persisted pnl_pct — fills and
@@ -34,9 +38,11 @@ sys.path.insert(0, str(ROOT / 'src'))
 from execution.oue_classifier import classify          # noqa: E402
 from execution.strategy_weights import CADENCE_WEIGHT_NORM_ENV  # noqa: E402
 from strategies import historical_regimes               # noqa: E402
+from strategies import crypto_historical_regimes        # noqa: E402
 from backtest.trades_primary import trades_source       # noqa: E402
 
 PRICES_PARQUET = ROOT / 'data' / 'master' / 'prices.parquet'
+MANIFEST_PATH = ROOT / 'src' / 'strategies' / 'manifest.json'
 
 
 def classify_trades_oue(trades: list[dict],
@@ -176,10 +182,12 @@ def build_equity_curve(trades: list[dict],
     """Reconstruct the strategy's equity curve from backtest trades (reusing
     unified_backtest._portfolio_daily_returns on TRUE close-path marks — see
     prepare_trades_for_curve; `closes_for` None ⇒ calendar-span smear),
-    overlay the benchmark (BENCHMARK_TICKER, SPY total return) normalized to
-    the same start (1.0), tag each point with its regime, and downsample to
-    weekly. Returns [{date, strat_equity, spx_equity, regime}, ...]
-    (ascending date; the `spx_equity` key name is kept for the dashboard)."""
+    overlay the benchmark daily-return series normalized to the same start
+    (1.0), tag each point with its regime (`regime_series_fn` — equity VIX
+    regimes by default, the crypto tier table for crypto strategies), and
+    downsample to weekly. Returns [{date, strat_equity, spx_equity, regime}, ...]
+    (ascending date; the `spx_equity` key name is kept for the dashboard and
+    holds WHATEVER bench the caller passed — see benchmark_ticker_for)."""
     daily_ret, dates = _portfolio_daily_returns(prepare_trades_for_curve(trades, closes_for))
     if len(daily_ret) == 0:
         return []
@@ -219,6 +227,45 @@ TRADING_DAYS = 252
 
 
 BENCHMARK_TICKER = 'SPY'   # dividend-adjusted total return (2026-08-30; was ^GSPC, a price-only index ~20 % lower over 10 y)
+
+# 2026-11-29 (operator): crypto strategies chart against BTC-USD buy-and-hold —
+# the same comparator the crypto activation bench (S_beta_btc) and the crypto
+# regime tiers are built on. Every other class keeps SPY.
+BENCHMARK_TICKER_BY_CLASS = {'crypto': 'BTC-USD'}
+ALL_BENCHMARK_TICKERS = frozenset({BENCHMARK_TICKER, *BENCHMARK_TICKER_BY_CLASS.values()})
+
+
+def benchmark_ticker_for(instrument_class: Optional[str]) -> str:
+    """Benchmark ticker for a strategy's instrument_class (default SPY)."""
+    return BENCHMARK_TICKER_BY_CLASS.get(instrument_class or 'equity', BENCHMARK_TICKER)
+
+
+def regime_series_for(instrument_class: Optional[str]):
+    """Regime-series fn for the curve shading: the crypto realised-vol tier
+    table for crypto strategies (what their backtest's entry_regime uses),
+    the equity VIX regime table otherwise."""
+    if instrument_class == 'crypto':
+        return crypto_historical_regimes.regime_series
+    return historical_regimes.regime_series
+
+
+_INSTRUMENT_CLASS_CACHE: dict[str, str] = {}
+
+
+def instrument_class_for(strategy_id: str) -> str:
+    """Manifest top-level ``strategies[sid].instrument_class`` (the same source
+    unified_backtest._resolve_instrument_class reads first), default 'equity'.
+    Read once per process; never raises."""
+    if not _INSTRUMENT_CLASS_CACHE:
+        try:
+            strategies = json.loads(MANIFEST_PATH.read_text()).get('strategies', {}) or {}
+            for sid, rec in strategies.items():
+                ic = (rec or {}).get('instrument_class')
+                _INSTRUMENT_CLASS_CACHE[sid] = ic if isinstance(ic, str) and ic else 'equity'
+        except Exception:
+            pass
+        _INSTRUMENT_CLASS_CACHE.setdefault('__loaded__', 'equity')
+    return _INSTRUMENT_CLASS_CACHE.get(strategy_id, 'equity')
 
 
 def load_prices(tickers=None) -> pd.DataFrame:
@@ -310,9 +357,17 @@ def _benchmark_daily_returns(prices: pd.DataFrame, ticker: str = BENCHMARK_TICKE
 
 
 def build_panel(strategy_id: str, conn, prices: pd.DataFrame,
-                hv21_for, bench_ret: pd.Series, closes_for=None) -> Optional[dict]:
+                hv21_for, bench_ret: pd.Series, closes_for=None,
+                bench_ret_by_ticker: Optional[dict] = None) -> Optional[dict]:
     """Compute the panel dict for one strategy from its primary_window run.
-    Returns None if the strategy has no primary_window backtest trades."""
+    Returns None if the strategy has no primary_window backtest trades.
+
+    `bench_ret` is the SPY series (kept positional for callers/tests);
+    `bench_ret_by_ticker` maps ticker → daily-return series for every bench in
+    ALL_BENCHMARK_TICKERS present in `prices`. The strategy's instrument_class
+    picks its bench (benchmark_ticker_for) and regime axis (regime_series_for);
+    a class bench missing from the read falls back to SPY and is recorded as
+    such in `bench_ticker` (honest label on the dashboard)."""
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
             SELECT run_id, total_sharpe, avg_holding_days
@@ -332,12 +387,25 @@ def build_panel(strategy_id: str, conn, prices: pd.DataFrame,
     if not trades:
         return None
     overall, by_regime = classify_trades_oue(trades, hv21_for, sigma_gate=gate)
-    curve = build_equity_curve(trades, bench_ret, weekly=True,
+    ic = instrument_class_for(strategy_id)
+    bench_ticker = benchmark_ticker_for(ic)
+    br = (bench_ret_by_ticker or {}).get(bench_ticker)
+    if br is None and bench_ticker != BENCHMARK_TICKER and bench_ret_by_ticker is None:
+        # Legacy call shape (no dict): derive the class bench from the frame.
+        _derived = _benchmark_daily_returns(prices, bench_ticker)
+        br = _derived if len(_derived) else None
+    if br is None:
+        if bench_ticker != BENCHMARK_TICKER:
+            print(f"[backtest_panel] {strategy_id}: bench {bench_ticker} absent from prices — falling back to {BENCHMARK_TICKER}")
+        bench_ticker, br = BENCHMARK_TICKER, bench_ret
+    curve = build_equity_curve(trades, br, regime_series_fn=regime_series_for(ic), weekly=True,
                                closes_for=closes_for if closes_for is not None else build_close_lookup(prices))
     eff = effective_sharpe(run['total_sharpe'], run['avg_holding_days'])
     return {
         'strategy_id': strategy_id,
         'run_id': run['run_id'],
+        'instrument_class': ic,
+        'bench_ticker': bench_ticker,
         'effective_sharpe': eff,
         'cadence_days': float(run['avg_holding_days'] or 1.0),
         'oue_over': overall['over'], 'oue_under': overall['under'],
@@ -352,20 +420,20 @@ def persist_panel(conn, panel: dict) -> None:
             INSERT INTO strategy_backtest_panel
               (strategy_id, run_id, effective_sharpe, cadence_days,
                oue_over, oue_under, oue_expected, oue_by_regime,
-               oue_sigma_gate, equity_curve, n_trades, computed_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, NOW())
+               oue_sigma_gate, equity_curve, n_trades, bench_ticker, computed_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, NOW())
             ON CONFLICT (strategy_id) DO UPDATE SET
                run_id=EXCLUDED.run_id, effective_sharpe=EXCLUDED.effective_sharpe,
                cadence_days=EXCLUDED.cadence_days, oue_over=EXCLUDED.oue_over,
                oue_under=EXCLUDED.oue_under, oue_expected=EXCLUDED.oue_expected,
                oue_by_regime=EXCLUDED.oue_by_regime, oue_sigma_gate=EXCLUDED.oue_sigma_gate,
                equity_curve=EXCLUDED.equity_curve, n_trades=EXCLUDED.n_trades,
-               computed_at=NOW()
+               bench_ticker=EXCLUDED.bench_ticker, computed_at=NOW()
         """, (panel['strategy_id'], panel['run_id'], panel['effective_sharpe'],
               panel['cadence_days'], panel['oue_over'], panel['oue_under'],
               panel['oue_expected'], json.dumps(panel['oue_by_regime']),
               panel['oue_sigma_gate'], json.dumps(panel['equity_curve']),
-              panel['n_trades']))
+              panel['n_trades'], panel.get('bench_ticker', BENCHMARK_TICKER)))
     conn.commit()
 
 
@@ -375,14 +443,18 @@ def rebuild(strategy_id: Optional[str] = None) -> dict:
     conn = psycopg2.connect(os.environ['POSTGRES_URI'])
     try:
         if strategy_id:
-            # Single strategy: read only its trade tickers + the benchmark
-            # (see load_prices) — this path runs inside every backtest process.
-            prices = load_prices(_trade_tickers(conn, strategy_id) | {BENCHMARK_TICKER})
+            # Single strategy: read only its trade tickers + every class bench
+            # (SPY, BTC-USD — see load_prices) — this path runs inside every
+            # backtest process.
+            prices = load_prices(_trade_tickers(conn, strategy_id) | set(ALL_BENCHMARK_TICKERS))
         else:
             prices = load_prices(None)
         hv21_for = build_hv21_lookup(prices)
         closes_for = build_close_lookup(prices)
         bench_ret = _benchmark_daily_returns(prices, BENCHMARK_TICKER)
+        _present = set(prices['ticker'].unique()) if len(prices) else set()
+        bench_by_ticker = {t: _benchmark_daily_returns(prices, t)
+                           for t in ALL_BENCHMARK_TICKERS if t in _present}
         if strategy_id:
             sids = [strategy_id]
         else:
@@ -396,7 +468,8 @@ def rebuild(strategy_id: Optional[str] = None) -> dict:
             # every later strategy's panel stale. Roll back just this sid and
             # continue; the failure is counted + logged.
             try:
-                panel = build_panel(sid, conn, prices, hv21_for, bench_ret, closes_for=closes_for)
+                panel = build_panel(sid, conn, prices, hv21_for, bench_ret, closes_for=closes_for,
+                                    bench_ret_by_ticker=bench_by_ticker)
                 if panel is None:
                     stats['skipped'] += 1
                     continue
