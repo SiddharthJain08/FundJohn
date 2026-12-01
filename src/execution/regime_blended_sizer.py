@@ -1808,13 +1808,17 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
     liq_cr = float((crypto_params or {}).get('liquidity_param', 1.0))
 
     def _load_s_m():
-        # S_m_crypto (None ⇒ no hurdle, fail-open like the SPY path).
+        # Crypto comparator (None ⇒ no hurdle, fail-open like the SPY path).
+        # 2026-12-01 ruling: the crypto ACTIVATION BENCH (S_beta_btc's in-regime
+        # backtest Sharpe) first; the forward BTC S_m only as the fallback.
         try:
-            _h = _bsz.load_benchmark_horizon()
-            return _bsz.regime_benchmark_sharpe_for_sizing(
-                crypto_regime_state, date.today(), benchmark='BTC-USD', horizon=_h)
+            v, src = _bsz.sizing_comparator(crypto_regime_state, date.today(),
+                                            instrument_class='crypto', benchmark='BTC-USD')
+            if v is not None:
+                logger.info('crypto_sizing: comparator[%s]=%.3f src=%s', crypto_regime_state, v, src)
+            return v
         except Exception as e:  # noqa: BLE001
-            logger.warning('crypto_sizing: S_m_crypto failed (%s); no hurdle', e)
+            logger.warning('crypto_sizing: comparator failed (%s); no hurdle', e)
             return None
 
     if meta or sleeve_acting:
@@ -1850,7 +1854,7 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
         # is max(S_m, 0) = 0 for S_m <= 0, and S_m None means no hurdle anyway.
         hurdle_applied = bool(bench_cr) and s_m is not None
         if hurdle_applied:
-            hurdled, dropped = _bsz.apply_benchmark_hurdle(w, s_m, bench_cr, floor_zero=True)
+            hurdled, dropped = _bsz.apply_benchmark_hurdle(w, s_m, bench_cr, floor_zero=True, subtract=False)
             if _bsz.crypto_beta_budget_enabled():
                 hurdled, pool = _bsz.apply_beta_budget(w, hurdled, max(float(s_m), 0.0), bench_cr)
             w = hurdled
@@ -2497,10 +2501,14 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
     _bench_hurdle_applied = False   # amendment 2026-10-26: the §3.4 NAV clamp keys off THIS, not the budget
     _beta_pool = 0.0            # same reason as _bench_applied_dropped: read at the emission tail
     try:
-        _h = _bsz.load_benchmark_horizon()
-        _s_m = _bsz.regime_benchmark_sharpe_for_sizing(regime_state, date.today(), horizon=_h)
+        # 2026-12-01 ruling: the comparator is the ACTIVATION BENCH (S_beta_spy's
+        # in-regime backtest Sharpe — the same number eligibility is judged
+        # against and the sleeve's own weight); the forward S_m is only the
+        # fallback. Drop-only: survivors keep raw S_adj (no excess subtraction).
+        _s_m, _s_m_src = _bsz.sizing_comparator(regime_state, date.today(), instrument_class='equity')
+        _h = None
         _before = dict(ticker_w)
-        _hurdled, _bench_dropped = _bsz.apply_benchmark_hurdle(_before, _s_m, _bench_tkrs)
+        _hurdled, _bench_dropped = _bsz.apply_benchmark_hurdle(_before, _s_m, _bench_tkrs, subtract=False)
         # Beta budget (spec 2026-08-30 §3.1/§3.2): the conviction rule C removed
         # is redirected to the benchmark ticker(s) so Σ|w| is conserved and the
         # book degrades toward buy-and-hold SPY instead of re-normalized alpha.
@@ -2525,7 +2533,7 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
                                   _bench_tkrs, lam * nav, mode='apply' if _apply_hurdle else 'shadow', h=_h,
                                   budgeted=_budgeted, beta_pool=_beta_pool,
                                   budget_mode='apply' if _apply_budget else 'shadow',
-                                  beta_usd_cap=_bsz.benchmark_max_nav_frac() * nav)
+                                  beta_usd_cap=_bsz.benchmark_max_nav_frac() * nav, src=_s_m_src)
         logger.info(_bline)
         if os.environ.get('OPENCLAW_INTRADAY_REDEPLOY') != '1' and not _REDEPLOY_QUIET:
             _post_corr_cumsharpe_log(_bline)

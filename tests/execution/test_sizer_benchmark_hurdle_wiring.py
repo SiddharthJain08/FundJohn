@@ -37,7 +37,7 @@ ROWS = [_row('S_beta_spy', 2.0), _row('S_hi', 2.6), _row('S_lo', 1.5)]
 CARRIED = [_carried('S_beta_spy', 'SPY'), _carried('S_hi', 'ZZTA'), _carried('S_lo', 'ZZTB')]
 
 
-def run(monkeypatch, flag, s_m=2.0, lines=None, budget=False, max_nav_frac=1.0):
+def run(monkeypatch, flag, s_m=2.0, lines=None, budget=False, max_nav_frac=1.0, act_bench=None):
     monkeypatch.setenv('OPENCLAW_EOD_RECONCILE', '1')
     monkeypatch.setenv('OPENCLAW_EOD_SIGNAL_REGISTER', '1')
     for g in ('OPENCLAW_STRATEGY_FOLD', 'OPENCLAW_STRATEGY_CORR_WEIGHT', 'OPENCLAW_STRATEGY_ORTHO_SHADOW',
@@ -48,6 +48,10 @@ def run(monkeypatch, flag, s_m=2.0, lines=None, budget=False, max_nav_frac=1.0):
     else:    monkeypatch.setenv(bz.BENCH_SIZING_ENV, '0')
     monkeypatch.setenv(bz.BETA_BUDGET_ENV, '1' if budget else '0')
     monkeypatch.setattr(bz, 'benchmark_max_nav_frac', lambda default=1.0, conn=None: max_nav_frac)
+    # 2026-12-01: the live comparator is the activation bench (real DB otherwise —
+    # .env loads at import); None here => the forward-S_m patch below is the comparator.
+    monkeypatch.setattr(bz, 'activation_bench_sharpe',
+                        lambda regime_state, *, instrument_class='equity', conn=None: act_bench)
     monkeypatch.setattr(_sizer, '_load_approved_carried_signals',
                         lambda weight_by_strat, cadence_by_strat=None, **_kw: list(CARRIED))
     monkeypatch.setattr(_sizer, '_load_lambda', lambda default=2.0, *, intraday=False: LAM)
@@ -83,15 +87,27 @@ def test_off_is_byte_identical_and_logs_shadow(monkeypatch):
 
 
 def test_on_applies_hurdle(monkeypatch):
-    # max_nav_frac lifted out of the way: SPY's 2.0/2.6 share of the 2x gross is
-    # 153.8% of NAV and the D-4' clamp (default 1.0, applied whenever rule C
-    # applies since 2026-10-26) would bind; the clamp has its own tests below.
+    # max_nav_frac lifted out of the way: SPY's share of the 2x gross would
+    # otherwise hit the D-4' clamp (default 1.0, applied whenever rule C
+    # applies since 2026-10-26); the clamp has its own tests below.
     t = targets(run(monkeypatch, flag=True, max_nav_frac=10.0))
-    # after hurdle: SPY 2.0 (exempt), ZZTA 0.6, ZZTB dropped -> gross 2.6
+    # 2026-12-01 ruling: DROP-ONLY. SPY 2.0 (exempt), ZZTA keeps its raw 2.6
+    # (no excess subtraction), ZZTB 1.5 < 2.0 dropped -> gross 4.6
     gross = LAM * NAV
     assert 'ZZTB' not in t
-    assert abs(t['ZZTA'] - gross * 0.6 / 2.6) < 1e-6
-    assert abs(t['SPY'] - gross * 2.0 / 2.6) < 1e-6     # benchmark ticker keeps its full S_adj
+    assert abs(t['ZZTA'] - gross * 2.6 / 4.6) < 1e-6
+    assert abs(t['SPY'] - gross * 2.0 / 4.6) < 1e-6     # benchmark ticker keeps its full S_adj
+
+
+def test_activation_bench_is_the_comparator_when_present(monkeypatch):
+    # The activation bench (0.9378) wins over the forward S_m (2.0): ZZTB 1.5
+    # now clears the hurdle and nothing is dropped; the line names the source.
+    lines = []
+    t = targets(run(monkeypatch, flag=True, lines=lines, max_nav_frac=10.0, act_bench=0.9378))
+    gross = LAM * NAV
+    assert set(t) == {'SPY', 'ZZTA', 'ZZTB'}
+    assert abs(t['ZZTB'] - gross * 1.5 / 6.1) < 1e-6
+    assert any(l.startswith('bench_sizing.apply[LOW_VOL]: S_m=0.94') and l.endswith('src=activation_bench') for l in lines)
 
 
 def test_on_with_no_s_m_falls_back_to_raw(monkeypatch):
@@ -108,11 +124,12 @@ def test_budget_applies_only_with_both_flags(monkeypatch):
     # below for the dedicated cap coverage).
     t = targets(run(monkeypatch, flag=True, budget=True, max_nav_frac=10.0, lines=lines))
     gross = LAM * NAV
-    # pool = 2.0 (ZZTA hands S_m) + 1.5 (ZZTB dropped, whole |S|) = 3.5; SPY = 2.0 + 3.5 = 5.5 of Σ 6.1
+    # 2026-12-01 drop-only: survivors keep raw S_adj, so the pool is ONLY the dropped
+    # conviction — ZZTB 1.5; SPY = 2.0 + 1.5 = 3.5, ZZTA 2.6, Σ 6.1 (conserved)
     assert 'ZZTB' not in t
-    assert abs(t['ZZTA'] - gross * 0.6 / 6.1) < 1e-6
-    assert abs(t['SPY'] - gross * 5.5 / 6.1) < 1e-6
-    assert any('bench_sizing.apply[LOW_VOL]' in l and 'beta_budget=apply pool=3.5' in l for l in lines)
+    assert abs(t['ZZTA'] - gross * 2.6 / 6.1) < 1e-6
+    assert abs(t['SPY'] - gross * 3.5 / 6.1) < 1e-6
+    assert any('bench_sizing.apply[LOW_VOL]' in l and 'beta_budget=apply pool=1.5' in l for l in lines)
 
 
 def test_budget_flag_alone_is_rule_c_shadow_and_prints_budget_shadow(monkeypatch):
@@ -120,7 +137,7 @@ def test_budget_flag_alone_is_rule_c_shadow_and_prints_budget_shadow(monkeypatch
     t = targets(run(monkeypatch, flag=False, budget=True, lines=lines))
     gross = LAM * NAV
     assert abs(t['SPY'] - gross * 2.0 / 6.1) < 1e-6           # raw S_adj book, byte-identical to today
-    assert any('bench_sizing.shadow[LOW_VOL]' in l and 'beta_budget=shadow pool=3.5' in l for l in lines)
+    assert any('bench_sizing.shadow[LOW_VOL]' in l and 'beta_budget=shadow pool=1.5' in l for l in lines)
 
 
 def test_rule_c_on_budget_off_sizes_benchmark_on_its_own_conviction(monkeypatch):
@@ -128,8 +145,8 @@ def test_rule_c_on_budget_off_sizes_benchmark_on_its_own_conviction(monkeypatch)
     # the normalizer like any other name, on its own UN-hurdled S_adj (2.0 of 2.6).
     t = targets(run(monkeypatch, flag=True, budget=False, max_nav_frac=10.0))
     gross = LAM * NAV
-    assert abs(t['SPY'] - gross * 2.0 / 2.6) < 1e-6           # Task-wiring behaviour from 2026-08-29
-    assert abs(t['ZZTA'] - gross * 0.6 / 2.6) < 1e-6
+    assert abs(t['SPY'] - gross * 2.0 / 4.6) < 1e-6           # un-hurdled, in the normalizer with raw ZZTA
+    assert abs(t['ZZTA'] - gross * 2.6 / 4.6) < 1e-6          # drop-only (2026-12-01): raw S_adj kept
     assert 'ZZTB' not in t
 
 
@@ -141,21 +158,23 @@ def test_budget_with_no_s_m_falls_back_to_raw(monkeypatch):
 def test_budget_nav_cap_clamps_benchmark_without_redistribution(monkeypatch):
     t = targets(run(monkeypatch, flag=True, budget=True, max_nav_frac=0.5))
     gross = LAM * NAV
-    assert abs(t['SPY'] - 0.5 * NAV) < 1e-6                    # 5.5/6.1 * 200k = 180k -> clamped to 50k
-    assert abs(t['ZZTA'] - gross * 0.6 / 6.1) < 1e-6           # alpha untouched (no renorm-up)
+    assert abs(t['SPY'] - 0.5 * NAV) < 1e-6                    # 3.5/6.1 * 200k = 114.8k -> clamped to 50k
+    assert abs(t['ZZTA'] - gross * 2.6 / 6.1) < 1e-6           # alpha untouched (no renorm-up)
 
 
 def test_nav_cap_clamps_benchmark_with_budget_off(monkeypatch):
     # D-4' (2026-10-26): the clamp keys off rule C having applied, not the budget.
     t = targets(run(monkeypatch, flag=True, budget=False, max_nav_frac=0.5))
     gross = LAM * NAV
-    assert abs(t['SPY'] - 0.5 * NAV) < 1e-6                    # 153.8k -> clamped to 50k
-    assert abs(t['ZZTA'] - gross * 0.6 / 2.6) < 1e-6           # alpha untouched (no renorm-up)
+    assert abs(t['SPY'] - 0.5 * NAV) < 1e-6                    # 2.0/4.6 * 200k = 87k -> clamped to 50k
+    assert abs(t['ZZTA'] - gross * 2.6 / 4.6) < 1e-6           # alpha untouched (no renorm-up)
 
 
 def test_nav_cap_default_frac_binds_with_budget_off(monkeypatch):
-    t = targets(run(monkeypatch, flag=True, budget=False))      # frac 1.0 (default)
-    assert abs(t['SPY'] - NAV) < 1e-6                          # 153.8% NAV -> 100% NAV
+    # drop-only (2026-12-01): SPY's raw share is 2.0/4.6 of 2×NAV = 87 % NAV, under the
+    # default 1.0 clamp — so drop every alpha (s_m above both) to make the clamp bind.
+    t = targets(run(monkeypatch, flag=True, budget=False, s_m=2.7))
+    assert abs(t['SPY'] - NAV) < 1e-6                          # 200 % NAV -> 100 % NAV
 
 
 def test_budget_off_every_alpha_dropped_benchmark_alone_is_one_nav_not_lambda_nav(monkeypatch, caplog):

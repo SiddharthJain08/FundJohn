@@ -248,3 +248,58 @@ def test_max_nav_frac_above_one_is_kept_but_warned(caplog):
     with caplog.at_level(logging.WARNING, logger='execution.benchmark_sizing'):
         assert bz.benchmark_max_nav_frac(conn=_Conn({bz.MAX_NAV_FRAC_KEY: '1.5'})) == 1.5
     assert '> 1.0' in caplog.text
+
+
+# ── 2026-12-01 ruling: activation bench as the comparator; drop-only hurdle ──
+import json as _json
+
+
+def test_hurdle_drop_only_keeps_raw_s_adj():
+    w = {'SPY': 2.0, 'ZZTA': 2.6, 'ZZTB': 1.5, 'ZZTS': -2.4}
+    out, dropped = bz.apply_benchmark_hurdle(w, 2.0, {'SPY'}, subtract=False)
+    assert out == {'SPY': 2.0, 'ZZTA': 2.6, 'ZZTS': -2.4}   # survivors unchanged, sign kept
+    assert dropped == ['ZZTB']
+    out2, dropped2 = bz.apply_benchmark_hurdle({'ZZTA': 2.0}, 2.0, set(), subtract=False)
+    assert out2 == {} and dropped2 == ['ZZTA']            # tie still drops
+
+
+class _KvCur:
+    def __init__(self, rows): self.rows, self._v = rows, None
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, params): self._v = self.rows.get(params[0])
+    def fetchone(self): return (self._v,) if self._v is not None else None
+
+
+class _KvConn:
+    def __init__(self, rows): self.rows = rows
+    def cursor(self): return _KvCur(self.rows)
+
+
+def test_activation_bench_sharpe_reads_the_class_key():
+    conn = _KvConn({bz.ACTIVATION_BENCH_KEY: _json.dumps({'LOW_VOL': 0.9378, 'CRISIS': 1.575}),
+                    bz.ACTIVATION_BENCH_KEY_CRYPTO: _json.dumps({'LOW_VOL': 0.86, 'HIGH_VOL': -0.4882})})
+    assert bz.activation_bench_sharpe('LOW_VOL', conn=conn) == 0.9378
+    assert bz.activation_bench_sharpe('LOW_VOL', instrument_class='crypto', conn=conn) == 0.86
+    assert bz.activation_bench_sharpe('HIGH_VOL', instrument_class='crypto', conn=conn) == -0.4882
+    assert bz.activation_bench_sharpe('HIGH_VOL', conn=conn) is None            # regime missing
+    assert bz.activation_bench_sharpe('LOW_VOL', conn=_KvConn({})) is None     # row missing
+    assert bz.activation_bench_sharpe('LOW_VOL', conn=_KvConn({bz.ACTIVATION_BENCH_KEY: '{bad'})) is None
+
+
+def test_sizing_comparator_prefers_activation_bench_then_forward_s_m(monkeypatch):
+    conn = _KvConn({bz.ACTIVATION_BENCH_KEY: _json.dumps({'LOW_VOL': 0.9378})})
+    monkeypatch.setattr(bz, 'regime_benchmark_sharpe_for_sizing', lambda *a, **k: 1.073)
+    monkeypatch.setattr(bz, 'load_benchmark_horizon', lambda conn=None: 1)
+    assert bz.sizing_comparator('LOW_VOL', date(2026, 12, 1), conn=conn) == (0.9378, 'activation_bench')
+    assert bz.sizing_comparator('HIGH_VOL', date(2026, 12, 1), conn=conn) == (1.073, 'forward_s_m_fallback')
+    monkeypatch.setattr(bz, 'regime_benchmark_sharpe_for_sizing', lambda *a, **k: None)
+    assert bz.sizing_comparator('HIGH_VOL', date(2026, 12, 1), conn=conn) == (None, 'none')
+
+
+def test_shadow_line_src_token_is_appended_only_when_given():
+    before = {'SPY': 2.0, 'ZZTA': 2.6, 'ZZTB': 1.5}
+    after, dropped = bz.apply_benchmark_hurdle(before, 2.0, {'SPY'}, subtract=False)
+    line = bz.shadow_line('LOW_VOL', 2.0, before, after, dropped, {'SPY'}, 1000.0, src='activation_bench')
+    assert line.endswith(' src=activation_bench')
+    assert ' src=' not in bz.shadow_line('LOW_VOL', 2.0, before, after, dropped, {'SPY'}, 1000.0)

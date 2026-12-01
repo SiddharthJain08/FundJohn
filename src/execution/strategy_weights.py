@@ -713,7 +713,9 @@ def _effective_sharpe(bt: dict | None, live: dict | None):
 def _benchmark_sleeve_effective_sharpe(strategy_id: str, regime: str, eff,
                                        bench_ids: set, s_m_by_regime: dict, *,
                                        floor_zero: bool = False):
-    """Benchmark sleeves are weighted on S_m, not on their own backtest sleeve.
+    """Benchmark sleeves are weighted on the comparator vector handed in
+    (since 2026-12-01 the ACTIVATION BENCH = the sleeve's own in-regime backtest
+    Sharpe; before that the forward S_m — history below).
 
     Operator ruling 2026-08-30: the beta sleeve must BE the buy-and-hold SPY
     benchmark. Its backtest sleeves equal S_m exactly before cost (verified
@@ -744,21 +746,29 @@ def _benchmark_sleeve_effective_sharpe(strategy_id: str, regime: str, eff,
 
 
 def _load_benchmark_regime_sharpe(conn, regimes, *, benchmark: str = 'SPY') -> dict:
-    """{regime: S_m or None} for the given regimes, via the sizer's provider
-    (benchmark-keyed schema-3 pipeline_config cache; computes + persists the
-    benchmark's grid once per run_date if stale). `benchmark` selects the
-    partition by the provider's default (BTC-USD -> crypto regimes, 365-day).
-    Any failure -> {} (the sleeve keeps its backtest value; logged)."""
+    """{regime: comparator or None} for the given regimes.
+
+    2026-12-01 (operator ruling): the sleeve's conviction is the ACTIVATION BENCH
+    — the sleeve's own in-regime backtest Sharpe (pipeline_config.
+    strategy_activation_bench_sharpe, `_crypto` for BTC-USD), the same number
+    rule C hurdles alpha against and activation judges eligibility with. The
+    forward S_m (benchmark_sizing.regime_benchmark_sharpe_for_sizing) is only
+    the per-regime FALLBACK when the activation key has no entry. Any failure
+    -> {} (the sleeve keeps its backtest value; logged)."""
     try:
         from datetime import date as _date
-        from execution.benchmark_sizing import (regime_benchmark_sharpe_for_sizing,
-                                                load_benchmark_horizon)
-        h = load_benchmark_horizon(conn=conn)
+        from execution.benchmark_sizing import sizing_comparator
         today = _date.today()
-        return {R: regime_benchmark_sharpe_for_sizing(R, today, benchmark=benchmark, conn=conn, horizon=h)
-                for R in regimes}
+        cls = 'crypto' if benchmark == 'BTC-USD' else 'equity'
+        out = {}
+        for R in regimes:
+            v, src = sizing_comparator(R, today, instrument_class=cls, benchmark=benchmark, conn=conn)
+            out[R] = v
+            if v is not None and src != 'activation_bench':
+                logger.warning('strategy_weights: %s/%s sleeve comparator from %s (%.3f)', benchmark, R, src, v)
+        return out
     except Exception as e:
-        logger.warning('strategy_weights: S_m unavailable for benchmark sleeves (%s: %s); '
+        logger.warning('strategy_weights: comparator unavailable for benchmark sleeves (%s: %s); '
                        'sleeves keep their backtest sharpe', type(e).__name__, e)
         return {}
 
@@ -841,7 +851,7 @@ def rebuild(trigger: str = 'manual', verbose: bool = False) -> list[StrategyWeig
                     s['strategy_id'], R, eff, bench_ids, s_m_by_bench.get(_sb) or {},
                     floor_zero=(_sc == 'crypto'))
                 if _bench_override:
-                    logger.info('strategy_weights: %s/%s benchmark sleeve weighted on S_m[%s]=%.3f '
+                    logger.info('strategy_weights: %s/%s benchmark sleeve weighted on bench[%s]=%.3f '
                                 '(backtest sleeve %s)', s['strategy_id'], R, _sb, eff,
                                 'n/a' if bt_s is None else f'{bt_s:.3f}')
                 if not _is_sizeable_sharpe(eff):

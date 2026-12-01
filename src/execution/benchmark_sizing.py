@@ -1,5 +1,16 @@
 """benchmark_sizing.py — benchmark-relative sizing rule C (spec §2.5).
 
+2026-12-01 (operator ruling): the LIVE comparator is the ACTIVATION BENCH — the
+benchmark sleeve's own in-regime backtest Sharpe (pipeline_config.
+strategy_activation_bench_sharpe[_crypto], the vector activation judges
+eligibility against), via sizing_comparator(). One SPY (one BTC) number for
+both gates: "eligible" and "survives rule C" are the same test, and the sleeve's
+own conviction (strategy_weights) is that same number. Survivors keep their raw
+S_adj (apply_benchmark_hurdle subtract=False): rule C only decides what reaches
+the benchmark tickers. The forward S_m described below remains the FALLBACK when
+the activation key is absent (and bench_realized / dashboard reporting still
+uses it).
+
 Per ticker, after the sizer has rebuilt its sizing basis from the tangency
 S_adj (regime_blended_sizer._sharpe_cadence_path, `ticker_w = defaultdict(float,
 _size_adj)`):
@@ -64,6 +75,58 @@ CACHE_SCHEMA = 3
 BENCHMARK_REGIME_SOURCE = {'BTC-USD': 'crypto'}
 HORIZON_KEY = 'benchmark_horizon_days'
 DEFAULT_HORIZON = 1
+# 2026-12-01: the activation bench vectors (stamped by every activation_assigner
+# --all apply from the sleeve's latest primary run) are the live rule C comparator.
+ACTIVATION_BENCH_KEY = 'strategy_activation_bench_sharpe'
+ACTIVATION_BENCH_KEY_CRYPTO = 'strategy_activation_bench_sharpe_crypto'
+
+
+def activation_bench_sharpe(regime_state: str, *, instrument_class: str = 'equity', conn=None):
+    """The activation bench for regime_state: strategy_activation_bench_sharpe
+    (equity/etp/option) or strategy_activation_bench_sharpe_crypto (crypto) as a
+    finite float, else None (missing row / regime / malformed — logged)."""
+    key = ACTIVATION_BENCH_KEY_CRYPTO if instrument_class == 'crypto' else ACTIVATION_BENCH_KEY
+    own = conn is None
+    try:
+        if own:
+            import psycopg2
+            conn = psycopg2.connect(os.environ['POSTGRES_URI'])
+        with conn.cursor() as cur:
+            cur.execute('SELECT value FROM pipeline_config WHERE key = %s', (key,))
+            row = cur.fetchone()
+        if not row or row[0] is None:
+            return None
+        raw = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        v = raw.get(regime_state) if isinstance(raw, dict) else None
+        v = float(v) if v is not None else None
+        if v is None or not math.isfinite(v):
+            logger.warning('[bench_sizing] %s has no finite %s entry', key, regime_state)
+            return None
+        return v
+    except Exception as e:  # noqa: BLE001
+        logger.warning('[bench_sizing] %s unreadable (%s: %s)', key, type(e).__name__, e)
+        return None
+    finally:
+        if own and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def sizing_comparator(regime_state: str, run_date, *, instrument_class: str = 'equity',
+                      benchmark: str = 'SPY', conn=None, horizon: int | None = None):
+    """(value, src) — the rule C comparator for this cycle (2026-12-01 ruling):
+    the activation bench when present (src='activation_bench'), else the legacy
+    forward S_m (src='forward_s_m_fallback', WARN), else (None, 'none')."""
+    v = activation_bench_sharpe(regime_state, instrument_class=instrument_class, conn=conn)
+    if v is not None:
+        return v, 'activation_bench'
+    logger.warning('[bench_sizing] activation bench unavailable for %s/%s; falling back to the forward S_m',
+                   instrument_class, regime_state)
+    h = horizon if horizon is not None else load_benchmark_horizon(conn=conn)
+    fv = regime_benchmark_sharpe_for_sizing(regime_state, run_date, benchmark=benchmark, conn=conn, horizon=h)
+    return (fv, 'forward_s_m_fallback') if fv is not None else (None, 'none')
 
 
 def bench_relative_sizing_enabled() -> bool:
@@ -236,13 +299,15 @@ def remove_benchmark_correlated(target_usd: dict, bench: str, corr: dict, thr: f
 
 
 def apply_benchmark_hurdle(ticker_w: dict, s_m, bench_tickers: set, *,
-                           floor_zero: bool = False) -> tuple[dict, list]:
+                           floor_zero: bool = False, subtract: bool = True) -> tuple[dict, list]:
     """Pure. Returns (hurdled_weights, dropped_tickers). Never mutates ticker_w.
     s_m None -> copy of the input, nothing dropped (fail-open).
 
     floor_zero (crypto class, Phase 3): the hurdle is max(S_m, 0) — a negative
     BTC S_m (the market losing to cash) must not INFLATE every alt by |S_m|.
-    Off = equity semantics, unchanged."""
+    Off = equity semantics, unchanged.
+    subtract=False (2026-12-01 ruling, what the live sizer passes): drop-only —
+    survivors keep their raw S_adj instead of |S_adj| − S_m. Same tie rule."""
     if s_m is None:
         return dict(ticker_w), []
     s_m = float(s_m)
@@ -257,7 +322,7 @@ def apply_benchmark_hurdle(ticker_w: dict, s_m, bench_tickers: set, *,
             continue
         ex = abs(s) - s_m
         if ex > 0.0:
-            out[tkr] = math.copysign(ex, s)
+            out[tkr] = s if not subtract else math.copysign(ex, s)
         else:
             dropped.append(tkr)
     return out, dropped
@@ -287,7 +352,13 @@ def apply_beta_budget(before: dict, hurdled: dict, s_m, bench_tickers: set) -> t
                        'beta budget skipped this cycle (rule C unchanged)', _short)
         return dict(hurdled), 0.0
     s_m = float(s_m)
-    pool = sum(min(abs(float(s)), s_m) for t, s in before.items() if t not in bench_tickers)
+    # The pool is the conviction rule C actually REMOVED: |before| − |hurdled|
+    # per alpha ticker. With the legacy subtracting hurdle that is min(|S|, S_m)
+    # (a survivor hands exactly S_m, a dropped ticker its whole |S|); with the
+    # drop-only hurdle (2026-12-01) survivors hand nothing — Σ|w| stays conserved
+    # either way.
+    pool = sum(abs(float(s)) - abs(float(hurdled.get(t, 0.0)))
+               for t, s in before.items() if t not in bench_tickers)
     out = dict(hurdled)
     share = pool / len(bench_tickers)
     for b in bench_tickers:
@@ -477,7 +548,7 @@ def shadow_line(regime_state: str, s_m, before: dict, after: dict, dropped: list
                 bench_tickers: set, lam_nav: float, *, mode: str = 'shadow',
                 h: int | None = None, budgeted: dict | None = None,
                 beta_pool: float = 0.0, budget_mode: str = 'shadow',
-                beta_usd_cap: float | None = None) -> str:
+                beta_usd_cap: float | None = None, src: str | None = None) -> str:
     """One line per cycle. Dollar moves are computed by normalizing BOTH books
     to lam_nav (the sizer's Σ|target| = λ·NAV rule) so the diff is in the units
     the book will actually move. `budgeted` (spec 2026-08-30 §3.3) appends the
@@ -503,4 +574,5 @@ def shadow_line(regime_state: str, s_m, before: dict, after: dict, dropped: list
             budget_txt += f' beta_usd_budget_capped={min(beta_b * lam_nav, float(beta_usd_cap)):.0f}'
     return (f'bench_sizing.{mode}[{regime_state}]: S_m={s_m_txt}{h_txt} bench={sorted(bench_tickers)} '
             f'dropped={len(dropped)}/{len(before)} beta_share_before={beta0:.3f} beta_share_after={beta1:.3f} '
-            f'gross_moved_frac={moved:.3f}{budget_txt} dropped_tickers={sorted(dropped)[:15]} top_moves={moves[:10]}')
+            f'gross_moved_frac={moved:.3f}{budget_txt} dropped_tickers={sorted(dropped)[:15]} top_moves={moves[:10]}'
+            + (f' src={src}' if src else ''))
