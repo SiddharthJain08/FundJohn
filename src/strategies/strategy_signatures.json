@@ -370,20 +370,6 @@
       "TRANSITIONING"
     ]
   },
-  "S_ast_trend_following_effect_in_stocks": {
-    "regime_set_hash": "10b0b5eb7bebe610",
-    "direction_hash": "a8f3862b96300e62",
-    "formula_tokens": [
-      "atr",
-      "breakout",
-      "momentum",
-      "regime"
-    ],
-    "regimes": [
-      "LOW_VOL",
-      "TRANSITIONING"
-    ]
-  },
   "S_ast_trend_following_effect_in_stocks_cached": {
     "regime_set_hash": "19c75c513791104b",
     "direction_hash": "a8f3862b96300e62",
@@ -909,40 +895,6 @@
       "TRANSITIONING"
     ]
   },
-  "S_eigenportfolio_collision_penalty": {
-    "regime_set_hash": "c722b3f150c07554",
-    "direction_hash": "ad8944b86def7516",
-    "formula_tokens": [
-      "atr",
-      "correlation",
-      "momentum",
-      "regime",
-      "tilt",
-      "value"
-    ],
-    "regimes": [
-      "HIGH_VOL",
-      "LOW_VOL",
-      "TRANSITIONING"
-    ]
-  },
-  "S_eigenportfolio_collision_penalty_tv2": {
-    "regime_set_hash": "c722b3f150c07554",
-    "direction_hash": "ad8944b86def7516",
-    "formula_tokens": [
-      "atr",
-      "correlation",
-      "momentum",
-      "regime",
-      "tilt",
-      "value"
-    ],
-    "regimes": [
-      "HIGH_VOL",
-      "LOW_VOL",
-      "TRANSITIONING"
-    ]
-  },
   "S_entropic_factor_replication_tv1": {
     "regime_set_hash": "e733c7760e2f0b60",
     "direction_hash": "a8f3862b96300e62",
@@ -1258,19 +1210,6 @@
       "TRANSITIONING"
     ]
   },
-  "S_index_trend_filtered_orb": {
-    "regime_set_hash": "10b0b5eb7bebe610",
-    "direction_hash": "a8f3862b96300e62",
-    "formula_tokens": [
-      "atr",
-      "breakout",
-      "regime"
-    ],
-    "regimes": [
-      "LOW_VOL",
-      "TRANSITIONING"
-    ]
-  },
   "S_industry_momentum_moskowitz": {
     "regime_set_hash": "10b0b5eb7bebe610",
     "direction_hash": "ad8944b86def7516",
@@ -1508,6 +1447,33 @@
     ],
     "regimes": [
       "LOW_VOL"
+    ]
+  },
+  "S_markov_switching_qqq_crash_timing": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "f2a0793adc86d594",
+    "formula_tokens": [
+      "regime"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ]
+  },
+  "S_markov_switching_qqq_crash_timing_tv2": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "f2a0793adc86d594",
+    "formula_tokens": [
+      "atm",
+      "regime",
+      "rv",
+      "weighted"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
     ]
   },
   "S_micro_alpha_elastic_net": {
@@ -2265,6 +2231,21 @@
       "TRANSITIONING"
     ]
   },
+  "S_wasserstein_breadth_minvar_tv2": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "a8f3862b96300e62",
+    "formula_tokens": [
+      "atr",
+      "correlation",
+      "regime",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ]
+  },
   "S_weekend_effect_monday_short": {
     "regime_set_hash": "c722b3f150c07554",
     "direction_hash": "1bf63c90337ee1c5",
@@ -2309,21 +2290,6 @@
       "HIGH_VOL",
       "LOW_VOL",
       "NEUTRAL",
-      "TRANSITIONING"
-    ]
-  },
-  "S_wti_brent_spread_mean_reversion": {
-    "regime_set_hash": "c722b3f150c07554",
-    "direction_hash": "ad8944b86def7516",
-    "formula_tokens": [
-      "mean_reversion",
-      "regime",
-      "reversion",
-      "value"
-    ],
-    "regimes": [
-      "HIGH_VOL",
-      "LOW_VOL",
       "TRANSITIONING"
     ]
   },
@@ -4731,5 +4697,91 @@
     ],
     "ejected": true,
     "ejected_at": "2026-11-21"
+  },
+  "S_ast_trend_following_effect_in_stocks": {
+    "regime_set_hash": "10b0b5eb7bebe610",
+    "direction_hash": "a8f3862b96300e62",
+    "formula_tokens": [
+      "atr",
+      "breakout",
+      "momentum",
+      "regime"
+    ],
+    "regimes": [
+      "LOW_VOL",
+      "TRANSITIONING"
+    ],
+    "ejected": true,
+    "ejected_at": "2026-11-28"
+  },
+  "S_eigenportfolio_collision_penalty": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "ad8944b86def7516",
+    "formula_tokens": [
+      "atr",
+      "correlation",
+      "momentum",
+      "regime",
+      "tilt",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ],
+    "ejected": true,
+    "ejected_at": "2026-11-28"
+  },
+  "S_eigenportfolio_collision_penalty_tv2": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "ad8944b86def7516",
+    "formula_tokens": [
+      "atr",
+      "correlation",
+      "momentum",
+      "regime",
+      "tilt",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ],
+    "ejected": true,
+    "ejected_at": "2026-11-28"
+  },
+  "S_index_trend_filtered_orb": {
+    "regime_set_hash": "10b0b5eb7bebe610",
+    "direction_hash": "a8f3862b96300e62",
+    "formula_tokens": [
+      "atr",
+      "breakout",
+      "regime"
+    ],
+    "regimes": [
+      "LOW_VOL",
+      "TRANSITIONING"
+    ],
+    "ejected": true,
+    "ejected_at": "2026-11-28"
+  },
+  "S_wti_brent_spread_mean_reversion": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "ad8944b86def7516",
+    "formula_tokens": [
+      "mean_reversion",
+      "regime",
+      "reversion",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ],
+    "ejected": true,
+    "ejected_at": "2026-11-28"
   }
 }
