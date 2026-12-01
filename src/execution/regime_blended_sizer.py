@@ -3105,36 +3105,98 @@ def _load_recent_risk_exits(days: float) -> dict:
     breached the loss threshold — adding to it is exactly the behaviour the
     cooldown exists to stop. DRY-RUN rows do NOT: nothing was exited.
 
-    Fail-open ({}) on any error, matching _load_recent_stopouts."""
+    Fail-open ({}) on any error, matching _load_recent_stopouts.
+
+    WAIVERS (operator 2026-12-01): pipeline_config.risk_exit_cooldown_waivers is
+    a JSON list of {"from": iso-utc, "to": iso-utc, "reason": str}. Fires /
+    liquidations whose timestamp falls inside a waiver window do NOT start a
+    cooldown. First use: the 2026-11-27 09:30 ET account-breaker whole-book
+    flatten (73 fires / 68 tickers) was a TIMING incident (the 11-25 execute
+    spill-over), not ticker movement — a 7-day re-entry ban on 68 names was
+    the wrong lesson. Audit rows are never edited; the waiver is read-side."""
     out: dict = {}
     try:
         import psycopg2
         with psycopg2.connect(os.environ['POSTGRES_URI']) as c, c.cursor() as cur:
+            waivers = _load_risk_exit_waivers(cur)
             cur.execute('''
-                SELECT ticker, position_qty
+                SELECT ticker, position_qty, ts_utc
                 FROM circuit_breaker_fires
                 WHERE ts_utc >= NOW() - (%s || ' days')::interval
                   AND COALESCE(close_result_json->>'dry_run', 'false') <> 'true'
                   AND position_qty IS NOT NULL
                   AND position_qty <> 0
             ''', (int(max(1, days)),))
-            for tkr, qty in cur.fetchall():
+            waived = 0
+            for tkr, qty, ts in cur.fetchall():
+                if _in_waiver(ts, waivers):
+                    waived += 1
+                    continue
                 out[tkr] = 1 if float(qty) > 0 else -1
+            if waived:
+                logger.info('entry_hygiene: %d breaker fire(s) inside a risk_exit_cooldown_waivers '
+                            'window ignored (%d waiver window(s))', waived, len(waivers))
             # Forced liquidations (operator-only since the 2026-05-19 redeploy
             # switch). side_closed names the side that WAS held.
             cur.execute('''
-                SELECT symbol, side_closed
+                SELECT symbol, side_closed, triggered_at
                 FROM alpaca_liquidations
                 WHERE triggered_at >= NOW() - (%s || ' days')::interval
                   AND result_status IN ('closed', 'filled')
             ''', (int(max(1, days)),))
-            for sym, side in cur.fetchall():
+            for sym, side, ts in cur.fetchall():
+                if _in_waiver(ts, waivers):
+                    continue
                 out[sym] = -1 if str(side or '').startswith('short') else 1
     except Exception as e:  # noqa: BLE001
         logger.warning('entry_hygiene: risk-exit lookup failed (%s) — '
                        'breaker/liquidation cooldown skipped', e)
         return {}
     return out
+
+
+RISK_EXIT_WAIVERS_KEY = 'risk_exit_cooldown_waivers'
+
+
+def _load_risk_exit_waivers(cur) -> list:
+    """[(from_dt, to_dt)] in UTC from pipeline_config.risk_exit_cooldown_waivers
+    (JSON list of {"from","to","reason"}). Malformed entries are skipped with a
+    WARN; a missing/unreadable row ⇒ [] (no waiver — the cooldown stands)."""
+    import json as _json
+    from datetime import datetime as _dt, timezone as _tz
+    try:
+        cur.execute('SELECT value FROM pipeline_config WHERE key = %s', (RISK_EXIT_WAIVERS_KEY,))
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            return []
+        raw = row[0] if isinstance(row[0], list) else _json.loads(row[0])
+    except Exception as e:  # noqa: BLE001
+        logger.warning('entry_hygiene: %s unreadable (%s) — no waiver applied', RISK_EXIT_WAIVERS_KEY, e)
+        return []
+    out = []
+    for w in raw if isinstance(raw, list) else []:
+        try:
+            a = _dt.fromisoformat(str(w['from']).replace('Z', '+00:00'))
+            b = _dt.fromisoformat(str(w['to']).replace('Z', '+00:00'))
+            if a.tzinfo is None:
+                a = a.replace(tzinfo=_tz.utc)
+            if b.tzinfo is None:
+                b = b.replace(tzinfo=_tz.utc)
+            if b >= a:
+                out.append((a, b))
+        except Exception as e:  # noqa: BLE001
+            logger.warning('entry_hygiene: skipping malformed waiver %r (%s)', w, e)
+    return out
+
+
+def _in_waiver(ts, waivers: list) -> bool:
+    """True when ts (tz-aware or naive-UTC) falls inside any (from, to) window."""
+    if not waivers or ts is None:
+        return False
+    from datetime import timezone as _tz
+    if getattr(ts, 'tzinfo', None) is None:
+        ts = ts.replace(tzinfo=_tz.utc)
+    return any(a <= ts <= b for a, b in waivers)
 
 
 def _load_recent_stopouts(days: float) -> dict:

@@ -196,3 +196,70 @@ def test_gate_sits_inside_the_shared_emission_tail():
     module = inspect.getsource(rbs)
     # Exactly one call site: the definition plus this single invocation.
     assert module.count('_apply_entry_hygiene_gate(') == 2
+
+
+# ── 2026-12-01: risk-exit cooldown WAIVER windows (pipeline_config.risk_exit_cooldown_waivers) ──
+from datetime import datetime, timezone, timedelta
+import json as _json
+from execution import regime_blended_sizer as _rbs
+
+
+class _WCur:
+    def __init__(self, waiver_value, fires, liqs):
+        self._wv, self._fires, self._liqs = waiver_value, fires, liqs
+        self._q = None
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, params=()):
+        self._q = sql
+    def fetchone(self):
+        return (self._wv,) if self._wv is not None else None
+    def fetchall(self):
+        return self._fires if 'circuit_breaker_fires' in self._q else self._liqs
+
+
+class _WConn:
+    def __init__(self, cur): self._cur = cur
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def cursor(self): return self._cur
+
+
+def _stub_db(monkeypatch, waiver_value, fires, liqs):
+    import psycopg2
+    monkeypatch.setenv('POSTGRES_URI', 'postgresql://stub')
+    monkeypatch.setattr(psycopg2, 'connect', lambda *a, **k: _WConn(_WCur(waiver_value, fires, liqs)))
+
+
+def test_waiver_parsing_and_membership():
+    cur = _WCur(_json.dumps([{"from": "2026-11-27T14:30:00Z", "to": "2026-11-27T14:45:00Z", "reason": "x"},
+                             {"from": "bad", "to": "2026-11-27T14:45:00Z"},            # skipped
+                             {"from": "2026-11-28T00:00:00Z", "to": "2026-11-27T00:00:00Z"}]),  # to < from: skipped
+                [], [])
+    w = _rbs._load_risk_exit_waivers(cur)
+    assert len(w) == 1
+    inside = datetime(2026, 11, 27, 14, 31, tzinfo=timezone.utc)
+    naive_inside = datetime(2026, 11, 27, 14, 40)                      # naive = UTC
+    outside = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
+    assert _rbs._in_waiver(inside, w) and _rbs._in_waiver(naive_inside, w)
+    assert not _rbs._in_waiver(outside, w) and not _rbs._in_waiver(None, w)
+    assert _rbs._load_risk_exit_waivers(_WCur(None, [], [])) == []
+    assert _rbs._load_risk_exit_waivers(_WCur('{not json', [], [])) == []
+
+
+def test_waived_fires_do_not_start_a_cooldown_but_others_do(monkeypatch):
+    waiver = _json.dumps([{"from": "2026-11-27T14:30:00Z", "to": "2026-11-27T14:45:00Z", "reason": "timing incident"}])
+    fires = [('AKTS', 21.0, datetime(2026, 11, 27, 14, 31, tzinfo=timezone.utc)),   # inside → waived
+             ('SNDK', 8.0, datetime(2026, 11, 29, 13, 40, tzinfo=timezone.utc)),    # outside → cooldown
+             ('XYZ', -5.0, datetime(2026, 11, 27, 14, 44, 59, tzinfo=timezone.utc))]  # inside → waived
+    liqs = [('ABC', 'long', datetime(2026, 11, 27, 14, 35, tzinfo=timezone.utc)),    # inside → waived
+            ('DEF', 'short', datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc))]    # outside → cooldown
+    _stub_db(monkeypatch, waiver, fires, liqs)
+    out = _rbs._load_recent_risk_exits(7)
+    assert out == {'SNDK': 1, 'DEF': -1}
+
+
+def test_no_waiver_row_keeps_every_fire(monkeypatch):
+    fires = [('AKTS', 21.0, datetime(2026, 11, 27, 14, 31, tzinfo=timezone.utc))]
+    _stub_db(monkeypatch, None, fires, [])
+    assert _rbs._load_recent_risk_exits(7) == {'AKTS': 1}
