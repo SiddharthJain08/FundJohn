@@ -61,8 +61,8 @@ def run(monkeypatch, rows, carried, corr_spy=None, bench_flag='1'):
         monkeypatch.setattr(_sizer, '_apply_asset_corr_cap', corr_spy)
     else:
         monkeypatch.setattr(_sizer, '_apply_asset_corr_cap', lambda t, *a, **k: t)
-    monkeypatch.setattr(bz, 'activation_bench_sharpe',   # 2026-12-01: pin the comparator to the patched forward S_m
-                        lambda regime_state, *, instrument_class='equity', conn=None: None)
+    monkeypatch.setattr(bz, 'activation_bench_sharpe',   # 2026-12-01: the comparator is the activation bench; pin it
+                        lambda regime_state, *, instrument_class='equity', conn=None: 2.0)
     with _mock.patch('execution.strategy_weights.load_current', return_value=list(rows)), \
          _mock.patch('execution.benchmark_sleeve.load_benchmark_sleeve_ids', return_value={'S_beta_spy'}), \
          _mock.patch('execution.benchmark_sizing.regime_benchmark_sharpe_for_sizing', return_value=2.0):
@@ -76,10 +76,10 @@ def targets(orders):
 
 
 def test_benchmark_ticker_not_capped_alpha_still_capped(monkeypatch):
-    # SPY 2.0 (exempt) + ZZTA 2.6 (drop-only since 2026-12-01: raw kept). gross 4.6 -> SPY raw share 87k.
+    # SPY 2.0 (exempt) + ZZTA 2.6 -> hurdled 0.6. gross 2.6 -> SPY raw share 153.8k.
     t = targets(run(monkeypatch, [_row('S_beta_spy', 2.0), _row('S_hi', 2.6)],
                     [_carried('S_beta_spy', 'SPY'), _carried('S_hi', 'ZZTA')]))
-    assert abs(t['SPY'] - LAM * NAV * 2.0 / 4.6) < 1e-6          # uncapped (cap would be 60k)
+    assert abs(t['SPY'] - LAM * NAV * 2.0 / 2.6) < 1e-6          # uncapped (cap would be 60k)
     assert t['ZZTA'] <= CAP * (2.6 + 1.0) * LAM * NAV + 1e-6    # alpha cap formula still reads raw S_adj
 
 

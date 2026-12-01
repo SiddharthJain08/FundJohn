@@ -254,15 +254,6 @@ def test_max_nav_frac_above_one_is_kept_but_warned(caplog):
 import json as _json
 
 
-def test_hurdle_drop_only_keeps_raw_s_adj():
-    w = {'SPY': 2.0, 'ZZTA': 2.6, 'ZZTB': 1.5, 'ZZTS': -2.4}
-    out, dropped = bz.apply_benchmark_hurdle(w, 2.0, {'SPY'}, subtract=False)
-    assert out == {'SPY': 2.0, 'ZZTA': 2.6, 'ZZTS': -2.4}   # survivors unchanged, sign kept
-    assert dropped == ['ZZTB']
-    out2, dropped2 = bz.apply_benchmark_hurdle({'ZZTA': 2.0}, 2.0, set(), subtract=False)
-    assert out2 == {} and dropped2 == ['ZZTA']            # tie still drops
-
-
 class _KvCur:
     def __init__(self, rows): self.rows, self._v = rows, None
     def __enter__(self): return self
@@ -287,19 +278,22 @@ def test_activation_bench_sharpe_reads_the_class_key():
     assert bz.activation_bench_sharpe('LOW_VOL', conn=_KvConn({bz.ACTIVATION_BENCH_KEY: '{bad'})) is None
 
 
-def test_sizing_comparator_prefers_activation_bench_then_forward_s_m(monkeypatch):
+def test_sizing_comparator_is_the_activation_bench_with_no_forward_fallback(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.ERROR, logger='execution.benchmark_sizing')
     conn = _KvConn({bz.ACTIVATION_BENCH_KEY: _json.dumps({'LOW_VOL': 0.9378})})
-    monkeypatch.setattr(bz, 'regime_benchmark_sharpe_for_sizing', lambda *a, **k: 1.073)
-    monkeypatch.setattr(bz, 'load_benchmark_horizon', lambda conn=None: 1)
+    forward = []
+    monkeypatch.setattr(bz, 'regime_benchmark_sharpe_for_sizing', lambda *a, **k: forward.append(1) or 1.073)
     assert bz.sizing_comparator('LOW_VOL', date(2026, 12, 1), conn=conn) == (0.9378, 'activation_bench')
-    assert bz.sizing_comparator('HIGH_VOL', date(2026, 12, 1), conn=conn) == (1.073, 'forward_s_m_fallback')
-    monkeypatch.setattr(bz, 'regime_benchmark_sharpe_for_sizing', lambda *a, **k: None)
+    # regime missing from the bench row: None + ERROR, the forward S_m is never consulted
     assert bz.sizing_comparator('HIGH_VOL', date(2026, 12, 1), conn=conn) == (None, 'none')
+    assert forward == []
+    assert any('ACTIVATION BENCH MISSING' in r.getMessage() for r in caplog.records)
 
 
 def test_shadow_line_src_token_is_appended_only_when_given():
     before = {'SPY': 2.0, 'ZZTA': 2.6, 'ZZTB': 1.5}
-    after, dropped = bz.apply_benchmark_hurdle(before, 2.0, {'SPY'}, subtract=False)
+    after, dropped = bz.apply_benchmark_hurdle(before, 2.0, {'SPY'})
     line = bz.shadow_line('LOW_VOL', 2.0, before, after, dropped, {'SPY'}, 1000.0, src='activation_bench')
     assert line.endswith(' src=activation_bench')
     assert ' src=' not in bz.shadow_line('LOW_VOL', 2.0, before, after, dropped, {'SPY'}, 1000.0)

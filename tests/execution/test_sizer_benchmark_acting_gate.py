@@ -48,7 +48,7 @@ def run(monkeypatch, rows, carried, bench_ids, params=None):
     monkeypatch.setattr(_sizer, '_apply_asset_corr_cap', lambda t, *a, **k: t)
     monkeypatch.setattr(_sizer, '_post_corr_cumsharpe_log', lambda line: None)
     monkeypatch.setattr(_sizer, '_maybe_flatten_zero_conviction', lambda *a, **k: None)
-    monkeypatch.setattr(bz, 'activation_bench_sharpe',   # 2026-12-01: pin the comparator to the patched forward S_m
+    monkeypatch.setattr(bz, 'activation_bench_sharpe',   # 2026-12-01: the comparator is the activation bench; pin it
                         lambda regime_state, *, instrument_class='equity', conn=None: None)
     with _mock.patch('execution.strategy_weights.load_current', return_value=list(rows)), \
          _mock.patch('execution.benchmark_sleeve.load_benchmark_sleeve_ids', return_value=set(bench_ids)), \
@@ -111,8 +111,8 @@ def run_rulec(monkeypatch, rows, carried, bench_ids, s_m=0.8, params=None):
     monkeypatch.setattr(_sizer, '_maybe_flatten_zero_conviction', lambda *a, **k: None)
     import execution.benchmark_sizing as _bsz
     monkeypatch.setattr(_bsz, 'benchmark_max_nav_frac', lambda default=1.0, conn=None: 1.0)
-    monkeypatch.setattr(bz, 'activation_bench_sharpe',   # 2026-12-01: pin the comparator to the patched forward S_m
-                        lambda regime_state, *, instrument_class='equity', conn=None: None)
+    monkeypatch.setattr(bz, 'activation_bench_sharpe',   # 2026-12-01: the comparator is the activation bench; pin it
+                        lambda regime_state, *, instrument_class='equity', conn=None: s_m)
     with _mock.patch('execution.strategy_weights.load_current', return_value=list(rows)), \
          _mock.patch('execution.benchmark_sleeve.load_benchmark_sleeve_ids', return_value=set(bench_ids)), \
          _mock.patch('execution.benchmark_sizing.regime_benchmark_sharpe_for_sizing', return_value=s_m):
@@ -148,9 +148,7 @@ def test_survivors_and_bench_consume_the_full_gross_budget(monkeypatch):
     t = targets(run_rulec(monkeypatch, rows, book, {'S_beta_spy'}))
     gross = sum(abs(v) for v in t.values())
     # The per-ticker conviction cap shaves without redistributing, so the
-    # gross lands somewhat below λ·NAV (84.5% in this fixture under the
-    # subtracting hurdle; 79.4% since the 2026-12-01 drop-only hurdle keeps
-    # ZZTA's raw 3.0 and the cap shaves it harder). The defect this pins
-    # against left only ~62% deployed (2026-09-08 live: 124/200).
-    assert gross > 0.75 * LAM * NAV, \
+    # gross lands somewhat below λ·NAV (84.5% in this fixture). The defect
+    # this pins against left only ~62% deployed (2026-09-08 live: 124/200).
+    assert gross > 0.8 * LAM * NAV, \
         f'gross {gross:.0f} should approach lam*NAV={LAM * NAV:.0f} over the survivors'

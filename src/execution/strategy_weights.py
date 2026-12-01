@@ -751,10 +751,11 @@ def _load_benchmark_regime_sharpe(conn, regimes, *, benchmark: str = 'SPY') -> d
     2026-12-01 (operator ruling): the sleeve's conviction is the ACTIVATION BENCH
     — the sleeve's own in-regime backtest Sharpe (pipeline_config.
     strategy_activation_bench_sharpe, `_crypto` for BTC-USD), the same number
-    rule C hurdles alpha against and activation judges eligibility with. The
-    forward S_m (benchmark_sizing.regime_benchmark_sharpe_for_sizing) is only
-    the per-regime FALLBACK when the activation key has no entry. Any failure
-    -> {} (the sleeve keeps its backtest value; logged)."""
+    rule C hurdles alpha against and activation judges eligibility with. No
+    forward-S_m fallback (operator 2026-12-01 01:13Z): a regime with no bench
+    entry comes back None and the sleeve keeps its own backtest value for that
+    regime (which IS the bench's source); the system check
+    `activation_bench_rows` flags the gap. Any failure -> {} (logged)."""
     try:
         from datetime import date as _date
         from execution.benchmark_sizing import sizing_comparator
@@ -764,8 +765,9 @@ def _load_benchmark_regime_sharpe(conn, regimes, *, benchmark: str = 'SPY') -> d
         for R in regimes:
             v, src = sizing_comparator(R, today, instrument_class=cls, benchmark=benchmark, conn=conn)
             out[R] = v
-            if v is not None and src != 'activation_bench':
-                logger.warning('strategy_weights: %s/%s sleeve comparator from %s (%.3f)', benchmark, R, src, v)
+            if v is None:
+                logger.warning('strategy_weights: %s/%s has no activation bench entry; sleeve keeps its '
+                               'backtest sharpe for that regime', benchmark, R)
         return out
     except Exception as e:
         logger.warning('strategy_weights: comparator unavailable for benchmark sleeves (%s: %s); '

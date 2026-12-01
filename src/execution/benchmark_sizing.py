@@ -5,11 +5,13 @@ benchmark sleeve's own in-regime backtest Sharpe (pipeline_config.
 strategy_activation_bench_sharpe[_crypto], the vector activation judges
 eligibility against), via sizing_comparator(). One SPY (one BTC) number for
 both gates: "eligible" and "survives rule C" are the same test, and the sleeve's
-own conviction (strategy_weights) is that same number. Survivors keep their raw
-S_adj (apply_benchmark_hurdle subtract=False): rule C only decides what reaches
-the benchmark tickers. The forward S_m described below remains the FALLBACK when
-the activation key is absent (and bench_realized / dashboard reporting still
-uses it).
+own conviction (strategy_weights) is that same number. Survivors are sized on
+the EXCESS |S_adj| − bench (operator 01:13Z: "the sizing should be based on the
+excess"). There is NO fallback: a missing/invalid activation bench row makes
+sizing_comparator return None (rule C not applied, raw S_adj — the pre-existing
+fail-open) and logs an ERROR; the system check `activation_bench_rows` turns it
+into a maintenance item. The forward S_m described below now serves ONLY
+bench_realized / dashboard reporting.
 
 Per ticker, after the sizer has rebuilt its sizing basis from the tangency
 S_adj (regime_blended_sizer._sharpe_cadence_path, `ticker_w = defaultdict(float,
@@ -117,16 +119,19 @@ def activation_bench_sharpe(regime_state: str, *, instrument_class: str = 'equit
 def sizing_comparator(regime_state: str, run_date, *, instrument_class: str = 'equity',
                       benchmark: str = 'SPY', conn=None, horizon: int | None = None):
     """(value, src) — the rule C comparator for this cycle (2026-12-01 ruling):
-    the activation bench when present (src='activation_bench'), else the legacy
-    forward S_m (src='forward_s_m_fallback', WARN), else (None, 'none')."""
+    the activation bench (src='activation_bench'), else (None, 'none') with an
+    ERROR line. NO forward-S_m fallback (operator 01:13Z): a missing bench row
+    is a maintenance defect (system check `activation_bench_rows`), never a
+    silently different comparator. `run_date`/`benchmark`/`horizon` are kept
+    for call-site compatibility and unused."""
     v = activation_bench_sharpe(regime_state, instrument_class=instrument_class, conn=conn)
     if v is not None:
         return v, 'activation_bench'
-    logger.warning('[bench_sizing] activation bench unavailable for %s/%s; falling back to the forward S_m',
-                   instrument_class, regime_state)
-    h = horizon if horizon is not None else load_benchmark_horizon(conn=conn)
-    fv = regime_benchmark_sharpe_for_sizing(regime_state, run_date, benchmark=benchmark, conn=conn, horizon=h)
-    return (fv, 'forward_s_m_fallback') if fv is not None else (None, 'none')
+    logger.error('[bench_sizing] ACTIVATION BENCH MISSING for %s/%s (%s) — rule C NOT applied this '
+                 'cycle (raw S_adj); maintenance: run activation_assigner --all to restamp it',
+                 instrument_class, regime_state,
+                 ACTIVATION_BENCH_KEY_CRYPTO if instrument_class == 'crypto' else ACTIVATION_BENCH_KEY)
+    return None, 'none'
 
 
 def bench_relative_sizing_enabled() -> bool:
@@ -299,15 +304,13 @@ def remove_benchmark_correlated(target_usd: dict, bench: str, corr: dict, thr: f
 
 
 def apply_benchmark_hurdle(ticker_w: dict, s_m, bench_tickers: set, *,
-                           floor_zero: bool = False, subtract: bool = True) -> tuple[dict, list]:
+                           floor_zero: bool = False) -> tuple[dict, list]:
     """Pure. Returns (hurdled_weights, dropped_tickers). Never mutates ticker_w.
     s_m None -> copy of the input, nothing dropped (fail-open).
 
     floor_zero (crypto class, Phase 3): the hurdle is max(S_m, 0) — a negative
     BTC S_m (the market losing to cash) must not INFLATE every alt by |S_m|.
-    Off = equity semantics, unchanged.
-    subtract=False (2026-12-01 ruling, what the live sizer passes): drop-only —
-    survivors keep their raw S_adj instead of |S_adj| − S_m. Same tie rule."""
+    Off = equity semantics, unchanged."""
     if s_m is None:
         return dict(ticker_w), []
     s_m = float(s_m)
@@ -322,7 +325,7 @@ def apply_benchmark_hurdle(ticker_w: dict, s_m, bench_tickers: set, *,
             continue
         ex = abs(s) - s_m
         if ex > 0.0:
-            out[tkr] = s if not subtract else math.copysign(ex, s)
+            out[tkr] = math.copysign(ex, s)
         else:
             dropped.append(tkr)
     return out, dropped
@@ -353,10 +356,8 @@ def apply_beta_budget(before: dict, hurdled: dict, s_m, bench_tickers: set) -> t
         return dict(hurdled), 0.0
     s_m = float(s_m)
     # The pool is the conviction rule C actually REMOVED: |before| − |hurdled|
-    # per alpha ticker. With the legacy subtracting hurdle that is min(|S|, S_m)
-    # (a survivor hands exactly S_m, a dropped ticker its whole |S|); with the
-    # drop-only hurdle (2026-12-01) survivors hand nothing — Σ|w| stays conserved
-    # either way.
+    # per alpha ticker = min(|S|, S_m) (a survivor hands exactly S_m, a dropped
+    # ticker its whole |S|) — written this way so it holds for any hurdle shape.
     pool = sum(abs(float(s)) - abs(float(hurdled.get(t, 0.0)))
                for t, s in before.items() if t not in bench_tickers)
     out = dict(hurdled)

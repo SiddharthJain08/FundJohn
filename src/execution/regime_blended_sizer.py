@@ -1810,7 +1810,7 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
     def _load_s_m():
         # Crypto comparator (None ⇒ no hurdle, fail-open like the SPY path).
         # 2026-12-01 ruling: the crypto ACTIVATION BENCH (S_beta_btc's in-regime
-        # backtest Sharpe) first; the forward BTC S_m only as the fallback.
+        # backtest Sharpe); no forward-S_m fallback (None ⇒ no hurdle + ERROR).
         try:
             v, src = _bsz.sizing_comparator(crypto_regime_state, date.today(),
                                             instrument_class='crypto', benchmark='BTC-USD')
@@ -1854,7 +1854,7 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
         # is max(S_m, 0) = 0 for S_m <= 0, and S_m None means no hurdle anyway.
         hurdle_applied = bool(bench_cr) and s_m is not None
         if hurdle_applied:
-            hurdled, dropped = _bsz.apply_benchmark_hurdle(w, s_m, bench_cr, floor_zero=True, subtract=False)
+            hurdled, dropped = _bsz.apply_benchmark_hurdle(w, s_m, bench_cr, floor_zero=True)
             if _bsz.crypto_beta_budget_enabled():
                 hurdled, pool = _bsz.apply_beta_budget(w, hurdled, max(float(s_m), 0.0), bench_cr)
             w = hurdled
@@ -2503,12 +2503,13 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
     try:
         # 2026-12-01 ruling: the comparator is the ACTIVATION BENCH (S_beta_spy's
         # in-regime backtest Sharpe — the same number eligibility is judged
-        # against and the sleeve's own weight); the forward S_m is only the
-        # fallback. Drop-only: survivors keep raw S_adj (no excess subtraction).
+        # against and the sleeve's own weight). No forward-S_m fallback: a
+        # missing bench row ⇒ None ⇒ raw S_adj + an ERROR line (maintenance
+        # item). Survivors are sized on the excess |S_adj| − bench.
         _s_m, _s_m_src = _bsz.sizing_comparator(regime_state, date.today(), instrument_class='equity')
         _h = None
         _before = dict(ticker_w)
-        _hurdled, _bench_dropped = _bsz.apply_benchmark_hurdle(_before, _s_m, _bench_tkrs, subtract=False)
+        _hurdled, _bench_dropped = _bsz.apply_benchmark_hurdle(_before, _s_m, _bench_tkrs)
         # Beta budget (spec 2026-08-30 §3.1/§3.2): the conviction rule C removed
         # is redirected to the benchmark ticker(s) so Σ|w| is conserved and the
         # book degrades toward buy-and-hold SPY instead of re-normalized alpha.

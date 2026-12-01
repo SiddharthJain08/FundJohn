@@ -32,3 +32,4 @@ from . import parquet_layout  # noqa: F401
 from . import backtest_trades_primary  # noqa: F401
 from . import scheduled_jobs  # noqa: F401
 from . import crypto_breaker  # noqa: F401
+from . import activation_bench  # noqa: F401
