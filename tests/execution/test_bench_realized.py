@@ -137,23 +137,20 @@ class _FakeConn:
     def cursor(self): return _FakeCur(self._row, self._boom)
 
 
-def test_load_regime_and_s_m_never_triggers_the_s_m_grid_compute(monkeypatch):
-    """Final fix wave #4: the 16:15 collect step must never do the sizer's
-    parquet-wide S_m grid compute (nor write its day cache) just to print a
-    report line — a cache miss has to return None."""
+def test_load_regime_and_s_m_reads_the_activation_bench_never_the_forward_grid(monkeypatch):
+    """2026-12-01: the report line quotes the sizer's comparator (the activation
+    bench) — the forward S_m grid provider is never called, so the 16:15 collect
+    can never trigger the parquet-wide compute or write the day cache."""
     from execution import benchmark_sizing as bzs
-    seen = {}
-
-    def _recorder(regime_state, run_date, *, benchmark='SPY', conn=None, compute=None, horizon=None):
-        seen['regime'] = regime_state
-        seen['compute'] = compute
-        return None
-
-    monkeypatch.setattr(bzs, 'regime_benchmark_sharpe_for_sizing', _recorder)
-    regime, s_m = br._load_regime_and_s_m(_FakeConn(('LOW_VOL',)), '2026-08-28')
-    assert regime == 'LOW_VOL' and s_m is None
-    assert seen['regime'] == 'LOW_VOL'
-    assert callable(seen['compute']) and seen['compute']('2016-04-11', '2026-08-28', benchmark='SPY') == {}
+    calls = []
+    monkeypatch.setattr(bzs, 'regime_benchmark_sharpe_for_sizing', lambda *a, **k: calls.append(1) or 1.073)
+    monkeypatch.setattr(bzs, 'activation_bench_sharpe',
+                        lambda regime_state, *, instrument_class='equity', conn=None: 0.9378 if regime_state == 'LOW_VOL' else None)
+    regime, s_m = br._load_regime_and_s_m(_FakeConn(('LOW_VOL',)), '2026-12-01')
+    assert (regime, s_m) == ('LOW_VOL', 0.9378)
+    regime, s_m = br._load_regime_and_s_m(_FakeConn(('HIGH_VOL',)), '2026-12-01')
+    assert (regime, s_m) == ('HIGH_VOL', None)        # missing bench entry -> n/a, no fallback
+    assert calls == []
 
 
 def test_sharpe_needs_twenty_observations():

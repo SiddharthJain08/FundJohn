@@ -80,18 +80,14 @@ def _load_regime_and_s_m(conn, run_date):
             row = cur.fetchone()
             regime = row[0] if row else None
         if regime:
-            from execution.benchmark_sizing import regime_benchmark_sharpe_for_sizing
-            # Final fix wave (2026-08-30) #4: CACHE-ONLY read. Without a compute
-            # override a cache miss (a run_date the sizer has not stamped — e.g.
-            # a back-dated report, or the 16:15 collect running before the day's
-            # sizing cycle) would send this report-only line into the sizer's
-            # full parquet-wide S_m grid compute AND make it write the day cache.
-            # An empty grid makes the provider return None, so the line just
-            # prints `S_m=n/a` — the intended degradation. (The provider logs its
-            # own '[bench_sizing] S_m compute returned no regimes' WARN on that
-            # path; it is the cache miss, not a failure.)
-            s_m = regime_benchmark_sharpe_for_sizing(regime, run_date, conn=conn,
-                                                     compute=lambda *a, **k: {})
+            # 2026-12-01 (operator: "keep reporting consistent"): the S_m printed
+            # here is the SAME comparator the sizer's rule C and the sleeve weight
+            # use — the activation bench (S_beta_spy's in-regime backtest Sharpe),
+            # never the forward 1-day grid. A missing bench row prints `S_m=n/a`
+            # (and the activation_bench_rows system check flags it). Pure
+            # pipeline_config read: no parquet, no grid compute, no cache write.
+            from execution.benchmark_sizing import activation_bench_sharpe
+            s_m = activation_bench_sharpe(regime, instrument_class='equity', conn=conn)
     except Exception as e:
         logger.warning('[bench_realized] regime/S_m unavailable: %s', e)
     return regime, s_m
