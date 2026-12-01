@@ -14,7 +14,7 @@ const { buildStrategyRow } = require('./strategy_row');
 const { blendScope } = require('./blend_scope');
 const { btTradesTable } = require('../../lib/bt_trades_source');
 const { parseActivationDryRun, benchCardPayload, minSharpeGone,
-       clampExcessValue, excessCardPayload } = require('./activation_preview');
+       clampExcessValue, excessCardPayload, cryptoMarkerView } = require('./activation_preview');
 const { isRegimeEligibleNow, regimeForStrategy } = require('./regime_active');
 const { regimeFreshness } = require('./regime_freshness');
 const { realizedLeverage } = require('./leverage');
@@ -832,16 +832,35 @@ app.put('/api/config/activation-min-sharpe', minSharpeGone);
 // — pure, DB-free, unit-tested standalone) layers {excess, thresholds,
 // applied_excess} on top of benchCardPayload's existing bench/hysteresis/
 // bench_notes/regime_source/source/applied_at/row_exists shape.
+// 2026-12-01 (operator): per-class sliders. `?class=crypto` (GET) / body.class
+// (PUT) addresses the crypto-class rows; default = equity (the original keys,
+// byte-identical behaviour). The crypto card reads the crypto bench (S_beta_btc
+// vector via the marker's bench_by_class, cryptoMarkerView) and, when the
+// crypto excess row is unset, INHERITS the equity excess (same rule as
+// activation_assigner.get_activation_excess).
+const ACT_KEYS = {
+  equity: { excess: 'strategy_activation_excess_sharpe',        min_trades: 'strategy_activation_min_trades',
+            bench:  'strategy_activation_bench_sharpe' },
+  crypto: { excess: 'strategy_activation_excess_sharpe_crypto', min_trades: 'strategy_activation_min_trades_crypto',
+            bench:  'strategy_activation_bench_sharpe_crypto' },
+};
+function _actClass(raw) { return String(raw || '').toLowerCase() === 'crypto' ? 'crypto' : 'equity'; }
+
 app.get('/api/config/activation-excess-sharpe', async (req, res) => {
+  const cls = _actClass(req.query.class);
+  const K = ACT_KEYS[cls];
   try {
     const r = await dbQuery(
-      "SELECT key, value, updated_at FROM pipeline_config WHERE key IN ($1, $2, $3)",
-      ['strategy_activation_last_applied', 'strategy_activation_bench_sharpe',
-       'strategy_activation_excess_sharpe']);
+      "SELECT key, value, updated_at FROM pipeline_config WHERE key = ANY($1)",
+      [['strategy_activation_last_applied', K.bench, K.excess, ACT_KEYS.equity.excess]]);
     const byKey = Object.fromEntries(r.rows.map(row => [row.key, row]));
-    res.json(excessCardPayload(
-      byKey.strategy_activation_last_applied, byKey.strategy_activation_bench_sharpe,
-      byKey.strategy_activation_excess_sharpe));
+    const marker = cls === 'crypto' ? cryptoMarkerView(byKey.strategy_activation_last_applied)
+                                    : byKey.strategy_activation_last_applied;
+    const inherited = cls === 'crypto' && !byKey[K.excess];
+    const excessRow = byKey[K.excess] || (inherited ? byKey[ACT_KEYS.equity.excess] : undefined);
+    res.json({ ...excessCardPayload(marker, byKey[K.bench], excessRow),
+               instrument_class: cls, inherited_from_equity: inherited,
+               updated_at: excessRow ? excessRow.updated_at : null });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -856,17 +875,21 @@ app.get('/api/config/activation-excess-sharpe', async (req, res) => {
 // compute (15:00 ET), with the hysteresis band, exactly like the min-Sharpe
 // slider used to.
 app.put('/api/config/activation-excess-sharpe', async (req, res) => {
+  const cls = _actClass((req.body && req.body.class) || req.query.class);
   const clamped = clampExcessValue(req.body && req.body.value);
   if (clamped === null) {
     return res.status(400).json({ error: 'value must be a finite number in [-1.0, 2.0]' });
   }
+  const desc = cls === 'crypto'
+    ? 'Activation EXCESS slider for CRYPTO-class strategies (2026-12-01): a scalar added to the S_beta_btc per-regime bench vector (strategy_activation_bench_sharpe_crypto) before the activate/deactivate comparison. Range [-1.0, 2.0] in 0.05 steps. When this row is ABSENT crypto inherits strategy_activation_excess_sharpe. Adjustable via dashboard.'
+    : 'Activation EXCESS slider (spec Amendment 1, docs/specs/2026-09-25-activation-bench-relative-spec.md §8): a global scalar added to the S_beta_spy per-regime bench vector before the activate/deactivate comparison (threshold[r] = bench[r] + excess). Range [-1.0, 2.0] in 0.05 steps; 0.00 (default) reproduces the bench-only rule byte-for-byte. Negative values loosen the rule below bench. Adjustable via dashboard.';
   try {
     await dbQuery(`
       INSERT INTO pipeline_config (key, value, description, updated_at)
-      VALUES ('strategy_activation_excess_sharpe', $1, 'Activation EXCESS slider (spec Amendment 1, docs/specs/2026-09-25-activation-bench-relative-spec.md §8): a global scalar added to the S_beta_spy per-regime bench vector before the activate/deactivate comparison (threshold[r] = bench[r] + excess). Range [-1.0, 2.0] in 0.05 steps; 0.00 (default) reproduces the bench-only rule byte-for-byte. Negative values loosen the rule below bench. Adjustable via dashboard.', NOW())
+      VALUES ($1, $2, $3, NOW())
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-    `, [String(clamped)]);
-    res.json({ excess: clamped, pending: true });
+    `, [ACT_KEYS[cls].excess, String(clamped), desc]);
+    res.json({ excess: clamped, pending: true, instrument_class: cls });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -889,38 +912,53 @@ const ACTIVATION_MIN_TRADES_MAX     = 1000;
 const ACTIVATION_MIN_TRADES_DEFAULT = 100;   // == regime_qualification class gate
 
 app.get('/api/config/activation-min-trades', async (req, res) => {
+  const cls = _actClass(req.query.class);
   try {
-    const r = await dbQuery("SELECT value, updated_at FROM pipeline_config WHERE key = 'strategy_activation_min_trades'");
-    const row = r.rows[0];
-    const raw = row ? parseInt(row.value, 10) : NaN;
     // Mirror the assigner's resolution exactly so slider and assigner can never
-    // disagree: unset/malformed/negative -> the class gate.
-    const usable = Number.isInteger(raw) && raw >= ACTIVATION_MIN_TRADES_MIN;
+    // disagree. Per class (2026-12-01): crypto row > equity row > class gate;
+    // unset/malformed/negative -> the next tier.
+    const r = await dbQuery("SELECT key, value, updated_at FROM pipeline_config WHERE key = ANY($1)",
+                            [[ACT_KEYS[cls].min_trades, ACT_KEYS.equity.min_trades]]);
+    const byKey = Object.fromEntries(r.rows.map(row => [row.key, row]));
+    const own = byKey[ACT_KEYS[cls].min_trades];
+    const _usable = (row) => { const n = row ? parseInt(row.value, 10) : NaN; return Number.isInteger(n) && n >= ACTIVATION_MIN_TRADES_MIN; };
+    let row = own, source = 'pipeline_config';
+    if (!_usable(own) && cls === 'crypto' && _usable(byKey[ACT_KEYS.equity.min_trades])) {
+      row = byKey[ACT_KEYS.equity.min_trades]; source = 'inherited_equity';
+    }
+    const usable = _usable(row);
+    if (!usable) source = 'class_gate';
+    const raw = usable ? parseInt(row.value, 10) : NaN;
     const applyState = await _activationApplyState(row ? row.updated_at : null);
     res.json({
       ...applyState,
       value:      usable ? Math.min(raw, ACTIVATION_MIN_TRADES_MAX) : ACTIVATION_MIN_TRADES_DEFAULT,
       min:        ACTIVATION_MIN_TRADES_MIN, max: ACTIVATION_MIN_TRADES_MAX,
       default:    ACTIVATION_MIN_TRADES_DEFAULT,
-      row_exists: !!row,
-      source:     usable ? 'pipeline_config' : 'class_gate',
+      row_exists: !!own,
+      source,
+      instrument_class: cls,
       updated_at: row ? row.updated_at : null,
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.put('/api/config/activation-min-trades', async (req, res) => {
+  const cls = _actClass((req.body && req.body.class) || req.query.class);
   const v = parseInt(req.body && req.body.value, 10);
   if (!Number.isInteger(v) || v < ACTIVATION_MIN_TRADES_MIN || v > ACTIVATION_MIN_TRADES_MAX) {
     return res.status(400).json({ error: `value must be an integer in [${ACTIVATION_MIN_TRADES_MIN}, ${ACTIVATION_MIN_TRADES_MAX}]` });
   }
+  const desc = cls === 'crypto'
+    ? 'Activation min-TRADES slider for CRYPTO-class strategies (2026-12-01): per-regime sample-size floor. Resolution: --min-trades-crypto flag > this key > strategy_activation_min_trades > class gate (100). Range [0, 1000]. Adjustable via dashboard.'
+    : 'Activation min-TRADES slider: per-regime sample-size floor — a regime activates only when its backtest produced >= this many trades in that regime. Resolution order: --min-trades flag > this key > regime_qualification class gate (100). Range [0, 1000]; 0 = no sample floor. When ABSENT the assigner defers to the class gate (100), never to 0. Adjustable via dashboard.';
   try {
     await dbQuery(`
       INSERT INTO pipeline_config (key, value, description, updated_at)
-      VALUES ('strategy_activation_min_trades', $1, 'Activation min-TRADES slider: per-regime sample-size floor — a regime activates only when its backtest produced >= this many trades in that regime. Resolution order: --min-trades flag > this key > regime_qualification class gate (100). Range [0, 1000]; 0 = no sample floor. When ABSENT the assigner defers to the class gate (100), never to 0. Adjustable via dashboard.', NOW())
+      VALUES ($1, $2, $3, NOW())
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-    `, [String(v)]);
-    res.json({ value: v });
+    `, [ACT_KEYS[cls].min_trades, String(v), desc]);
+    res.json({ value: v, instrument_class: cls });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -951,11 +989,17 @@ app.post('/api/activation/dry-run', (req, res) => {
     return res.status(409).json({ error: 'an activation dry-run is already running — try again in a moment' });
   }
 
-  let excessOverride = null;
+  let excessOverride = null, excessCryptoOverride = null;
   if (req.body && req.body.excess !== undefined && req.body.excess !== null) {
     excessOverride = clampExcessValue(req.body.excess);
     if (excessOverride === null) {
       return res.status(400).json({ error: 'excess must be a finite number in [-1.0, 2.0]' });
+    }
+  }
+  if (req.body && req.body.excess_crypto !== undefined && req.body.excess_crypto !== null) {
+    excessCryptoOverride = clampExcessValue(req.body.excess_crypto);
+    if (excessCryptoOverride === null) {
+      return res.status(400).json({ error: 'excess_crypto must be a finite number in [-1.0, 2.0]' });
     }
   }
   _activationDryRunBusy = true;
@@ -969,6 +1013,7 @@ app.post('/api/activation/dry-run', (req, res) => {
   // spawn if a future edit ever drops the flag.
   const args = ['-n', '19', 'python3', '-m', 'backtest.activation_assigner', '--all', '--dry-run'];
   if (excessOverride !== null) args.push('--excess', String(excessOverride));
+  if (excessCryptoOverride !== null) args.push('--excess-crypto', String(excessCryptoOverride));
   if (!args.includes('--dry-run')) {
     _activationDryRunBusy = false;
     return res.status(500).json({ error: 'refusing to run activation assigner without --dry-run' });
@@ -3967,6 +4012,10 @@ body.rs-chat-locked{overflow:hidden}
    note states the LIVE weekly enforcement (armed 2026-07-13),
    so everything this card does is config + hypothetical preview. */
 .st-act-grid{display:grid;grid-template-columns:minmax(230px,300px) 1fr;gap:14px;padding:10px 4px 4px;align-items:stretch}
+.st-act-dual{gap:4px}
+.st-act-dual .st-act-row{display:flex;flex-direction:column;gap:4px;padding:6px 0 4px;border-top:1px solid var(--border2)}
+.st-act-dual .st-act-row-head{display:flex;justify-content:space-between;align-items:baseline;font-size:9.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.st-act-dual .st-sharpe-card-value{font-size:15px;padding:0;text-align:right}
 .st-act-preview{background:rgba(15,20,28,0.5);border:1px solid var(--border2);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
 .st-act-preview-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .st-act-preview-bar .st-action-btn{font-size:11px;padding:5px 12px;color:var(--text);border-color:var(--blue)}
@@ -5011,21 +5060,34 @@ body.rs-chat-locked{overflow:hidden}
          ASSIGNER=1). -->
     <div class="pf-section">
       <div class="pf-section-header">
-        <span>🎚️ Strategy Activation <span class="st-sub-label">excess Sharpe over S_beta_spy applied on top of the qualification gate (&gt;0 Sharpe · class max-DD)</span></span>
+        <span>🎚️ Strategy Activation <span class="st-sub-label">excess Sharpe over the class bench (equities S_beta_spy · crypto S_beta_btc) on top of the qualification gate (&gt;0 Sharpe · class max-DD)</span></span>
       </div>
       <div class="st-act-grid">
-        <div class="st-sharpe-card">
+        <!-- 2026-12-01 (operator): one card, TWO rows — the equity/ETP slider
+             (original keys) and the crypto slider (…_crypto keys, inherits the
+             equity value until set). Same slot, same footprint. -->
+        <div class="st-sharpe-card st-act-dual">
           <div class="st-sharpe-card-head">
-            <span class="st-sharpe-card-regime">Activation excess over S_beta_spy (regime Sharpe)</span>
+            <span class="st-sharpe-card-regime">Activation excess over bench (regime Sharpe)</span>
             <span class="st-sub-label">pipeline_config</span>
           </div>
-          <div class="st-sharpe-card-value" id="st-act-val">—</div>
-          <input type="range" class="st-sharpe-card-slider" id="st-act-slider"
-                 min="-1" max="2" step="0.05" value="0" disabled />
-          <div class="st-sharpe-card-range"><span>-1.00</span><span>2.00</span></div>
-          <div class="st-sub-label" id="st-act-bench-line">—</div>
-          <button class="st-action-btn" id="st-act-save-btn" onclick="_actSaveExcess()" disabled>Save excess</button>
-          <div class="st-sharpe-card-status" id="st-act-status"></div>
+          <div class="st-act-row">
+            <div class="st-act-row-head"><span>Equities &amp; ETPs · S_beta_spy</span><span class="st-sharpe-card-value" id="st-act-val">—</span></div>
+            <input type="range" class="st-sharpe-card-slider" id="st-act-slider"
+                   min="-1" max="2" step="0.05" value="0" disabled />
+            <div class="st-sharpe-card-range"><span>-1.00</span><span>2.00</span></div>
+            <div class="st-sub-label" id="st-act-bench-line">—</div>
+            <div class="st-sharpe-card-status" id="st-act-status"></div>
+          </div>
+          <div class="st-act-row">
+            <div class="st-act-row-head"><span>Crypto · S_beta_btc</span><span class="st-sharpe-card-value" id="st-act-val-crypto">—</span></div>
+            <input type="range" class="st-sharpe-card-slider" id="st-act-slider-crypto"
+                   min="-1" max="2" step="0.05" value="0" disabled />
+            <div class="st-sharpe-card-range"><span>-1.00</span><span>2.00</span></div>
+            <div class="st-sub-label" id="st-act-bench-line-crypto">—</div>
+            <div class="st-sharpe-card-status" id="st-act-status-crypto"></div>
+          </div>
+          <button class="st-action-btn" id="st-act-save-btn" onclick="_actSaveExcess()" disabled>Save excess (both)</button>
         </div>
         <!-- Sample-size floor. Was hardcoded at 100 in
              regime_qualification.class_thresholds (tunable only via the
@@ -5033,21 +5095,29 @@ body.rs-chat-locked{overflow:hidden}
              2026-07-16. Unset => the assigner defers to the class gate (100),
              NOT to 0 — an absent key must never activate a regime on a
              1-trade sample, so the status line names which source is live. -->
-        <div class="st-sharpe-card">
+        <div class="st-sharpe-card st-act-dual">
           <div class="st-sharpe-card-head">
             <span class="st-sharpe-card-regime">Activation min trades</span>
-            <span class="st-sub-label">per regime</span>
+            <span class="st-sub-label">per regime · auto-saves</span>
           </div>
-          <div class="st-sharpe-card-value" id="st-actn-val">—</div>
-          <input type="range" class="st-sharpe-card-slider" id="st-actn-slider"
-                 min="0" max="1000" step="10" value="100" disabled />
-          <div class="st-sharpe-card-range"><span>0</span><span>1000</span></div>
-          <div class="st-sharpe-card-status" id="st-actn-status"></div>
+          <div class="st-act-row">
+            <div class="st-act-row-head"><span>Equities &amp; ETPs</span><span class="st-sharpe-card-value" id="st-actn-val">—</span></div>
+            <input type="range" class="st-sharpe-card-slider" id="st-actn-slider"
+                   min="0" max="1000" step="10" value="100" disabled />
+            <div class="st-sharpe-card-range"><span>0</span><span>1000</span></div>
+            <div class="st-sharpe-card-status" id="st-actn-status"></div>
+          </div>
+          <div class="st-act-row">
+            <div class="st-act-row-head"><span>Crypto</span><span class="st-sharpe-card-value" id="st-actn-val-crypto">—</span></div>
+            <input type="range" class="st-sharpe-card-slider" id="st-actn-slider-crypto"
+                   min="0" max="1000" step="10" value="100" disabled />
+            <div class="st-sharpe-card-range"><span>0</span><span>1000</span></div>
+            <div class="st-sharpe-card-status" id="st-actn-status-crypto"></div>
+          </div>
         </div>
         <div class="st-act-preview">
           <div class="st-act-preview-bar">
             <button class="st-action-btn" id="st-act-preview-btn" onclick="_actPreviewDryRun()">Preview (dry-run)</button>
-            <span class="st-sub-label">hypothetical — zero DB writes; previews the slider's CURRENT position (even if unsaved) against the bench comparator above; compares current eligible flags (DB reality) vs what the assigner would set</span>
           </div>
           <div id="st-act-preview-out"><div class="st-act-preview-empty">No preview yet — run a dry-run preview.</div></div>
         </div>
@@ -9226,8 +9296,8 @@ async function _corrSharpeGatePut(regime, value, statEl) {
 // — and we render the parsed prior→new eligibility diff: per-regime
 // "eligible now" is DB reality, everything else is hypothetical.
 let _actSaveInflight = false;
-let _actWired        = false;
-let _actLastCfg      = null;   // last GET response, for live client-side threshold recompute as the slider moves
+let _actWired        = {};     // per class (2026-12-01)
+let _actLastCfg      = {};     // per class: last GET response, for live client-side threshold recompute as the slider moves
 
 // Effective per-regime thresholds (bench[r] + excess) as a display line,
 // shared by the card's own status area and (via the same shape) reused
@@ -9247,18 +9317,26 @@ function _actBenchThresholdsLine(cfg) {
 // ── Activation min-TRADES slider ────────────────────────────────────────────
 // The only activation slider left (the min-Sharpe slider is retired,
 // 2026-09-25 bench-relative activation) — the per-regime SAMPLE-SIZE floor.
-let _actnSaveTimer   = null;
-let _actnPutInflight = false;
-let _actnWired       = false;
+// 2026-12-01 (operator): per-class rows — 'equity' (ids as before) and 'crypto'
+// (ids suffixed -crypto, keys suffixed _crypto). One loader per class; the
+// no-arg entry points load both so existing call sites are unchanged.
+const _ACT_CLASSES = ['equity', 'crypto'];
+const _actSuffix = (cls) => cls === 'crypto' ? '-crypto' : '';
+let _actnSaveTimer   = {};
+let _actnPutInflight = {};
+let _actnWired       = {};
 
-async function _loadActivationTradesCard() {
-  const slider = document.getElementById('st-actn-slider');
-  const valEl  = document.getElementById('st-actn-val');
-  const statEl = document.getElementById('st-actn-status');
+function _loadActivationTradesCard() { for (const c of _ACT_CLASSES) _loadActivationTradesCardFor(c); }
+
+async function _loadActivationTradesCardFor(cls) {
+  const sfx    = _actSuffix(cls);
+  const slider = document.getElementById('st-actn-slider' + sfx);
+  const valEl  = document.getElementById('st-actn-val' + sfx);
+  const statEl = document.getElementById('st-actn-status' + sfx);
   if (!slider || !valEl) return;
   let cfg;
   try {
-    const r = await fetch('/api/config/activation-min-trades');
+    const r = await fetch('/api/config/activation-min-trades?class=' + cls);
     cfg = await r.json();
     if (!r.ok) throw new Error(cfg.error || r.statusText);
   } catch (e) {
@@ -9271,33 +9349,35 @@ async function _loadActivationTradesCard() {
   valEl.textContent = String(v);
   if (statEl && !statEl.textContent) {
     // Name the live SOURCE. An unset key is not "0" — the assigner defers to the
-    // class gate, and saying so prevents reading the slider as an active floor
-    // that was never written.
+    // class gate (or, for crypto, inherits the equity row), and saying so
+    // prevents reading the slider as an active floor that was never written.
     statEl.textContent = cfg.row_exists && cfg.source === 'pipeline_config'
       ? _actApplyStatus(cfg)
-      : 'row not set — assigner defers to the class gate (100)';
+      : (cfg.source === 'inherited_equity'
+          ? 'row not set — inherits the equity slider (' + v + ') until saved'
+          : 'row not set — assigner defers to the class gate (100)');
   }
-  if (_actnWired) return;
-  _actnWired = true;
+  if (_actnWired[cls]) return;
+  _actnWired[cls] = true;
   slider.addEventListener('input', () => { valEl.textContent = String(parseInt(slider.value, 10)); });
   slider.addEventListener('change', () => {
-    if (_actnSaveTimer) clearTimeout(_actnSaveTimer);
-    _actnSaveTimer = setTimeout(() => {
-      _actnSaveTimer = null;
-      _actnPut(parseInt(slider.value, 10), statEl);
+    if (_actnSaveTimer[cls]) clearTimeout(_actnSaveTimer[cls]);
+    _actnSaveTimer[cls] = setTimeout(() => {
+      _actnSaveTimer[cls] = null;
+      _actnPut(parseInt(slider.value, 10), statEl, cls);
     }, 300);
   });
 }
 
-async function _actnPut(value, statEl) {
-  if (_actnPutInflight) return;
-  _actnPutInflight = true;
+async function _actnPut(value, statEl, cls = 'equity') {
+  if (_actnPutInflight[cls]) return;
+  _actnPutInflight[cls] = true;
   if (statEl) statEl.textContent = 'saving…';
   try {
     const resp = await fetch('/api/config/activation-min-trades', {
       method:  'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify({ value }),
+      body:    JSON.stringify({ value, class: cls }),
     });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
@@ -9310,7 +9390,7 @@ async function _actnPut(value, statEl) {
   } catch (e) {
     if (statEl) statEl.textContent = '✗ ' + (e.message || 'network error');
   } finally {
-    _actnPutInflight = false;
+    _actnPutInflight[cls] = false;
   }
 }
 
@@ -9319,36 +9399,40 @@ async function _actnPut(value, statEl) {
 // (spec Amendment 1 §8). Wires the slider's live-update listener (updates
 // the value + thresholds line client-side, no request) and the Save button
 // (_actSaveExcess below) exactly once.
-async function _loadActivationCard() {
-  const slider  = document.getElementById('st-act-slider');
-  const valEl   = document.getElementById('st-act-val');
-  const benchEl = document.getElementById('st-act-bench-line');
+function _loadActivationCard() { for (const c of _ACT_CLASSES) _loadActivationCardFor(c); }
+
+async function _loadActivationCardFor(cls) {
+  const sfx     = _actSuffix(cls);
+  const slider  = document.getElementById('st-act-slider' + sfx);
+  const valEl   = document.getElementById('st-act-val' + sfx);
+  const benchEl = document.getElementById('st-act-bench-line' + sfx);
   const saveBtn = document.getElementById('st-act-save-btn');
-  const statEl  = document.getElementById('st-act-status');
+  const statEl  = document.getElementById('st-act-status' + sfx);
   if (!slider || !valEl) return;
   let cfg;
   try {
-    const r = await fetch('/api/config/activation-excess-sharpe');
+    const r = await fetch('/api/config/activation-excess-sharpe?class=' + cls);
     cfg = await r.json();
     if (!r.ok) throw new Error(cfg.error || r.statusText);
   } catch (e) {
     if (statEl) statEl.textContent = '✗ load failed: ' + (e.message || 'network error');
     return;
   }
-  _actLastCfg = cfg;
+  _actLastCfg[cls] = cfg;
   const v = isFinite(Number(cfg.excess)) ? Number(cfg.excess) : 0;
   slider.value    = v;
   slider.disabled = false;
   if (saveBtn) saveBtn.disabled = false;
   valEl.textContent = 'excess ' + v.toFixed(2);
   if (benchEl) benchEl.textContent = _actBenchThresholdsLine(cfg);
-  if (statEl) statEl.textContent = _actExcessStatus(cfg);
-  if (_actWired) return;   // re-loads refresh the value; listeners wire once
-  _actWired = true;
+  if (statEl) statEl.textContent = _actExcessStatus(cfg)
+    + (cfg.inherited_from_equity ? ' · no crypto row yet — inherits the equity excess until saved' : '');
+  if (_actWired[cls]) return;   // re-loads refresh the value; listeners wire once
+  _actWired[cls] = true;
   slider.addEventListener('input', () => {
     const live = parseFloat(slider.value);
     valEl.textContent = 'excess ' + live.toFixed(2);
-    if (benchEl && _actLastCfg) benchEl.textContent = _actBenchThresholdsLine({ ..._actLastCfg, excess: live });
+    if (benchEl && _actLastCfg[cls]) benchEl.textContent = _actBenchThresholdsLine({ ..._actLastCfg[cls], excess: live });
   });
 }
 
@@ -9357,30 +9441,38 @@ async function _loadActivationCard() {
 // pipeline_config, spec Amendment 1 §8's PUT /api/config/activation-excess-
 // sharpe. Explicit action, not a debounced auto-save on slider change (see
 // the card's own HTML comment for why) — bound to the Save button's onclick.
+// Saves BOTH rows (equity + crypto) from their sliders' current positions —
+// one explicit action for the card (2026-12-01).
 async function _actSaveExcess() {
-  const slider  = document.getElementById('st-act-slider');
-  const statEl  = document.getElementById('st-act-status');
-  if (!slider || slider.disabled || _actSaveInflight) return;
-  const value = parseFloat(slider.value);
+  if (_actSaveInflight) return;
   _actSaveInflight = true;
-  if (statEl) statEl.textContent = 'saving…';
   try {
-    const resp = await fetch('/api/config/activation-excess-sharpe', {
-      method:  'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify({ value }),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      if (statEl) statEl.textContent = '✗ ' + (data.error || resp.statusText);
-    } else {
-      if (statEl) statEl.textContent = '✓ saved ' + (isFinite(Number(data.excess)) ? Number(data.excess).toFixed(2) : value.toFixed(2)) +
-        ' · pending — applies at the next daily compute (15:00 ET)';
-      _noteDashboardBuild(resp);
-      _loadActivationCard();   // refresh applied_excess so the pending compare is fresh
+    for (const cls of _ACT_CLASSES) {
+      const sfx    = _actSuffix(cls);
+      const slider = document.getElementById('st-act-slider' + sfx);
+      const statEl = document.getElementById('st-act-status' + sfx);
+      if (!slider || slider.disabled) continue;
+      const value = parseFloat(slider.value);
+      if (statEl) statEl.textContent = 'saving…';
+      try {
+        const resp = await fetch('/api/config/activation-excess-sharpe', {
+          method:  'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body:    JSON.stringify({ value, class: cls }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (statEl) statEl.textContent = '✗ ' + (data.error || resp.statusText);
+        } else {
+          if (statEl) statEl.textContent = '✓ saved ' + (isFinite(Number(data.excess)) ? Number(data.excess).toFixed(2) : value.toFixed(2)) +
+            ' · pending — applies at the next daily compute (15:00 ET)';
+          _noteDashboardBuild(resp);
+        }
+      } catch (e) {
+        if (statEl) statEl.textContent = '✗ ' + (e.message || 'network error');
+      }
     }
-  } catch (e) {
-    if (statEl) statEl.textContent = '✗ ' + (e.message || 'network error');
+    _loadActivationCard();   // refresh applied_excess so the pending compare is fresh
   } finally {
     _actSaveInflight = false;
   }
@@ -9395,6 +9487,8 @@ async function _actPreviewDryRun() {
   // Amendment 1 §8: "preview a higher excess before saving it") — passed
   // as a dry-run-only override, never persisted.
   const excessVal = (slider && !slider.disabled) ? parseFloat(slider.value) : null;
+  const sliderC   = document.getElementById('st-act-slider-crypto');
+  const excessCryptoVal = (sliderC && !sliderC.disabled) ? parseFloat(sliderC.value) : null;
   btn.disabled = true;
   const label = btn.textContent;
   btn.textContent = 'running dry-run…';
@@ -9403,7 +9497,8 @@ async function _actPreviewDryRun() {
     const resp = await fetch('/api/activation/dry-run', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify(excessVal != null ? { excess: excessVal } : {}),
+      body:    JSON.stringify({ ...(excessVal != null ? { excess: excessVal } : {}),
+                                ...(excessCryptoVal != null ? { excess_crypto: excessCryptoVal } : {}) }),
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -9472,6 +9567,15 @@ function _actRenderPreview(data, host) {
     ? '<div class="st-sub-label">thresholds (excess=' + (isFinite(Number(data.excess)) ? Number(data.excess).toFixed(2) : '?') + '): ' +
       regs.map(r => r + ' ' + _actNum(th[r], 0).toFixed(2)).join(' / ') + '</div>'
     : '';
+  // 2026-12-01: the crypto comparator this dry-run judged crypto strategies against.
+  const cr = data.crypto;
+  const cryptoLine = (cr && (cr.bench || cr.thresholds))
+    ? '<div class="st-sub-label">crypto — bench (' + escapeHtml((cr.bench && cr.bench.sleeve_id) || 'S_beta_btc') + '): ' +
+      (cr.bench ? regs.map(r => r + ' ' + _actNum(cr.bench.values[r], 0).toFixed(2)).join(' / ') : '—') +
+      ' · thresholds (excess=' + (isFinite(Number(cr.excess)) ? Number(cr.excess).toFixed(2) : '?') +
+      (cr.min_trades != null ? ', min_trades=' + cr.min_trades : '') + '): ' +
+      (cr.thresholds ? regs.map(r => r + ' ' + _actNum(cr.thresholds[r], 0).toFixed(2)).join(' / ') : '—') + '</div>'
+    : '';
   host.innerHTML =
     '<div class="st-act-summary"><span class="st-act-hypo">Preview — hypothetical, nothing written</span>' +
       'LOW_VOL threshold (bench+excess) <b>' + (data.threshold != null ? _actNum(data.threshold, 0).toFixed(2) : '?') + '</b> · ' +
@@ -9482,7 +9586,7 @@ function _actRenderPreview(data, host) {
       '<b>' + ndCnt + '</b> strateg' + (ndCnt === 1 ? 'y' : 'ies') + ' newly fully-dormant' +
       (errs ? ' · <span style="color:var(--red)">' + errs + ' assigner errors</span>' : '') +
       ' · ' + Math.round(_actNum(data.duration_ms, 0) / 1000) + 's</div>' +
-    benchLine + benchDiffLine + thresholdsLine +
+    benchLine + benchDiffLine + thresholdsLine + cryptoLine +
     '<table class="st-act-table"><thead><tr>' +
       '<th>Regime</th><th>eligible now (DB reality)</th><th>eligible after (preview)</th>' +
       '<th>would activate</th><th>would deactivate</th></tr></thead>' +

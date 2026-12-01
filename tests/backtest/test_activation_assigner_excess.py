@@ -330,3 +330,78 @@ def test_excess_zero_is_byte_identical_for_a_non_round_bench():
         elig, diag = aa._judge(rows, class_thresholds('equity'), 100, bench, {'LOW_VOL': False}, False, **kwargs)
         assert elig['LOW_VOL'] is True, kwargs
         assert diag['LOW_VOL']['threshold'] == b
+
+
+# ── 2026-12-01: per-class (crypto) excess + min-trades sliders ───────────────
+class _RowCur:
+    """Cursor whose execute() answers by key: rows = {key: value}."""
+    def __init__(self, rows):
+        self.rows = rows; self._last = None
+    def execute(self, sql, params=()):
+        self._last = self.rows.get(params[0]) if params else None
+    def fetchone(self):
+        return (self._last,) if self._last is not None else None
+
+
+def _logs(fn):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        out = fn()
+    return out, buf.getvalue()
+
+
+def test_crypto_excess_reads_own_row_first():
+    cur = _RowCur({aa.EXCESS_KEY: '0.10', aa.EXCESS_KEY_CRYPTO: '0.35'})
+    assert aa.get_activation_excess(cur, 'crypto') == 0.35
+    assert aa.get_activation_excess(cur) == 0.10            # equity unchanged
+    assert aa.get_activation_excess(cur, 'equity') == 0.10
+
+
+def test_crypto_excess_inherits_equity_when_unset_and_says_so():
+    cur = _RowCur({aa.EXCESS_KEY: '0.10'})
+    v, log = _logs(lambda: aa.get_activation_excess(cur, 'crypto'))
+    assert v == 0.10
+    assert 'crypto inherits the equity excess=0.1' in log
+    assert 'WARN' not in log                                # inheriting is the designed default
+
+
+def test_crypto_excess_malformed_row_falls_back_to_equity():
+    cur = _RowCur({aa.EXCESS_KEY: '0.2', aa.EXCESS_KEY_CRYPTO: 'nan'})
+    assert aa.get_activation_excess(cur, 'crypto') == 0.2
+    cur = _RowCur({aa.EXCESS_KEY: '0.2', aa.EXCESS_KEY_CRYPTO: 'abc'})
+    assert aa.get_activation_excess(cur, 'crypto') == 0.2
+
+
+def test_crypto_excess_both_unset_is_zero():
+    cur = _RowCur({})
+    v, log = _logs(lambda: aa.get_activation_excess(cur, 'crypto'))
+    assert v == 0.0 and 'not set; using excess=0.0' in log
+
+
+def test_crypto_min_trades_resolution_chain():
+    assert aa.get_activation_min_trades(_RowCur({aa.CONFIG_KEY_MIN_TRADES: '100', aa.CONFIG_KEY_MIN_TRADES_CRYPTO: '40'}), 'crypto') == 40
+    assert aa.get_activation_min_trades(_RowCur({aa.CONFIG_KEY_MIN_TRADES: '100'}), 'crypto') == 100   # inherits
+    assert aa.get_activation_min_trades(_RowCur({aa.CONFIG_KEY_MIN_TRADES_CRYPTO: '-5', aa.CONFIG_KEY_MIN_TRADES: '70'}), 'crypto') == 70
+    assert aa.get_activation_min_trades(_RowCur({}), 'crypto') is None                               # class gate
+    assert aa.get_activation_min_trades(_RowCur({aa.CONFIG_KEY_MIN_TRADES_CRYPTO: '40'})) is None      # equity never reads the crypto row
+
+
+def test_stamp_last_applied_writes_per_class_only_when_given():
+    import json as _json
+    class _C:
+        def __init__(self): self.payload = None
+        def cursor(self): return self
+        def execute(self, sql, params): self.payload = params[1]
+        def commit(self): pass
+        def close(self): pass
+    c = _C()
+    aa.stamp_last_applied(c, 100, 0, 0, excess=0.1, bench_by_class={'crypto': {'sleeve_id': 'S_beta_btc'}},
+                          excess_by_class={'equity': 0.1, 'crypto': 0.3},
+                          min_trades_by_class={'equity': 100, 'crypto': 40})
+    d = _json.loads(c.payload)
+    assert d['excess_by_class'] == {'equity': 0.1, 'crypto': 0.3}
+    assert d['min_trades_by_class'] == {'equity': 100, 'crypto': 40}
+    c2 = _C()
+    aa.stamp_last_applied(c2, 100, 0, 0, excess=0.1)
+    d2 = _json.loads(c2.payload)
+    assert 'excess_by_class' not in d2 and 'min_trades_by_class' not in d2

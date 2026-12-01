@@ -1020,6 +1020,19 @@ function start(swarm, generateId, notifyDiscord) {
             const { execSync } = require('child_process');
             execSync(`python3 ${ROOT}/src/strategies/generate_signatures.py`, { cwd: ROOT, timeout: 30_000 });
             log('strategy_signatures.json regenerated');
+            // 2026-12-01 (operator): commit + push the regenerated file. The
+            // research commit step only runs after Saturday's finisher, so this
+            // Sunday regeneration left the tree dirty every week (643426fe was a
+            // hand catch-up). Same scoped script (research paths only, bot
+            // identity, never force-pushes); exits 0 when nothing changed.
+            try {
+                const out = execSync(`${ROOT}/scripts/commit_research_output.sh`,
+                    { cwd: ROOT, timeout: 180_000, encoding: 'utf8' });
+                const last = String(out || '').trim().split('\n').pop();
+                log(`strategy_signatures commit: ${last || 'ok'}`);
+            } catch (e) {
+                log(`strategy_signatures commit error: ${e.message}`);
+            }
         } catch (e) {
             log(`strategy_signatures regeneration error: ${e.message}`);
         }

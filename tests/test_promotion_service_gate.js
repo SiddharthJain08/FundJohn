@@ -187,3 +187,28 @@ const SLEEVE = (regime, sharpe, trades, dd) => ({ regime_state: regime, sharpe, 
 
   console.log('ok test_promotion_service_gate');
 })();
+
+// 2026-12-01: crypto-class strategies read their own excess row; unset ⇒ inherit equity.
+{
+  const { _loadBenchVector } = require('../src/lib/promotion_service');
+  if (typeof _loadBenchVector === 'function') {
+    const rows = [
+      { key: 'strategy_activation_bench_sharpe',        value: JSON.stringify({ LOW_VOL: 0.9, TRANSITIONING: 0.4, HIGH_VOL: 0.5, CRISIS: 1.5 }) },
+      { key: 'strategy_activation_bench_sharpe_crypto', value: JSON.stringify({ LOW_VOL: 0.86, TRANSITIONING: 0.23, HIGH_VOL: -0.49, CRISIS: 0.6 }) },
+      { key: 'strategy_activation_excess_sharpe',        value: '0.10' },
+      { key: 'strategy_activation_excess_sharpe_crypto', value: '0.30' },
+    ];
+    const dbQuery = async () => ({ rows });
+    (async () => {
+      const eq = await _loadBenchVector(dbQuery, 'equity');
+      assert.strictEqual(eq.excess, 0.10);
+      assert.strictEqual(eq.bench.LOW_VOL, 0.9);
+      const cr = await _loadBenchVector(dbQuery, 'crypto');
+      assert.strictEqual(cr.excess, 0.30);
+      assert.strictEqual(cr.bench.HIGH_VOL, -0.49);
+      const inherit = await _loadBenchVector(async () => ({ rows: rows.filter(r => r.key !== 'strategy_activation_excess_sharpe_crypto') }), 'crypto');
+      assert.strictEqual(inherit.excess, 0.10);
+      console.log('ok crypto excess per class');
+    })().catch(e => { console.error(e); process.exit(1); });
+  }
+}

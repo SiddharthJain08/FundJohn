@@ -145,6 +145,11 @@ BENCH_SLEEVE_CLASS_KEY = 'instrument_class'   # registry parameters key; absent 
 # class_thresholds → 100) or a CLI flag, so tuning it needed a code change.
 # The old fixed MIN_TRADES=20 is retired.
 CONFIG_KEY_MIN_TRADES = 'strategy_activation_min_trades'
+# 2026-12-01 (operator): crypto-class strategies get their OWN min-trades and
+# excess sliders. Resolution per class: crypto key > equity key > class gate
+# (min_trades) / 0.0 (excess) — an unset crypto row inherits the equity
+# slider, so the day the keys were introduced nothing changed.
+CONFIG_KEY_MIN_TRADES_CRYPTO = 'strategy_activation_min_trades_crypto'
 
 # Activation EXCESS slider (spec Amendment 1, docs/specs/2026-09-25-
 # activation-bench-relative-spec.md §8, operator-ruled 2026-09-27): a single
@@ -154,6 +159,7 @@ CONFIG_KEY_MIN_TRADES = 'strategy_activation_min_trades'
 # this is NOT per-regime and has no fail-safe tiering of its own -- missing/
 # malformed/non-finite always resolves to 0.0 (see get_activation_excess).
 EXCESS_KEY = 'strategy_activation_excess_sharpe'
+EXCESS_KEY_CRYPTO = 'strategy_activation_excess_sharpe_crypto'
 
 ACTOR = 'activation_assigner'
 
@@ -176,7 +182,9 @@ def stamp_last_applied(conn, min_trades, activated: int,
                        bench_run_id=None,
                        bench_regime_source: Optional[dict] = None,
                        excess: Optional[float] = None,
-                       bench_by_class: Optional[dict] = None) -> bool:
+                       bench_by_class: Optional[dict] = None,
+                       excess_by_class: Optional[dict] = None,
+                       min_trades_by_class: Optional[dict] = None) -> bool:
     """Upsert the last-applied marker. Non-fatal: returns False (and logs)
     on any failure — a marker miss only costs one redundant (idempotent)
     re-apply at the next daily cycle, never a trading day.
@@ -232,6 +240,12 @@ def stamp_last_applied(conn, min_trades, activated: int,
     }
     if bench_by_class is not None:
         data['bench_by_class'] = bench_by_class
+    # 2026-12-01: per-class sliders. Written ONLY when given (a crypto-aware
+    # apply) — an equity-only apply's payload is unchanged.
+    if excess_by_class is not None:
+        data['excess_by_class'] = excess_by_class
+    if min_trades_by_class is not None:
+        data['min_trades_by_class'] = min_trades_by_class
     payload = json.dumps(data, sort_keys=True)
     try:
         cur = conn.cursor()
@@ -385,8 +399,11 @@ def _log(msg: str) -> None:
 # activation-bench-relative §3): the eligibility rule no longer reads a
 # scalar slider at all, it reads the bench vector (load_bench_sharpe). The
 # pipeline_config row itself is left in place, unread (append-only).
-def get_activation_min_trades(cur) -> Optional[int]:
+def get_activation_min_trades(cur, instrument_class: str = 'equity') -> Optional[int]:
     """Read strategy_activation_min_trades from pipeline_config.
+
+    instrument_class='crypto' (2026-12-01) reads CONFIG_KEY_MIN_TRADES_CRYPTO
+    first and falls back to the equity key when that row is unset/invalid.
 
     Returns None when unset/unreadable, which makes compute_eligible fall back to
     the per-class gate (regime_qualification.class_thresholds → 100). Fail-SAFE
@@ -400,19 +417,22 @@ def get_activation_min_trades(cur) -> Optional[int]:
     Same transaction caveat as get_activation_threshold: callers must rollback
     after a failure before further statements.
     """
-    try:
-        cur.execute("SELECT value FROM pipeline_config WHERE key=%s", (CONFIG_KEY_MIN_TRADES,))
-        row = cur.fetchone()
-        if row and row[0] is not None:
-            n = int(row[0])
-            if n >= 0:
-                return n
-    except Exception:
-        pass
+    keys = ([CONFIG_KEY_MIN_TRADES_CRYPTO, CONFIG_KEY_MIN_TRADES]
+            if str(instrument_class or 'equity').lower() == 'crypto' else [CONFIG_KEY_MIN_TRADES])
+    for key in keys:
+        try:
+            cur.execute("SELECT value FROM pipeline_config WHERE key=%s", (key,))
+            row = cur.fetchone()
+            if row and row[0] is not None:
+                n = int(row[0])
+                if n >= 0:
+                    return n
+        except Exception:
+            pass
     return None
 
 
-def get_activation_excess(cur) -> float:
+def get_activation_excess(cur, instrument_class: str = 'equity') -> float:
     """Read strategy_activation_excess_sharpe from pipeline_config (spec
     Amendment 1 §8): a single global scalar added to every regime's bench
     value before the activate/deactivate comparison. Missing, malformed
@@ -428,7 +448,18 @@ def get_activation_excess(cur) -> float:
 
     Same transaction caveat as get_activation_min_trades: callers must
     rollback after a failure before further statements.
+
+    instrument_class='crypto' (2026-12-01): reads EXCESS_KEY_CRYPTO; when that
+    row is absent or unusable the crypto class INHERITS the equity slider
+    (one INFO line, not a WARN — inheriting is the designed default).
     """
+    if str(instrument_class or 'equity').lower() == 'crypto':
+        v = _read_excess_row(cur, EXCESS_KEY_CRYPTO)
+        if v is not None:
+            return v
+        eq = get_activation_excess(cur, 'equity')
+        _log(f'{EXCESS_KEY_CRYPTO} not set; crypto inherits the equity excess={eq}')
+        return eq
     try:
         cur.execute("SELECT value FROM pipeline_config WHERE key=%s", (EXCESS_KEY,))
         row = cur.fetchone()
@@ -447,6 +478,21 @@ def get_activation_excess(cur) -> float:
         _log(f'WARN: {EXCESS_KEY} value {v} is non-finite; using excess=0.0')
         return 0.0
     return v
+
+
+def _read_excess_row(cur, key: str) -> Optional[float]:
+    """One pipeline_config excess row as a finite float, or None when the row
+    is absent / non-numeric / non-finite / unreadable (silent — the caller
+    decides what the fallback is and logs it)."""
+    try:
+        cur.execute("SELECT value FROM pipeline_config WHERE key=%s", (key,))
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            return None
+        v = float(row[0])
+        return v if math.isfinite(v) else None
+    except Exception:
+        return None
 
 
 # ── Bench-relative comparator (spec 2026-09-25-activation-bench-relative) ──
@@ -1284,14 +1330,21 @@ def main() -> int:
                     help='DRY-RUN-ONLY override for the excess slider '
                          '(pipeline_config.strategy_activation_excess_sharpe); '
                          'refused on any non-dry-run invocation')
+    ap.add_argument('--excess-crypto', type=float, default=None,
+                    help='DRY-RUN-ONLY override for the CRYPTO excess slider '
+                         '(pipeline_config.strategy_activation_excess_sharpe_crypto)')
+    ap.add_argument('--min-trades-crypto', type=int, default=None,
+                    help='Override the crypto-class trade floor (default: the crypto '
+                         'min-trades slider, else the equity slider, else the class gate)')
     args = ap.parse_args()
 
-    if args.excess is not None and not math.isfinite(args.excess):
-        _log(f'ERROR: --excess {args.excess} is not finite'); return 1
-    if args.excess is not None and not args.dry_run:
-        _log('ERROR: --excess is dry-run only -- refused on a non-dry-run invocation '
-             '(the persisted pipeline_config row is the single source of truth for a live apply)')
-        return 1
+    for _flag, _val in (('--excess', args.excess), ('--excess-crypto', args.excess_crypto)):
+        if _val is not None and not math.isfinite(_val):
+            _log(f'ERROR: {_flag} {_val} is not finite'); return 1
+        if _val is not None and not args.dry_run:
+            _log(f'ERROR: {_flag} is dry-run only -- refused on a non-dry-run invocation '
+                 '(the persisted pipeline_config row is the single source of truth for a live apply)')
+            return 1
 
     uri = os.environ.get('POSTGRES_URI') or os.environ.get('DATABASE_URL')
     if not uri:
@@ -1317,6 +1370,24 @@ def main() -> int:
         resolved_excess = get_activation_excess(cur_e)
         cur_e.close()
         conn.rollback()   # same clean-transaction guarantee as above
+
+    # 2026-12-01: per-class crypto sliders (crypto key > equity key > gate).
+    # A dry-run --excess (equity) override does NOT leak into crypto: crypto
+    # keeps its own saved row, or inherits the SAVED equity row.
+    resolved_min_trades_crypto = args.min_trades_crypto
+    if resolved_min_trades_crypto is None:
+        cur_c = conn.cursor()
+        resolved_min_trades_crypto = get_activation_min_trades(cur_c, 'crypto')
+        cur_c.close()
+        conn.rollback()
+        if resolved_min_trades_crypto is None:
+            resolved_min_trades_crypto = resolved_min_trades   # an explicit --min-trades covers both
+    resolved_excess_crypto = args.excess_crypto
+    if resolved_excess_crypto is None:
+        cur_c = conn.cursor()
+        resolved_excess_crypto = get_activation_excess(cur_c, 'crypto')
+        cur_c.close()
+        conn.rollback()
 
     if args.strategy_id:
         sids = [args.strategy_id]
@@ -1440,6 +1511,8 @@ def main() -> int:
     # remains printable even though the rule is class-aware.
     eff_min_trades = (resolved_min_trades if resolved_min_trades is not None
                       else class_thresholds('equity')['min_trades'])
+    eff_min_trades_crypto = (resolved_min_trades_crypto if resolved_min_trades_crypto is not None
+                             else class_thresholds('crypto')['min_trades'])
     # display_threshold (Amendment 1 §8): now the LOW_VOL EFFECTIVE threshold
     # (bench + excess), not the raw bench value -- still NOT read back by the
     # eligibility rule anywhere (that's apply_one's own per-regime `bench`/
@@ -1455,20 +1528,21 @@ def main() -> int:
     # display_threshold variable) but its byte-shape (SUMMARY_RE) is
     # completely unchanged, per the brief.
     _log(f'threshold={display_threshold} min_trades={eff_min_trades} dry_run={args.dry_run} '
-        f'strategies={len(sids)} excess={resolved_excess}')
+        f'strategies={len(sids)} excess={resolved_excess} '
+        f'excess_crypto={resolved_excess_crypto} min_trades_crypto={eff_min_trades_crypto}')
 
     results = []
     n_errors = 0
     for sid in sids:
         try:
+            _is_crypto = classes.get(sid, 'equity') == 'crypto'
             r = apply_one(conn, sid, dry_run=args.dry_run,
-                          min_trades=resolved_min_trades,
+                          min_trades=(resolved_min_trades_crypto if _is_crypto else resolved_min_trades),
                           instrument_class=classes.get(sid, 'equity'),
                           always_on=(sid in bench_ids),
-                          bench=(crypto_vector if (crypto_vector is not None
-                                                   and classes.get(sid, 'equity') == 'crypto')
+                          bench=(crypto_vector if (crypto_vector is not None and _is_crypto)
                                  else bench_vector),
-                          excess=resolved_excess)
+                          excess=(resolved_excess_crypto if _is_crypto else resolved_excess))
         except Exception as e:
             _log(f'  ERROR {sid}: {e}')
             try:
@@ -1522,7 +1596,7 @@ def main() -> int:
     _log(thresholds_line)
     crypto_extra_lines: list = []
     if crypto_vector is not None:
-        crypto_thresholds_line = _fmt_thresholds(crypto_vector, resolved_excess,
+        crypto_thresholds_line = _fmt_thresholds(crypto_vector, resolved_excess_crypto,
                                                  instrument_class='crypto')
         _log(crypto_thresholds_line)
         crypto_extra_lines = [crypto_vector_line, crypto_thresholds_line]
@@ -1584,11 +1658,16 @@ def main() -> int:
                 'bench_run_id': crypto_meta.get('run_id'),
                 'bench_regime_source': crypto_meta.get('regime_source'),
             }}
+        _by_class_kw = {}
+        if crypto_vector is not None:
+            _by_class_kw = {'excess_by_class': {'equity': resolved_excess, 'crypto': resolved_excess_crypto},
+                            'min_trades_by_class': {'equity': eff_min_trades, 'crypto': eff_min_trades_crypto}}
         if stamp_last_applied(conn, eff_min_trades, activated_cells,
                               deactivated_cells, trigger=args.trigger,
                               bench_sharpe=bench_vector, bench_run_id=bench_meta.get('run_id'),
                               bench_regime_source=bench_meta.get('regime_source'),
-                              excess=resolved_excess, bench_by_class=bench_by_class):
+                              excess=resolved_excess, bench_by_class=bench_by_class,
+                              **_by_class_kw):
             _log(f'stamped {LAST_APPLIED_KEY} (trigger={args.trigger})')
         if stamp_bench_sharpe_config(conn, bench_vector, regime_source=bench_meta.get('regime_source')):
             _log(f'stamped {CONFIG_KEY_BENCH_SHARPE} (fail-safe tier 2 vector)')

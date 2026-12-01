@@ -529,7 +529,51 @@ test('crypto bench lines are ignored by the equity parser', () => {
   assert.equal(p.thresholds.LOW_VOL, 0.9378);
   assert.equal(p.thresholds.TRANSITIONING, 0.4299);
   assert.equal(p.warnings.length, 0, p.warnings.join('|'));
-  assert.ok(!JSON.stringify(p).includes('S_beta_btc'));
+  // 2026-12-01: the crypto lines land in their OWN field, never in the equity ones.
+  assert.ok(!JSON.stringify({ bench: p.bench, thresholds: p.thresholds, per_regime: p.per_regime }).includes('S_beta_btc'));
+  assert.equal(p.crypto.bench.sleeve_id, 'S_beta_btc');
+  assert.equal(p.crypto.bench.values.HIGH_VOL, -0.49);
+  assert.equal(p.crypto.thresholds.CRISIS, 0.6);
+  assert.equal(p.crypto.excess, 0);
+});
+
+test('header with excess_crypto/min_trades_crypto parses into crypto; old header leaves crypto null', () => {
+  const withCrypto = parseActivationDryRun([
+    '[activation_assigner] threshold=0.9378 min_trades=100 dry_run=True strategies=1 excess=0.0 excess_crypto=0.25 min_trades_crypto=50',
+    '[activation_assigner] activation_assigner summary: 0 strategies evaluated, 0 skipped (no corrected backtest), 0 cell(s) activated, 0 cell(s) deactivated, 0 newly-dormant strategies, threshold=0.9378, min_trades=100, dry_run=True, errors=0',
+  ].join('\n'));
+  assert.equal(withCrypto.excess, 0);
+  assert.equal(withCrypto.crypto.excess, 0.25);
+  assert.equal(withCrypto.crypto.min_trades, 50);
+  const without = parseActivationDryRun('[activation_assigner] threshold=0.9378 min_trades=100 dry_run=True strategies=1 excess=0.0');
+  assert.equal(without.crypto, null);
+});
+
+test('cryptoMarkerView re-shapes the marker as the crypto class sees it', () => {
+  const { cryptoMarkerView, excessCardPayload } = require('../src/channels/api/activation_preview');
+  const marker = { updated_at: 't1', value: JSON.stringify({
+    bench_sharpe: { LOW_VOL: 0.9378 }, bench_run_id: 'rs', excess: 0.1,
+    bench_by_class: { crypto: { sleeve_id: 'S_beta_btc', bench_sharpe: { LOW_VOL: 0.86, CRISIS: 0.6 }, bench_run_id: 'rb',
+                                bench_regime_source: { LOW_VOL: 'sleeve' } } },
+    excess_by_class: { equity: 0.1, crypto: 0.3 },
+  }) };
+  const v = JSON.parse(cryptoMarkerView(marker).value);
+  assert.equal(v.bench_sharpe.LOW_VOL, 0.86);
+  assert.equal(v.bench_run_id, 'rb');
+  assert.equal(v.excess, 0.3);
+  assert.equal(cryptoMarkerView(marker).updated_at, 't1');
+  // excessCardPayload on the view: crypto bench + crypto applied excess
+  const pay = excessCardPayload(cryptoMarkerView(marker), null, { value: '0.5' });
+  assert.equal(pay.bench.LOW_VOL, 0.86);
+  assert.equal(pay.applied_excess, 0.3);
+  assert.equal(pay.excess, 0.5);
+  assert.equal(pay.thresholds.LOW_VOL, 1.36);
+  // marker without per-class fields: bench null, excess falls back to the global one
+  const old = { value: JSON.stringify({ bench_sharpe: { LOW_VOL: 1 }, excess: 0.2 }) };
+  const ov = JSON.parse(cryptoMarkerView(old).value);
+  assert.equal(ov.bench_sharpe, null);
+  assert.equal(ov.excess, 0.2);
+  assert.equal(cryptoMarkerView(null), null);
 });
 
 test('benchCardPayload carries bench_by_class', () => {

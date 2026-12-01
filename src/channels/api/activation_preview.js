@@ -73,7 +73,7 @@ const MAX_CHANGED_STRATEGIES = 500;
 // with no excess= still matches (group 5 is undefined then). SUMMARY_RE
 // below is deliberately left byte-for-byte unchanged: the brief only
 // extends the header, not the summary.
-const HEADER_RE = /^\[activation_assigner\] threshold=([-+\d.eE]+) min_trades=(\d+) dry_run=(\w+) strategies=(\d+)(?: excess=([-+\d.eE]+))?\s*$/;
+const HEADER_RE = /^\[activation_assigner\] threshold=([-+\d.eE]+) min_trades=(\d+) dry_run=(\w+) strategies=(\d+)(?: excess=([-+\d.eE]+))?(?: excess_crypto=([-+\d.eE]+) min_trades_crypto=(\d+))?\s*$/;
 const DETAIL_RE = /^\[activation_assigner\]\s+(\S+): (LOW_VOL: .+)$/;
 const SKIP_RE   = /^\[activation_assigner\]\s+SKIP\s+\S+:/;
 const ERROR_RE  = /^\[activation_assigner\]\s+ERROR\s+\S+:/;
@@ -107,6 +107,16 @@ const WARN_RE = /^\[activation_assigner\] WARN: (.+)$/;
 // it. Independent of the bench:/bench diff:/WARN:/HEADER/SUMMARY shapes.
 const THRESHOLDS_RE = new RegExp(
   '^\\[activation_assigner\\] thresholds: LOW_VOL=([-+\\d.eE]+) TRANSITIONING=([-+\\d.eE]+) ' +
+  'HIGH_VOL=([-+\\d.eE]+) CRISIS=([-+\\d.eE]+) \\(excess=([-+\\d.eE]+)\\)\\s*$'
+);
+// 2026-12-01: the crypto comparator lines (activation_assigner `bench[crypto]:` /
+// `thresholds[crypto]:`) — parsed into `crypto`, never into the equity fields.
+const BENCH_VECTOR_CRYPTO_RE = new RegExp(
+  '^\\[activation_assigner\\] bench\\[crypto\\]: sleeve=(\\S+) source=(\\S+) run=(\\S+) ' +
+  'LOW_VOL=([-+\\d.eE]+) TRANSITIONING=([-+\\d.eE]+) HIGH_VOL=([-+\\d.eE]+) CRISIS=([-+\\d.eE]+)\\s*$'
+);
+const THRESHOLDS_CRYPTO_RE = new RegExp(
+  '^\\[activation_assigner\\] thresholds\\[crypto\\]: LOW_VOL=([-+\\d.eE]+) TRANSITIONING=([-+\\d.eE]+) ' +
   'HIGH_VOL=([-+\\d.eE]+) CRISIS=([-+\\d.eE]+) \\(excess=([-+\\d.eE]+)\\)\\s*$'
 );
 
@@ -158,6 +168,8 @@ function parseActivationDryRun(stdout) {
   let benchDiff = null;
   let thresholds = null;
   let thresholdsExcess = null;
+  let cryptoBench = null, cryptoThresholds = null, cryptoExcess = null;
+  let headerCrypto = null;
   let detailCount = 0, skipCount = 0, errorCount = 0, changedTruncated = false;
 
   for (const line of String(stdout || '').split('\n')) {
@@ -203,6 +215,21 @@ function parseActivationDryRun(stdout) {
         // token) -- null, not NaN, so a caller's `!= null` check works.
         excess: m[5] !== undefined ? parseFloat(m[5]) : null,
       };
+      if (m[6] !== undefined) headerCrypto = { excess: parseFloat(m[6]), min_trades: parseInt(m[7], 10) };
+      continue;
+    }
+    if ((m = line.match(BENCH_VECTOR_CRYPTO_RE))) {
+      cryptoBench = {
+        sleeve_id: m[1], sleeve_source: m[2], run_id: m[3] === 'None' ? null : m[3],
+        values: { LOW_VOL: parseFloat(m[4]), TRANSITIONING: parseFloat(m[5]),
+                  HIGH_VOL: parseFloat(m[6]), CRISIS: parseFloat(m[7]) },
+      };
+      continue;
+    }
+    if ((m = line.match(THRESHOLDS_CRYPTO_RE))) {
+      cryptoThresholds = { LOW_VOL: parseFloat(m[1]), TRANSITIONING: parseFloat(m[2]),
+                           HIGH_VOL: parseFloat(m[3]), CRISIS: parseFloat(m[4]) };
+      cryptoExcess = parseFloat(m[5]);
       continue;
     }
     if ((m = line.match(SUMMARY_RE))) {
@@ -311,8 +338,41 @@ function parseActivationDryRun(stdout) {
     // didn't carry a bench: line (e.g. a hard failure before that point).
     bench,
     bench_diff: benchDiff,
+    // 2026-12-01: the crypto comparator this dry-run used (null when the run
+    // had no crypto strategies / no crypto lines).
+    crypto: (cryptoBench || cryptoThresholds || headerCrypto) ? {
+      bench: cryptoBench,
+      thresholds: cryptoThresholds,
+      excess: headerCrypto ? headerCrypto.excess : cryptoExcess,
+      min_trades: headerCrypto ? headerCrypto.min_trades : null,
+    } : null,
     warnings,
   };
+}
+
+/**
+ * 2026-12-01: view of the last-applied marker row AS THE CRYPTO CLASS sees it,
+ * so excessCardPayload can serve the crypto card unchanged: bench_sharpe /
+ * bench_regime_source / bench_run_id come from marker.bench_by_class.crypto,
+ * excess from marker.excess_by_class.crypto (falling back to the global
+ * marker.excess — what applied before per-class sliders existed). Returns a
+ * row-shaped {value, updated_at} or the input when it cannot be re-shaped.
+ */
+function cryptoMarkerView(markerRow) {
+  if (!markerRow || markerRow.value == null) return markerRow;
+  let marker;
+  try { marker = JSON.parse(markerRow.value); } catch (_) { return markerRow; }
+  if (!marker || typeof marker !== 'object') return markerRow;
+  const bc = marker.bench_by_class && marker.bench_by_class.crypto;
+  const ex = marker.excess_by_class && marker.excess_by_class.crypto;
+  const view = {
+    ...marker,
+    bench_sharpe: bc && bc.bench_sharpe ? bc.bench_sharpe : null,
+    bench_regime_source: bc && bc.bench_regime_source ? bc.bench_regime_source : null,
+    bench_run_id: bc ? (bc.bench_run_id || null) : null,
+    excess: (ex != null && Number.isFinite(Number(ex))) ? Number(ex) : marker.excess,
+  };
+  return { ...markerRow, value: JSON.stringify(view) };
 }
 
 // ── Bench-relative activation card (Task 2, spec 2026-09-25-activation-
@@ -496,6 +556,6 @@ module.exports = {
   parseActivationDryRun, CANONICAL_REGIMES,
   benchCardPayload, minSharpeGone, MIN_SHARPE_GONE_BODY,
   ACTIVATION_BENCH_HYSTERESIS_DEFAULT,
-  clampExcessValue, excessCardPayload,
+  clampExcessValue, excessCardPayload, cryptoMarkerView,
   ACTIVATION_EXCESS_MIN, ACTIVATION_EXCESS_MAX, ACTIVATION_EXCESS_STEP, ACTIVATION_EXCESS_DEFAULT,
 };

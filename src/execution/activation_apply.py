@@ -84,7 +84,9 @@ ENV_GATE = 'OPENCLAW_ACTIVATION_ASSIGNER'
 # saved, so the daily activation step must re-derive it -- this reuses the
 # existing generic "any SLIDER_KEYS row newer than the marker" loop below
 # unchanged; only the key tuple grew.
-SLIDER_KEYS = ('strategy_activation_min_trades', 'strategy_activation_excess_sharpe')
+SLIDER_KEYS = ('strategy_activation_min_trades', 'strategy_activation_excess_sharpe',
+               # 2026-12-01: the crypto-class sliders are re-apply triggers too.
+               'strategy_activation_min_trades_crypto', 'strategy_activation_excess_sharpe_crypto')
 MARKER_KEY = 'strategy_activation_last_applied'
 STEP = 'activation'
 

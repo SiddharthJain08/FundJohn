@@ -47,6 +47,9 @@ const BENCH_KEY = 'strategy_activation_bench_sharpe';
 // Crypto-class strategies are judged against the BTC sleeve vector, never the equity key.
 const BENCH_KEY_CRYPTO = 'strategy_activation_bench_sharpe_crypto';
 const EXCESS_KEY = 'strategy_activation_excess_sharpe';
+// 2026-12-01: crypto-class strategies have their own excess slider; an unset
+// crypto row inherits the equity one (mirrors activation_assigner.get_activation_excess).
+const EXCESS_KEY_CRYPTO = 'strategy_activation_excess_sharpe_crypto';
 const BENCH_FALLBACK = 0.5;   // activation_assigner DEFAULT_MIN_SHARPE (tier 3)
 function benchGateEnabled() { return process.env.OPENCLAW_PROMOTION_BENCH_GATE !== '0'; }
 // Benchmark-sleeve exemption: registry parameters.benchmark_sleeve = 'true'
@@ -62,23 +65,31 @@ async function _isBenchmarkSleeve(dbQuery, sid) {
 // One config query for both keys. Returns { bench: {regime: number}, excess }
 // with EVERY canonical regime present. One console.warn per call lists every
 // regime that fell back to BENCH_FALLBACK.
+function _excessOf(row) {
+  // Mirrors activation_assigner.get_activation_excess: float(value); not
+  // numeric / non-finite / NULL => null (caller picks the fallback).
+  if (!row || row.value == null) return null;
+  const sv = typeof row.value === 'string' ? row.value.trim() : row.value;
+  const e = (sv === '' || typeof sv === 'boolean') ? NaN : Number(sv);
+  return Number.isFinite(e) ? e : null;
+}
 async function _loadBenchVector(dbQuery, instrumentClass) {
-  const benchKey = instrumentClass === 'crypto' ? BENCH_KEY_CRYPTO : BENCH_KEY;
+  const isCrypto = instrumentClass === 'crypto';
+  const benchKey = isCrypto ? BENCH_KEY_CRYPTO : BENCH_KEY;
   const bench = {};
   let excess = 0;
   let raw = null, why = null;
   try {
-    const r = await dbQuery(`SELECT key, value FROM pipeline_config WHERE key = ANY($1)`, [[benchKey, EXCESS_KEY]]);
+    const r = await dbQuery(`SELECT key, value FROM pipeline_config WHERE key = ANY($1)`,
+                            [[benchKey, EXCESS_KEY, EXCESS_KEY_CRYPTO]]);
     const rows = (r && r.rows) || [];
     const bRow = rows.find(x => x.key === benchKey);
     const eRow = rows.find(x => x.key === EXCESS_KEY);
-    // Mirrors activation_assigner.get_activation_excess: float(value); not
-    // numeric / non-finite / NULL => 0.0. No snapping, no bounds.
-    if (eRow && eRow.value != null) {
-      const sv = typeof eRow.value === 'string' ? eRow.value.trim() : eRow.value;
-      const e = (sv === '' || typeof sv === 'boolean') ? NaN : Number(sv);
-      excess = Number.isFinite(e) ? e : 0;
-    }
+    const cRow = rows.find(x => x.key === EXCESS_KEY_CRYPTO);
+    // Per class (2026-12-01): crypto row > equity row > 0. No snapping, no bounds.
+    const eq = _excessOf(eRow);
+    const cr = isCrypto ? _excessOf(cRow) : null;
+    excess = cr != null ? cr : (eq != null ? eq : 0);
     if (!bRow || bRow.value == null) why = `${benchKey} not set`;
     else {
       try { raw = typeof bRow.value === 'string' ? JSON.parse(bRow.value) : bRow.value; }
@@ -431,4 +442,5 @@ async function transitionStrategy({ dbQuery, manifestPath, sid, toState, fromSta
            qualifyingRegimes: autoQualifying || (Array.isArray(eligibleRegimes) && eligibleRegimes.length ? eligibleRegimes.slice() : null) };
 }
 module.exports = { getPromotionThreshold, evaluatePromotionGate, computeQualifyingRegimes, judgeRegimeSleeve,
-                   transitionStrategy, PROMOTION_THRESHOLDS, REGISTRY_STATUS_FOR, CANONICAL_REGIMES };
+                   transitionStrategy, PROMOTION_THRESHOLDS, REGISTRY_STATUS_FOR, CANONICAL_REGIMES,
+                   _loadBenchVector /* test-only (2026-12-01 per-class excess) */ };
