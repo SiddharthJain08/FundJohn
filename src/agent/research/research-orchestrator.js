@@ -55,6 +55,9 @@ const QUEUE_STATUS_FOR_REASON = {
   contract_violation:  'validation_failed',
   import_violation:    'validation_failed',
   redteam_blocked:     'redteam_blocked',
+  // Operator 2026-12-02: intraday (session-simulator / sub-daily bars)
+  // candidates are rejected at the lint gate, before validate/backtest.
+  intraday_not_supported: 'validation_failed',
   prescreen_failed:    'prescreen_failed',
   ic_screen_flat:      'ic_screen_flat',
   backtest_error:      'backtest_failed',
@@ -1410,7 +1413,10 @@ class ResearchOrchestrator {
     // that reaches for subprocess/requests/open() is rejected here, attributed
     // as import_violation rather than the generic contract_violation, and never
     // gets imported by anything.
-    const lint = await _spawnPython(['src/strategies/strategy_lint.py', implPath],
+    // --reject-intraday (operator 2026-12-02): a sub-daily / session-close
+    // strategy is rejected HERE — the live chain cannot execute it and its
+    // per-bar intraday simulation blows the approval backtest budget.
+    const lint = await _spawnPython(['src/strategies/strategy_lint.py', implPath, '--reject-intraday'],
                                     { cwd: OPENCLAW_DIR, timeoutMs: 20_000, onChild: opts.onChild });
     let lintOut = null;
     try { lintOut = JSON.parse(lint.stdout); } catch (_) { lintOut = null; }
@@ -1424,8 +1430,9 @@ class ResearchOrchestrator {
       // case (previously only caught downstream by validate_strategy.py) and
       // stays contract_violation so it isn't mislabeled as an import problem.
       const importKinds = new Set(['import', 'attribute', 'call', 'method', 'network']);
-      const reasonCode = violations.some(v => importKinds.has(v.kind))
-        ? 'import_violation' : 'contract_violation';
+      const reasonCode = violations.some(v => v.kind === 'intraday_unsupported')
+        ? 'intraday_not_supported'
+        : violations.some(v => importKinds.has(v.kind)) ? 'import_violation' : 'contract_violation';
       const lPaperId = await paperIdForCandidate(candidate_id);
       if (!suppressQueueWrite) {
         await this._query(
@@ -1444,7 +1451,10 @@ class ResearchOrchestrator {
         metadata:     { violations },
       });
       const humanReason = reasonCode === 'import_violation'
-        ? 'disallowed imports/calls' : 'a syntax/read error';
+        ? 'disallowed imports/calls'
+        : reasonCode === 'intraday_not_supported'
+          ? 'intraday (sub-daily / session-close) strategy — not accepted as a candidate (operator 2026-12-02)'
+          : 'a syntax/read error';
       notify?.(`  ❌ ${stratId} import lint failed: ${lintLog.slice(0, 200)}`);
       channelNotify?.(`❌ **${stratId}** rejected — ${humanReason} (see implementation_queue).`);
       return { ok: false, result: { promoted: false, reasonCode, error: lintLog } };

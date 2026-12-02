@@ -482,3 +482,48 @@ class TestFleetIsClean(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# ── kind 'intraday_unsupported' (operator 2026-12-02: reject intraday candidates at coding time) ──
+class IntradayUnsupportedTest(unittest.TestCase):
+    INTRADAY_SRC = OK_HEAD + (
+        'from strategies.intraday import session_close_params\n'
+        'class S:\n'
+        '    def generate_signals(self, prices, regime, aux_data=None):\n'
+        "        bars = aux_data.get('prices_30m') if aux_data else None\n"
+        "        p = session_close_params('10:00', strategy_id='S_x')\n"
+        "        q = {'exit_on': 'session_close', 'entry_bar_et': '10:00'}\n"
+        '        return []\n')
+    DAILY_SRC = OK_HEAD + (
+        'class S:\n'
+        '    def generate_signals(self, prices, regime, aux_data=None):\n'
+        '        return []\n')
+
+    def test_off_by_default_so_fleet_census_is_unchanged(self):
+        kinds = {v.kind for v in sl.lint_source(self.INTRADAY_SRC)}
+        self.assertNotIn('intraday_unsupported', kinds)
+
+    def test_opt_in_flags_every_intraday_marker(self):
+        vs = [v for v in sl.lint_source(self.INTRADAY_SRC, reject_intraday=True) if v.kind == 'intraday_unsupported']
+        details = ' | '.join(v.detail for v in vs)
+        self.assertGreaterEqual(len(vs), 4)
+        for marker in ('strategies.intraday', 'session_close_params', "'prices_30m'", "exit_on='session_close'"):
+            self.assertIn(marker, details)
+
+    def test_daily_strategy_is_clean_under_opt_in(self):
+        self.assertEqual([v for v in sl.lint_source(self.DAILY_SRC, reject_intraday=True)
+                          if v.kind == 'intraday_unsupported'], [])
+
+    def test_cli_flag_rejects_and_default_does_not(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False) as f:
+            f.write(self.INTRADAY_SRC); path = f.name
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = sl.main([path, '--reject-intraday'])
+        out = json.loads(buf.getvalue())
+        self.assertEqual(rc, 1); self.assertFalse(out['ok'])
+        self.assertTrue(any(v['kind'] == 'intraday_unsupported' for v in out['violations']))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = sl.main([path])
+        self.assertTrue(all(v['kind'] != 'intraday_unsupported' for v in json.loads(buf.getvalue())['violations']))

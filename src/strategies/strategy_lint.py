@@ -162,8 +162,51 @@ def _lint_intraday(tree) -> list:
     return out
 
 
-def lint_source(source: str, filename: str = '<candidate>') -> list:
-    """Return the list of Violations in `source`. Never imports, never execs."""
+# ── Kind 'intraday_unsupported' (operator ruling 2026-12-02) ────────────────
+# "Reject intraday candidates at coding time, not a longer timeout." A
+# sub-daily strategy (session-simulator opt-in, 30-minute bars) cannot be
+# executed by the live chain (no entry-bar scheduler, no flatten-at-close —
+# promotion_service refuses intraday_trades > 0) and its per-bar intraday
+# simulation blows the approval backtest budget regardless of panel size
+# (S_five_min_orb_sp500: 24 min on a 554-ticker panel). So the research
+# orchestrator rejects it at the lint gate, before validate/backtest ever run.
+# OPT-IN (`reject_intraday=True` / CLI --reject-intraday): the fleet census and
+# the already-live S_intraday_first_half_hour_momentum_etf are untouched.
+INTRADAY_MODULES = ('strategies.intraday', 'src.strategies.intraday')
+INTRADAY_NAMES = ('session_close_params', 'tag_rth_30m')
+INTRADAY_DATA_KEYS = ('prices_30m', 'intraday_30m_bars')
+
+
+def _lint_intraday_unsupported(tree) -> list:
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or '') in INTRADAY_MODULES:
+            out.append(Violation(node.lineno, 'intraday_unsupported',
+                                 f'from {node.module} import … — intraday (session-simulator) strategies are '
+                                 'not accepted as candidates (operator 2026-12-02)'))
+        elif isinstance(node, ast.ImportFrom) and any(a.name in INTRADAY_NAMES for a in node.names):
+            out.append(Violation(node.lineno, 'intraday_unsupported',
+                                 f'imports {[a.name for a in node.names if a.name in INTRADAY_NAMES]} — intraday helper'))
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else None
+            if name in INTRADAY_NAMES:
+                out.append(Violation(node.lineno, 'intraday_unsupported', f'{name}(...) — intraday session helper'))
+        elif isinstance(node, ast.Dict):
+            pairs = {_str_const(k): v for k, v in zip(node.keys, node.values) if _str_const(k) is not None}
+            if _str_const(pairs.get('exit_on')) == 'session_close':
+                out.append(Violation(node.lineno, 'intraday_unsupported',
+                                     "exit_on='session_close' — same-session exits are not executable live"))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in INTRADAY_DATA_KEYS:
+            out.append(Violation(node.lineno, 'intraday_unsupported',
+                                 f'reads {node.value!r} — sub-daily bars are not a candidate data source'))
+    return out
+
+
+def lint_source(source: str, filename: str = '<candidate>', *, reject_intraday: bool = False) -> list:
+    """Return the list of Violations in `source`. Never imports, never execs.
+    reject_intraday=True adds the kind 'intraday_unsupported' findings (the
+    research orchestrator's coding-time gate; off for the fleet census)."""
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError as e:
@@ -241,6 +284,8 @@ def lint_source(source: str, filename: str = '<candidate>') -> list:
                                          f'{arg.value!r}'))
 
     out.extend(_lint_intraday(tree))
+    if reject_intraday:
+        out.extend(_lint_intraday_unsupported(tree))
     out.extend(_lint_signal_expr(tree))
     out.sort(key=lambda v: (v.line, v.kind, v.detail))
     return out
@@ -304,13 +349,13 @@ def _lint_signal_expr(tree) -> list:
     return out
 
 
-def lint_file(path) -> list:
+def lint_file(path, *, reject_intraday: bool = False) -> list:
     p = Path(path)
     try:
         source = p.read_text(encoding='utf-8')
     except Exception as e:
         return [Violation(0, 'io', f'cannot read {p}: {e}')]
-    return lint_source(source, filename=str(p))
+    return lint_source(source, filename=str(p), reject_intraday=reject_intraday)
 
 
 def format_violations(violations) -> list:
@@ -449,6 +494,9 @@ def main(argv=None) -> int:
                     help='promote WARN findings to violations (exit 1)')
     ap.add_argument('--census', action='store_true',
                     help='print per-rule WARN counts over the fleet (or the given paths)')
+    ap.add_argument('--reject-intraday', action='store_true',
+                    help="add kind 'intraday_unsupported' violations (research orchestrator coding-time gate, "
+                         "operator 2026-12-02); off for the fleet census")
     args = ap.parse_args(list(sys.argv[1:] if argv is None else argv))
     if args.census:
         paths = args.paths or sorted(str(p) for p in (Path(__file__).parent / 'implementations').glob('*.py'))
@@ -459,7 +507,7 @@ def main(argv=None) -> int:
         return 2
     rows, warns = [], []
     for path in args.paths:
-        for v in lint_file(path):
+        for v in lint_file(path, reject_intraday=args.reject_intraday):
             rows.append({'file': path, 'line': v.line, 'kind': v.kind, 'detail': v.detail})
         for v in lint_file_warnings(path):
             warns.append({'file': path, 'line': v.line, 'kind': v.kind, 'detail': v.detail})

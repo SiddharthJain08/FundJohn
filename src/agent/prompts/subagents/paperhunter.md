@@ -209,6 +209,13 @@ canonical column set (`prices`, `financials`, `options_eod`, `insider`,
 Non-standard columns like `satellite_data`, `credit_card_transactions`,
 `web_scrape`, `social_sentiment`, `alt_data` → always fire.
 
+**Intraday axis (operator 2026-12-02):** the live chain executes daily bars
+only (entries at the close, exits on later closes). A strategy whose edge
+requires sub-daily bars, intra-session entries, or a flatten-at-the-close
+(opening-range breakouts, first-half-hour momentum, VWAP reversion, close
+auction effects) → always fire (`capability_gap`); note `intraday` in the
+reason. Do not propose a daily re-expression the paper does not itself report.
+
 **Crypto data axis (SP-4):** BTC-USD / ETH-USD daily price bars ARE available
 (via the canonical `prices` column — list `prices`, not a crypto-specific
 column). But crypto microstructure columns — `funding_rate`, `perp_oi`,
