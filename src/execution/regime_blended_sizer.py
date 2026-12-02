@@ -179,7 +179,7 @@ def _size_positions_impl(
         # equity cycle's cadence bypass).
         if not signals and crypto_regime_state is not None:
             return _crypto_alone_orders(account_state, regime_params, confirmer,
-                                        crypto_regime_state, crypto_params)
+                                        crypto_regime_state, crypto_params, regime_state=regime_state)
         # Legacy path — untouched. Cadence gate guards against stacking on
         # long-horizon strategies. Bypassed for one cycle on regime transition.
         force_all = _check_force_fire_flag()
@@ -192,7 +192,7 @@ def _size_positions_impl(
         if not passed:
             if crypto_regime_state is not None:
                 return _crypto_alone_orders(account_state, regime_params, confirmer,
-                                            crypto_regime_state, crypto_params)
+                                            crypto_regime_state, crypto_params, regime_state=regime_state)
             return []
 
     # TradeJohn LLM confirmer retired 2026-07-20 — per-ticker news-veto is now
@@ -210,7 +210,8 @@ def _size_positions_impl(
 
 # Crypto engine Phase 3, Task 8 fix round 1: set (try/finally) by
 # crypto_redeploy_sizer._default_pooled_runner for the 24/7 pooled crypto
-# redeploy pass, whose EQUITY orders are discarded. Honoured ONLY at the
+# redeploy pass (since 2026-12-02 that pass runs the crypto block alone against
+# the equity conviction snapshot, so no equity line can post). Honoured ONLY at the
 # equity-side post sites (zero-conviction equity flatten alert, weights-gap +
 # shed-benchmark ops alerts, corr_cumsharpe.live + bench lines) and the QP
 # shadow; the crypto flatten alert and the crypto_sizing line + its
@@ -1589,6 +1590,12 @@ def _maybe_flatten_zero_conviction(active, regime_state, ticker_meta, nav, confi
 # tests can stub it without reaching Postgres / Redis.
 
 CRYPTO_SIZING_LAST_LINE_KEY = 'crypto_sizing_last_line'
+# 2026-12-02 operator ruling: BTC is bound to its conviction in EVERY lane, so
+# the 24/7 crypto-only redeploy must size against the equity convictions of the
+# last equity deploy (15:00 ET trade step or an equity redeploy) — never against
+# a re-derived after-hours signal set. Every equity lane writes this snapshot;
+# crypto_redeploy_sizer reads it.
+EQUITY_CONVICTION_SNAPSHOT_KEY = 'pooled_equity_conviction_snapshot'
 BTC_TICKER = 'BTC-USD'
 
 
@@ -1654,6 +1661,53 @@ def _write_crypto_sizing_last_line(line: str) -> None:
         logger.warning('crypto_sizing: last-line write skipped (%s)', e)
 
 
+def _write_equity_conviction_snapshot(*, eq_gross, liq_eq, lam_global, nav, regime_state,
+                                      n_tickers) -> dict:
+    """pipeline_config.pooled_equity_conviction_snapshot — the equity conviction
+    gross (Σ|ticker_w| after every gate: the pooled normaliser's equity term)
+    that THIS equity sizing pass handed the crypto block, with the λ and the
+    equity liquidity dampener it used. Written by every equity lane (the 15:00
+    ET trade step and equity regime redeploys, 0.0 on an equity-empty cycle);
+    read by crypto_redeploy_sizer so the 24/7 crypto-only redeploy sizes BTC
+    against the equity book that was actually deployed (operator ruling
+    2026-12-02). Fail-open: a write failure never touches sizing."""
+    from datetime import timezone as _tz
+    lane = 'equity_redeploy' if os.environ.get('OPENCLAW_INTRADAY_REDEPLOY') == '1' else 'daily_cycle'
+    snap = {'eq_gross': float(eq_gross), 'liq_eq': float(liq_eq), 'lam_global': float(lam_global),
+            'nav': float(nav), 'regime_state': regime_state, 'n_tickers': int(n_tickers),
+            'lane': lane, 'written_at': datetime.now(_tz.utc).isoformat(timespec='seconds')}
+    logger.info('crypto_sizing: equity_conviction_snapshot eq_gross=%.4f liq_eq=%.2f lam=%.2f '
+                'n_tickers=%d regime=%s lane=%s', snap['eq_gross'], snap['liq_eq'],
+                snap['lam_global'], snap['n_tickers'], regime_state, lane)
+    try:
+        import psycopg2
+        with psycopg2.connect(os.environ['POSTGRES_URI']) as c, c.cursor() as cur:
+            cur.execute(
+                """INSERT INTO pipeline_config (key, value, description, updated_at)
+                   VALUES (%s, %s, %s, NOW())
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()""",
+                (EQUITY_CONVICTION_SNAPSHOT_KEY, json.dumps(snap),
+                 'Equity conviction gross the last equity sizing pass handed the pooled crypto block '
+                 '(read by the crypto-only redeploy; operator ruling 2026-12-02)'))
+    except Exception as e:  # noqa: BLE001
+        logger.warning('crypto_sizing: equity conviction snapshot write skipped (%s)', e)
+    return snap
+
+
+def _crypto_book_from_equity(crypto_regime_state, crypto_params, *, nav, lam_global, eq_gross,
+                             liq_eq, account_state, regime_state, n_tickers):
+    """Equity-lane entry to the crypto block: snapshot the equity conviction the
+    block is about to size against (pooled_equity_conviction_snapshot), then run
+    it. The crypto-only redeploy calls _crypto_book directly with the snapshot."""
+    try:
+        _write_equity_conviction_snapshot(eq_gross=eq_gross, liq_eq=liq_eq, lam_global=lam_global,
+                                          nav=nav, regime_state=regime_state, n_tickers=n_tickers)
+    except Exception as e:  # noqa: BLE001 — the snapshot must never raise into equity sizing
+        logger.warning('crypto_sizing: equity conviction snapshot failed (%s)', e)
+    return _crypto_book(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
+                        eq_gross=eq_gross, liq_eq=liq_eq, account_state=account_state)
+
+
 def _crypto_held_usd() -> dict:
     """Held crypto market value by internal symbol (funding pass `current`).
     Broker read failure ⇒ {} (every target counts as new buying: conservative)."""
@@ -1711,7 +1765,7 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
            'crypto_ids': set(), 'active': [], 'bench_tkrs': set(), 'bench_ids': set(), 'eff_by': {},
            'gross_w': 0.0,
            'line': None, 'empty_reason': None,
-           'floor_usd': 0.0, 'pool': 0.0, 'sleeve_acting': False}
+           'floor_usd': 0.0, 'pool': 0.0, 'sleeve_acting': False, 'zero_conviction': set()}
     crypto_ids_all = {s for s, c in classes.items() if c == 'crypto'}
     res['crypto_ids'] = crypto_ids_all
     rows = [r for r in (_sw.load_current(crypto_regime_state) or [])
@@ -1941,6 +1995,26 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
         hs = {}
     hold = bool((hs or {}).get('sleeve'))
     targets, n_held = _ps.apply_hold_flat(targets, hs)
+    # 2026-12-02 operator ruling: BTC is BOUND TO ITS CONVICTION. The sleeve's
+    # BTC signal is live (sleeve_acting) yet nothing sized BTC — the sleeve's
+    # in-regime bench is ≤ 0 (no weight row), the hurdle zeroed it, or caps
+    # removed it ⇒ a HELD BTC position has no conviction behind it and is
+    # CLOSED by the emission tail's orphan pass (never HELD on the old I1
+    # rule). HOLD remains for data absence (no sleeve signal in the window),
+    # a failed block (the wrapper returns None) and the breaker's hold-flat.
+    zero_conv: set = set()
+    if sleeve_acting and not hold and n_held == 0 and float(targets.get(BTC_TICKER) or 0.0) == 0.0:
+        try:
+            _held_btc = float((_crypto_held_usd() or {}).get(BTC_TICKER) or 0.0)
+        except Exception as e:  # noqa: BLE001
+            logger.warning('crypto_sizing: held-crypto read failed (%s); BTC not zero-targeted', e)
+            _held_btc = 0.0
+        if abs(_held_btc) > 0:
+            zero_conv = {BTC_TICKER}
+            logger.warning('crypto_sizing: %s held (%.0f) with NO conviction in %s (bench=%s) — '
+                           'bound to conviction ⇒ target 0 (close)', BTC_TICKER, _held_btc,
+                           crypto_regime_state, _ps._fmt_s_m(s_m))
+    res['zero_conviction'] = zero_conv
     # The acting sleeve attributes its BTC target and supplies its own bracket
     # (the -40 % / +400 % buy-and-hold stop, never an alpha's 2xATR), even
     # when it has no weight row (meta built from w_by only). Attached here,
@@ -1973,6 +2047,8 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
         nav=nav, stable_excluded=n_stable, hold_zeroed=n_held, short_clamped=n_short,
         eq_scale_ratio=(eq_gross / (eq_gross + res['gross_w'])) if eq_gross > 0 else None,
         btc_clamped_usd=btc_clamped, floor_usd=floor_usd, pool=pool)
+    if zero_conv:
+        res['line'] += ' zero_conviction=%s' % sorted(zero_conv)
     res['floor_usd'] = floor_usd
     res['pool'] = pool
     logger.info(res['line'])
@@ -2027,17 +2103,43 @@ def _crypto_only_orders(cb, flatten_orders, *, crypto_regime_state,
             dict(cb['targets']), meta, nav, confirmer, ortho_groups,
             sh, eff, [], w, 0.0, account_state, broker=broker,
             gate_net_sharpe=cb['gate_net_sharpe'], bench_ids=cb['bench_ids'], bench_tkrs=cb['bench_tkrs'])
-    elif cb['empty_reason'] == 'gated':
-        # Healthy crypto set fully gated ⇒ per-class flatten (its own floor +
-        # kill-switch checks); a data-absent crypto day HOLDs.
-        fl = _maybe_flatten_zero_conviction(
-            cb['active'], crypto_regime_state, {}, nav, confirmer, ortho_groups,
-            sh, eff, w, account_state, [], instrument_class='crypto')
-        out += fl or []
+    else:
+        fl = None
+        if cb['empty_reason'] == 'gated':
+            # Healthy crypto set fully gated ⇒ per-class flatten (its own floor +
+            # kill-switch checks); a data-absent crypto day HOLDs.
+            fl = _maybe_flatten_zero_conviction(
+                cb['active'], crypto_regime_state, {}, nav, confirmer, ortho_groups,
+                sh, eff, w, account_state, [], instrument_class='crypto')
+        if fl:
+            out += fl
+        elif cb.get('zero_conviction'):
+            out += _close_zero_conviction_crypto(cb, nav, confirmer, ortho_groups, sh, eff, w,
+                                                 account_state)
     return out
 
 
-def _crypto_alone_orders(account_state, params, confirmer, crypto_regime_state, crypto_params):
+def _close_zero_conviction_crypto(cb, nav, confirmer, ortho_groups, sh, eff, w, account_state):
+    """2026-12-02 ruling (BTC bound to its conviction): the block produced no
+    crypto targets but flagged held crypto positions with a live signal and no
+    conviction (cb['zero_conviction']) — emit their closes through the ONE
+    emission tail (orphan pass over a broker book restricted to those tickers ⇒
+    `__close_orphan__`, tier-0, dedup-safe in the same-day lane)."""
+    from collections import defaultdict
+    broker = _filter_broker_by_class(_load_broker_positions_usd(), 'crypto')
+    broker = {t: v for t, v in broker.items() if t in cb['zero_conviction'] and v}
+    if not broker:
+        return []
+    logger.warning('crypto_sizing: closing %d crypto position(s) with no conviction: %s',
+                   len(broker), sorted(broker))
+    meta = defaultdict(lambda: {'strategies': [], 'directions': [], 'brackets': []})
+    return _emit_orders_from_targets(
+        {}, meta, nav, confirmer, ortho_groups, sh, eff, [], w, 0.0, account_state,
+        broker=broker, gate_net_sharpe={}, bench_ids=cb['bench_ids'], bench_tkrs=cb['bench_tkrs'])
+
+
+def _crypto_alone_orders(account_state, params, confirmer, crypto_regime_state, crypto_params,
+                         regime_state=None):
     """Equity produced nothing this cycle (no weights / no approved or handoff
     equity signals): the crypto book still runs — crypto fills unused NAV on
     equity risk-off days (fix round 1). Shadow ⇒ the line only, return [] (the
@@ -2045,8 +2147,9 @@ def _crypto_alone_orders(account_state, params, confirmer, crypto_regime_state, 
     crypto-only broker book (equities HELD)."""
     nav = float(account_state.get('equity') or 100_000.0)
     liq = float(params.get('liquidity_param', 1.0)) if params else 1.0
-    cb = _crypto_book(crypto_regime_state, crypto_params, nav=nav, lam_global=_load_lambda(),
-                      eq_gross=0.0, liq_eq=liq, account_state=account_state)
+    cb = _crypto_book_from_equity(crypto_regime_state, crypto_params, nav=nav, lam_global=_load_lambda(),
+                                  eq_gross=0.0, liq_eq=liq, account_state=account_state,
+                                  regime_state=regime_state, n_tickers=0)
     if not pooled_sizing_enabled():
         return []
     if cb is None:
@@ -2141,7 +2244,7 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
 
     def _crypto_alone():
         return _crypto_alone_orders(account_state, params, confirmer,
-                                    crypto_regime_state, crypto_params)
+                                    crypto_regime_state, crypto_params, regime_state=regime_state)
 
     rows = _sw.load_current(regime_state)
     if not rows:
@@ -2357,8 +2460,9 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
         logger.info('regime_blended_sizer.sharpe_cadence: no eligible signals after weight filter')
         _warn_options_dropped_no_equity_scale(opt_active, 'no eligible equity signals after weight filter')
         if _crypto_on:
-            _cb = _crypto_book(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
-                               eq_gross=0.0, liq_eq=liq_regime, account_state=account_state)
+            _cb = _crypto_book_from_equity(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
+                                           eq_gross=0.0, liq_eq=liq_regime, account_state=account_state,
+                                           regime_state=regime_state, n_tickers=0)
             if _pooled:
                 return _crypto_only_orders(_cb, [], crypto_regime_state=crypto_regime_state, nav=nav,
                                            confirmer=confirmer, ortho_groups=_ortho_groups,
@@ -2587,8 +2691,9 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
         # empty-carried check are DELIBERATELY untouched — those are data-absence,
         # not conviction-rejection.
         if _crypto_on:
-            _cb = _crypto_book(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
-                               eq_gross=0.0, liq_eq=liq_regime, account_state=account_state)
+            _cb = _crypto_book_from_equity(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
+                                           eq_gross=0.0, liq_eq=liq_regime, account_state=account_state,
+                                           regime_state=regime_state, n_tickers=0)
         if _pooled:
             # Per-class flatten (§5.3a): equity rows only; the crypto sub-book
             # is emitted against the crypto-only broker book.
@@ -2621,8 +2726,9 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
     if gross <= 0:
         _warn_options_dropped_no_equity_scale(opt_active, 'equity gross is zero')
         if _crypto_on:
-            _cb = _crypto_book(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
-                               eq_gross=0.0, liq_eq=liq_regime, account_state=account_state)
+            _cb = _crypto_book_from_equity(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
+                                           eq_gross=0.0, liq_eq=liq_regime, account_state=account_state,
+                                           regime_state=regime_state, n_tickers=0)
             if _pooled:
                 return _crypto_only_orders(_cb, [], crypto_regime_state=crypto_regime_state, nav=nav,
                                            confirmer=confirmer, ortho_groups=_ortho_groups,
@@ -2630,8 +2736,9 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
         return []
     _cb = None
     if _crypto_on:
-        _cb = _crypto_book(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
-                           eq_gross=gross, liq_eq=liq_regime, account_state=account_state)
+        _cb = _crypto_book_from_equity(crypto_regime_state, crypto_params, nav=nav, lam_global=lam_global,
+                                       eq_gross=gross, liq_eq=liq_regime, account_state=account_state,
+                                       regime_state=regime_state, n_tickers=len(ticker_w))
     scale = (lam * nav) / gross
     if _pooled and _cb is not None and _cb['gross_w'] > 0:
         # One λ·NAV normaliser over both classes (pooled_sizing.pooled_scales):

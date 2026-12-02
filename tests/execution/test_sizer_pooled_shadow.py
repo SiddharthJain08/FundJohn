@@ -59,6 +59,7 @@ class H:
     """Per-run capture."""
     def __init__(self):
         self.lines, self.written, self.load_current, self.loader_calls, self.flatten = [], [], [], [], []
+        self.snapshots = []
 
 
 def run(monkeypatch, *, crypto=True, pooled=False, bench_flag=False, s_m_eq=2.0, s_m_cr=0.8,
@@ -121,6 +122,12 @@ def run(monkeypatch, *, crypto=True, pooled=False, bench_flag=False, s_m_eq=2.0,
     def _s_m(regime_state, run_date, *, benchmark='SPY', horizon=None, **_k):
         return s_m_cr if benchmark == 'BTC-USD' else s_m_eq
 
+    # 2026-12-01 rule C ruling: the comparator is the ACTIVATION bench per class
+    # (forward S_m is reporting-only) — pin it to the same per-class values.
+    monkeypatch.setattr(bz, 'activation_bench_sharpe',
+                        lambda regime_state, *, instrument_class='equity', conn=None:
+                        s_m_cr if instrument_class == 'crypto' else s_m_eq)
+
     monkeypatch.setattr(_sizer, '_load_lambda', lambda default=2.0, *, intraday=False: LAM)
     monkeypatch.setattr(_sizer, '_load_broker_positions_usd', lambda: dict(broker or {}))
     monkeypatch.setattr(_sizer, '_load_broker_positions_usd_with_class',
@@ -130,6 +137,8 @@ def run(monkeypatch, *, crypto=True, pooled=False, bench_flag=False, s_m_eq=2.0,
     monkeypatch.setattr(_sizer, '_post_corr_cumsharpe_log', lambda line: h.lines.append(line))
     monkeypatch.setattr(_sizer, '_post_crypto_sizing_line', lambda line: h.lines.append(line))
     monkeypatch.setattr(_sizer, '_write_crypto_sizing_last_line', lambda line: h.written.append(line))
+    monkeypatch.setattr(_sizer, '_write_equity_conviction_snapshot',
+                        lambda **kw: h.snapshots.append(dict(kw)) or dict(kw))
     monkeypatch.setattr(_sizer, '_load_crypto_hold_state', lambda: hold or {'sleeve': None, 'tickers': {}})
     monkeypatch.setattr(_sizer, '_strategy_classes', lambda: dict(CLASSES))
     monkeypatch.setattr(_sizer, '_load_trade_factor_anchor', lambda default=None: 1000)
@@ -913,3 +922,111 @@ def test_floor_usd_not_inflated_by_net_short_alpha_btc(monkeypatch):
                            cr_rows=[_row('S_cr_a', 2.0)], cr_carried=[_sleeve_btc(), short])
     btc = _top_usd(h.written[-1], 'BTC-USD')
     assert btc > 0 and abs(res['floor_usd'] - btc) < 1.0
+
+
+# ── 2026-12-02 operator ruling: BTC bound to its conviction in every lane ─────
+# (1) every equity lane snapshots the equity conviction it hands the crypto block;
+# (2) a HELD BTC with a live sleeve signal and no conviction is CLOSED, not HELD.
+
+def test_equity_lane_writes_the_conviction_snapshot(monkeypatch):
+    orders, h = run(monkeypatch, pooled=True, cr_budget='0')
+    assert len(h.snapshots) == 1
+    snap = h.snapshots[0]
+    assert snap['lam_global'] == LAM and snap['liq_eq'] == 1.0 and snap['nav'] == NAV
+    assert snap['regime_state'] == EQ_REGIME
+    assert snap['n_tickers'] == len(eq_t(orders)) > 0
+    assert snap['eq_gross'] > 0
+
+
+def test_equity_empty_cycle_snapshots_zero_gross(monkeypatch):
+    # the lone equity name fails the EQUITY acting gate ⇒ the block ran with eq_gross=0 ⇒ snapshot 0
+    orders, h = run(monkeypatch, pooled=True, gross_frac=10.0, eq_params=_params(min_acting=2),
+                    eq_carried=[_carried('S_lo', 'ZZTB')], broker={'ZZTB': 2_000.0}, cr_budget='0')
+    assert [s['eq_gross'] for s in h.snapshots] == [0.0]
+    assert h.snapshots[0]['n_tickers'] == 0 and h.snapshots[0]['regime_state'] == EQ_REGIME
+
+
+def test_snapshot_writer_persists_json_under_the_key_and_tags_the_lane(monkeypatch):
+    import psycopg2 as _pg
+    import json as _json
+    writes = []
+
+    class _Cur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params): writes.append((sql, params))
+
+    class _Conn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def cursor(self): return _Cur()
+    monkeypatch.setattr(_pg, 'connect', lambda *a, **k: _Conn())
+    monkeypatch.setenv('POSTGRES_URI', 'postgresql://stub')
+    monkeypatch.setenv('OPENCLAW_INTRADAY_REDEPLOY', '1')
+    snap = _sizer._write_equity_conviction_snapshot(eq_gross=6.1, liq_eq=0.8, lam_global=LAM, nav=NAV,
+                                                    regime_state='TRANSITIONING', n_tickers=57)
+    assert snap['lane'] == 'equity_redeploy' and snap['eq_gross'] == 6.1 and snap['written_at']
+    (sql, params), = writes
+    assert 'pipeline_config' in sql and params[0] == _sizer.EQUITY_CONVICTION_SNAPSHOT_KEY
+    assert _json.loads(params[1])['regime_state'] == 'TRANSITIONING'
+    monkeypatch.delenv('OPENCLAW_INTRADAY_REDEPLOY', raising=False)
+    assert _sizer._write_equity_conviction_snapshot(eq_gross=0, liq_eq=1, lam_global=LAM, nav=NAV,
+                                                    regime_state='LOW_VOL', n_tickers=0)['lane'] == 'daily_cycle'
+
+
+def test_snapshot_write_failure_never_reaches_equity_sizing(monkeypatch):
+    def _boom(**kw):
+        raise RuntimeError('db down')
+    monkeypatch.setattr(_sizer, '_write_equity_conviction_snapshot', _boom)
+    orders, h = run(monkeypatch, pooled=True, cr_budget='0')
+    assert eq_t(orders) and cr_t(orders)                 # both books still sized
+
+
+def _zero_conviction_cell(monkeypatch, **kw):
+    """Crypto cell where the sleeve has NO weight row (its in-regime bench ≤ 0) and no
+    other crypto strategy is weighted ⇒ the block has no targets; the sleeve's BTC
+    signal is still minted (live in the window)."""
+    base = dict(pooled=True, cr_rows=[], min_frac=0.0, cr_budget='0')
+    base.update(kw)
+    return run(monkeypatch, **base)
+
+
+def test_held_btc_with_live_sleeve_signal_and_no_conviction_is_closed(monkeypatch):
+    broker = {'SPY': 5_000.0, 'BTC-USD': 12_000.0}
+    orders, h = _zero_conviction_cell(monkeypatch, broker=broker)
+    btc = [o for o in orders if o['ticker'] == 'BTC-USD']
+    assert len(btc) == 1
+    assert btc[0]['strategy_id'] == '__close_orphan__' and btc[0]['target_usd'] == 0.0
+    assert btc[0]['current_usd'] == 12_000.0 and btc[0]['action'] == 'close_long'
+    assert eq_t(orders)                                      # equity book sized as usual
+    line = shadow_lines(h, 'apply')[0]
+    assert 'n=0' in line and "zero_conviction=['BTC-USD']" in line
+
+
+def test_held_btc_without_a_live_sleeve_signal_is_held(monkeypatch):
+    # data absence (no sleeve signal in the window) ⇒ HOLD, never a close
+    broker = {'SPY': 5_000.0, 'BTC-USD': 12_000.0}
+    orders, h = _zero_conviction_cell(monkeypatch, broker=broker,
+                                      cr_carried=[_carried('S_cr_a', 'ETH-USD')])
+    assert not any(o['ticker'] == 'BTC-USD' for o in orders)
+    assert 'zero_conviction' not in shadow_lines(h, 'apply')[0]
+
+
+def test_hold_flat_keeps_a_zero_conviction_btc(monkeypatch):
+    broker = {'SPY': 5_000.0, 'BTC-USD': 12_000.0}
+    orders, h = _zero_conviction_cell(monkeypatch, broker=broker,
+                                      hold={'sleeve': {'since': 'x'}, 'tickers': {}})
+    assert not any(o['ticker'] == 'BTC-USD' for o in orders)
+
+
+def test_no_btc_held_means_no_zero_conviction_close(monkeypatch):
+    orders, h = _zero_conviction_cell(monkeypatch, broker={'SPY': 5_000.0})
+    assert not any(o['ticker'] == 'BTC-USD' for o in orders)
+    assert 'zero_conviction' not in shadow_lines(h, 'apply')[0]
+
+
+def test_sized_btc_is_never_zero_targeted(monkeypatch):
+    # control: with the sleeve weighted (CR_ROWS) BTC carries a target ⇒ no zero_conviction token
+    orders, h = run(monkeypatch, pooled=True, cr_budget='0', broker={'BTC-USD': 1_000.0})
+    assert cr_t(orders).get('BTC-USD', 0) > 0
+    assert 'zero_conviction' not in shadow_lines(h, 'apply')[0]

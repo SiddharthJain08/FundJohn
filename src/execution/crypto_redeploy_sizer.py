@@ -37,82 +37,119 @@ def _dir_to_int(d) -> int:
     return 1 if s in ('long', 'buy', '1') else (-1 if s in ('short', 'sell', '-1') else 0)
 
 
-def _read_structured_handoff(run_date_str: str):
-    from execution.handoff import read_handoff
-    return read_handoff(run_date_str, 'structured')
+SNAPSHOT_MAX_AGE_H_ENV = 'OPENCLAW_CRYPTO_EQUITY_SNAPSHOT_MAX_AGE_H'
+# Wed 15:00 ET deploy → Mon 15:00 ET across a 4-day holiday weekend = 120 h.
+SNAPSHOT_MAX_AGE_H_DEFAULT = 120.0
 
 
-def _load_equity_regime_and_params(run_date_str: str | None = None, *, conn=None,
-                                   handoff_reader=None) -> tuple[str | None, dict | None]:
-    """Equity regime + its regime_sizer_params row, resolved EXACTLY as the live
-    trade step does (regime_blended_sizer_live.main): the day's structured
-    handoff regime, falling back to the newest market_regime row. Fail-closed:
-    (None, None) ⇒ the pooled redeploy emits nothing (crypto HELD) rather than
-    sizing against an unknown equity regime."""
+def _snapshot_max_age_h(env=None) -> float:
     import os
-    from datetime import date as _date
-    run_date_str = run_date_str or _date.today().isoformat()
-    state = None
+    raw = (env if env is not None else os.environ).get(SNAPSHOT_MAX_AGE_H_ENV)
     try:
-        h = (handoff_reader or _read_structured_handoff)(run_date_str)
-        hr = (h or {}).get('regime') if isinstance(h, dict) else None
-        if isinstance(hr, dict):
-            state = hr.get('state')
-    except Exception as e:  # noqa: BLE001 — no handoff ⇒ DB fallback
-        logger.info('[crypto_redeploy] structured handoff unreadable (%s); market_regime fallback', e)
+        v = float(raw) if raw not in (None, '') else SNAPSHOT_MAX_AGE_H_DEFAULT
+    except ValueError:
+        v = SNAPSHOT_MAX_AGE_H_DEFAULT
+    return v if v > 0 else SNAPSHOT_MAX_AGE_H_DEFAULT
+
+
+def _load_equity_conviction_snapshot(*, conn=None, now=None) -> dict | None:
+    """The equity conviction the LAST equity sizing pass handed the pooled
+    crypto block (regime_blended_sizer._write_equity_conviction_snapshot →
+    pipeline_config.pooled_equity_conviction_snapshot): {eq_gross, liq_eq,
+    lam_global, nav, regime_state, n_tickers, lane, written_at}.
+
+    Operator ruling 2026-12-02: BTC is bound to its conviction in the crypto
+    redeploy too, so the crypto-only lane sizes against the equity book that
+    was actually deployed (15:00 ET trade step or an equity redeploy) — never
+    against a re-derived after-hours signal set (the 12-01 19:00 ET lane read
+    the equity book scoped to a regime label the deployed book never saw and
+    bought BTC to 14 % NAV on a thin set). Fail-closed: missing, malformed or
+    older than OPENCLAW_CRYPTO_EQUITY_SNAPSHOT_MAX_AGE_H (default 120 h) ⇒ None
+    ⇒ the redeploy emits nothing (crypto HELD)."""
+    import json
+    import os
+    from datetime import datetime, timezone
+    from execution.regime_blended_sizer import EQUITY_CONVICTION_SNAPSHOT_KEY
     own = conn is None
     try:
         if own:
             import psycopg2
             conn = psycopg2.connect(os.environ['POSTGRES_URI'])
-        try:
-            import psycopg2.extras as _ex
-            cur = conn.cursor(cursor_factory=_ex.RealDictCursor)
-        except Exception:  # noqa: BLE001 — fakes
-            cur = conn.cursor()
-        if not state:
-            cur.execute("SELECT state FROM market_regime ORDER BY updated_at DESC LIMIT 1")
-            row = cur.fetchone()
-            state = (row or {}).get('state') if row else None
-        if not state:
-            logger.warning('[crypto_redeploy] no equity regime (handoff + market_regime empty)')
-            return None, None
-        cur.execute("SELECT * FROM regime_sizer_params WHERE regime_state = %s", (state,))
-        prow = cur.fetchone()
+        cur = conn.cursor()
+        cur.execute("SELECT value, updated_at FROM pipeline_config WHERE key = %s",
+                    (EQUITY_CONVICTION_SNAPSHOT_KEY,))
+        row = cur.fetchone()
     except Exception as e:  # noqa: BLE001
-        logger.warning('[crypto_redeploy] equity regime/params load failed (%s)', e)
-        return None, None
+        logger.warning('[crypto_redeploy] equity conviction snapshot read failed (%s)', e)
+        return None
     finally:
         if own and conn is not None:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
-    params = dict(prow) if prow else {'liquidity_param': 1.0,
-                                      'position_circuit_breaker_pct': 0.02}
-    return state, params
+    if not row:
+        logger.warning('[crypto_redeploy] no equity conviction snapshot (%s) — crypto HELD',
+                       EQUITY_CONVICTION_SNAPSHOT_KEY)
+        return None
+    raw, updated_at = (row[0], row[1]) if not isinstance(row, dict) else (row.get('value'), row.get('updated_at'))
+    try:
+        snap = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        for k in ('eq_gross', 'liq_eq', 'lam_global'):
+            snap[k] = float(snap[k])
+    except Exception as e:  # noqa: BLE001
+        logger.warning('[crypto_redeploy] equity conviction snapshot malformed (%s) — crypto HELD', e)
+        return None
+    ts = None
+    if snap.get('written_at'):
+        try:
+            ts = datetime.fromisoformat(str(snap['written_at']))
+        except ValueError:
+            ts = None
+    if ts is None and updated_at is not None:
+        ts = updated_at
+    if ts is not None and ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    if ts is None:
+        logger.warning('[crypto_redeploy] equity conviction snapshot has no timestamp — crypto HELD')
+        return None
+    age_h = (now - ts).total_seconds() / 3600.0
+    max_h = _snapshot_max_age_h()
+    if age_h > max_h:
+        logger.warning('[crypto_redeploy] equity conviction snapshot STALE (%.1f h > %.0f h, written %s) — '
+                       'crypto HELD', age_h, max_h, ts.isoformat())
+        return None
+    snap['age_h'] = round(age_h, 2)
+    return snap
 
 
-def _default_pooled_runner(account_state, equity_regime, equity_params,
-                           crypto_regime, crypto_params) -> list[dict]:
-    """One pass of the pooled sizer body (regime_blended_sizer._sharpe_cadence_path).
+def _default_pooled_runner(account_state, snapshot, crypto_regime, crypto_params) -> list[dict]:
+    """The crypto block alone (regime_blended_sizer._crypto_book) against the
+    equity conviction SNAPSHOT, then the crypto-only emission tail
+    (_crypto_only_orders: crypto targets netted against the crypto broker
+    book; a held BTC with a live sleeve signal and no conviction is closed).
 
-    Deliberately ONE level below _size_positions_impl: in the same-day lane
-    _size_positions_impl runs _check_force_fire_flag(), which DELETES the
-    equity pipeline's one-shot regime:transition:fresh key — a 24/7 crypto
-    redeploy must never consume it. signals=[] because the body self-loads
-    every signal from execution_signals (the parameter is only the legacy
-    fallback when the equity active window is empty; there is no handoff
-    here). Runs QUIET (regime_blended_sizer._REDEPLOY_QUIET)."""
+    Never runs the equity path: no equity signals are loaded, no equity order
+    is produced, and _check_force_fire_flag() is never reached (the equity
+    pipeline's one-shot regime:transition:fresh key stays untouched). Runs
+    QUIET (regime_blended_sizer._REDEPLOY_QUIET) so no equity-side post can
+    fire. The crypto_sizing line is printed so the lane log carries it."""
     from execution import regime_blended_sizer as _rbs
-    # Quiet pass (fix round 1): the equity orders are discarded, so no equity
-    # alert/line may post and the QP shadow is skipped; crypto posts still fire.
+    nav = float(account_state.get('equity') or 0.0)
     _prev = _rbs._REDEPLOY_QUIET
     _rbs._REDEPLOY_QUIET = True
     try:
-        return _rbs._sharpe_cadence_path([], account_state, equity_regime, equity_params, None,
-                                         crypto_regime_state=crypto_regime,
-                                         crypto_params=crypto_params)
+        cb = _rbs._crypto_book(crypto_regime, crypto_params, nav=nav,
+                               lam_global=float(snapshot['lam_global']),
+                               eq_gross=float(snapshot['eq_gross']),
+                               liq_eq=float(snapshot['liq_eq']),
+                               account_state=account_state)
+        if cb is not None and cb.get('line'):
+            print(cb['line'])
+        return _rbs._crypto_only_orders(cb, [], crypto_regime_state=crypto_regime, nav=nav,
+                                        confirmer=None, ortho_groups=None,
+                                        account_state=account_state)
     finally:
         _rbs._REDEPLOY_QUIET = _prev
 
@@ -125,14 +162,16 @@ def _to_executor_orders(raw: list[dict], nav: float) -> list[dict]:
 
 
 def _size_crypto_pooled(account_state: dict, crypto_regime_state: dict, *,
-                        pooled_runner=None, regime_loader=None, crypto_loader=None,
+                        pooled_runner=None, snapshot_loader=None, crypto_loader=None,
                         hold_state: dict | None = None) -> list[dict]:
-    """OPENCLAW_CRYPTO_POOLED_SIZING=1: the redeploy is a thin re-run of the
-    pooled sizer. The full pooled book is computed (so crypto keeps exactly
-    the share of λ·NAV the 15:00 pooled normaliser gives it next to today's
-    equity book), then ONLY crypto orders are kept; equity orders are
-    discarded and counted. Hold-flat is applied inside the pooled block
-    (crypto_hold.hold_state) and re-checked here (belt and braces)."""
+    """OPENCLAW_CRYPTO_POOLED_SIZING=1: the crypto block of the pooled sizer,
+    run against the equity conviction SNAPSHOT of the last equity deploy
+    (operator ruling 2026-12-02) — crypto keeps exactly the share of λ·NAV the
+    pooled normaliser gives it next to the equity book that is actually on,
+    whatever the hour. No snapshot (or a stale one) ⇒ crypto HELD. Any equity
+    order a runner returns is discarded and counted (belt and braces; the
+    default runner produces none). Hold-flat is applied inside the block
+    (crypto_hold.hold_state) and re-checked here."""
     from execution import pooled_sizing as _ps
     from execution.regime_blended_sizer import _is_crypto_key
     nav = float(account_state.get('equity') or 0.0)
@@ -145,16 +184,20 @@ def _size_crypto_pooled(account_state: dict, crypto_regime_state: dict, *,
     if crypto_regime_state.get('state') and crypto_regime_state.get('state') != cr_state:
         logger.info('[crypto_redeploy] pooled: crypto regime moved %s -> %s between reads; using %s',
                     crypto_regime_state.get('state'), cr_state, cr_state)
-    eq_state, eq_params = (regime_loader or _load_equity_regime_and_params)()
-    if not eq_state:
-        logger.warning('[crypto_redeploy] pooled: no equity regime — crypto HELD (no orders)')
+    snap = (snapshot_loader or _load_equity_conviction_snapshot)()
+    if not snap:
+        logger.warning('[crypto_redeploy] pooled: no usable equity conviction snapshot — crypto HELD (no orders)')
+        print('crypto_redeploy: HELD (no usable equity conviction snapshot)')
         return []
     raw = (pooled_runner or _default_pooled_runner)(
-        account_state, eq_state, eq_params, cr_state, cr_params) or []
+        account_state, snap, cr_state, cr_params) or []
     crypto_raw = [o for o in raw if _is_crypto_key(o.get('ticker'))]
     n_eq = len(raw) - len(crypto_raw)
-    logger.info('crypto_redeploy: equity_orders_discarded=%d crypto_orders=%d', n_eq, len(crypto_raw))
-    print(f'crypto_redeploy: equity_orders_discarded={n_eq} crypto_orders={len(crypto_raw)}')
+    tail = (f" eq_gross={float(snap.get('eq_gross', 0.0)):.4f} liq_eq={float(snap.get('liq_eq', 1.0)):.2f}"
+            f" snapshot_lane={snap.get('lane')} snapshot_regime={snap.get('regime_state')}"
+            f" snapshot_at={snap.get('written_at')}")
+    logger.info('crypto_redeploy: equity_orders_discarded=%d crypto_orders=%d%s', n_eq, len(crypto_raw), tail)
+    print(f'crypto_redeploy: equity_orders_discarded={n_eq} crypto_orders={len(crypto_raw)}{tail}')
     orders = _to_executor_orders(crypto_raw, nav)
 
     if hold_state is None:
@@ -178,7 +221,7 @@ def size_crypto_positions(account_state: dict, crypto_regime_state: dict, *,
                           broker_loader=None, weights_loader=None, signals_loader=None,
                           crypto_strategy_ids=None, all_live_weight_sum=None,
                           hold_state: dict | None = None,
-                          pooled_runner=None, regime_loader=None,
+                          pooled_runner=None, snapshot_loader=None,
                           crypto_loader=None) -> list[dict]:
     """Return crypto order dicts (ticker, direction, notional_usd, strategy_id, close_only).
     All loaders are injectable for testing; defaults wire to the live sources.
@@ -188,7 +231,7 @@ def size_crypto_positions(account_state: dict, crypto_regime_state: dict, *,
     from execution.pooled_sizing import pooled_sizing_enabled
     if pooled_sizing_enabled():
         return _size_crypto_pooled(account_state, crypto_regime_state,
-                                   pooled_runner=pooled_runner, regime_loader=regime_loader,
+                                   pooled_runner=pooled_runner, snapshot_loader=snapshot_loader,
                                    crypto_loader=crypto_loader, hold_state=hold_state)
     regime = crypto_regime_state.get('state')
     if not regime:

@@ -203,3 +203,19 @@ def _crypto_bp_guard_hermetic(request, monkeypatch):
     ae = importlib.import_module("execution.alpaca_executor")
     ae._reset_crypto_account_memo()
     monkeypatch.setattr(ae, '_crypto_nmbp', lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_equity_conviction_snapshot(request, monkeypatch):
+    """2026-12-02: every equity-lane call into the pooled crypto block writes
+    pipeline_config.pooled_equity_conviction_snapshot — the row the 24/7
+    crypto-only redeploy sizes BTC against. .env loads at import, so an
+    unstubbed pooled-sizer test would overwrite the LIVE snapshot with fixture
+    values. Pin the writer to a no-op that still returns the dict; a test that
+    asserts on it re-patches the name (monkeypatch is last-write-wins)."""
+    if request.path.name == 'test_sizer_pooled_shadow.py':
+        return                      # its harness stubs the writer itself; one test exercises the real one
+    rbs = importlib.import_module("execution.regime_blended_sizer")
+    if hasattr(rbs, '_write_equity_conviction_snapshot'):
+        monkeypatch.setattr(rbs, '_write_equity_conviction_snapshot',
+                            lambda **kw: dict(kw), raising=False)

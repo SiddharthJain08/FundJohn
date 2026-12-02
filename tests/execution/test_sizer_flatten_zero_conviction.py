@@ -410,7 +410,9 @@ def test_e_all_alpha_below_hurdle_with_benchmark_becomes_100pct_spy_not_flatten(
     monkeypatch.setenv(bz.BETA_BUDGET_ENV, '1')
     with _mock.patch('execution.benchmark_sleeve.load_benchmark_sleeve_ids', return_value={'S_beta_spy'}), \
          _mock.patch('execution.benchmark_sizing.regime_benchmark_sharpe_for_sizing', return_value=0.8), \
+         _mock.patch('execution.benchmark_sizing.activation_bench_sharpe', return_value=0.8), \
          _mock.patch('execution.benchmark_sizing.benchmark_max_nav_frac', return_value=1.0):
+        # (2026-12-01 ruling: rule C's comparator is the activation bench; pinned to the same 0.8)
         orders, alerts = _run(monkeypatch, weights_rows=weights_rows, carried_rows=carried_rows,
                               broker={}, min_acting_strategies=1, eod=True, flatten_flag='1')
     opens = {o['ticker']: o['target_usd'] for o in orders if not _is_close(o)}

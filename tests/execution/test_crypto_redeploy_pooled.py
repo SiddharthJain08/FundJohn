@@ -1,5 +1,6 @@
-"""Crypto engine Phase 3, Task 8 — the crypto redeploy re-runs the POOLED
-sizer for the crypto subset (OPENCLAW_CRYPTO_POOLED_SIZING=1) and keeps the
+"""Crypto engine Phase 3, Task 8 — the crypto redeploy runs the POOLED sizer's
+crypto block (OPENCLAW_CRYPTO_POOLED_SIZING=1) against the equity conviction
+SNAPSHOT of the last equity deploy (operator ruling 2026-12-02) and keeps the
 legacy budget model when the flag is unset. No DB / Redis / broker."""
 import sys
 from pathlib import Path
@@ -13,6 +14,8 @@ from execution import crypto_redeploy_sizer as crs  # noqa: E402
 
 NAV = 100_000.0
 NO_HOLD = {'sleeve': None, 'tickers': {}}
+SNAP = {'eq_gross': 10.0, 'liq_eq': 1.0, 'lam_global': 2.0, 'nav': NAV, 'regime_state': 'LOW_VOL',
+        'n_tickers': 50, 'lane': 'daily_cycle', 'written_at': '2026-11-11T20:03:00+00:00'}
 
 
 def _raw(ticker, sid, direction, usd, *, bracket=True, current=0.0, target=None):
@@ -46,16 +49,16 @@ def _env(monkeypatch):
     monkeypatch.setenv('OPENCLAW_CRYPTO_POOLED_SIZING', '1')
 
 
-def _pooled(runner=None, hold=NO_HOLD, regime=('LOW_VOL', {'liquidity_param': 1.0})):
+def _pooled(runner=None, hold=NO_HOLD, snapshot=SNAP):
     calls = []
 
-    def _runner(acct, eq_state, eq_params, cr_state, cr_params):
-        calls.append((eq_state, eq_params, cr_state, cr_params))
+    def _runner(acct, snap, cr_state, cr_params):
+        calls.append((snap, cr_state, cr_params))
         return [dict(o) for o in BOOK]
     out = crs.size_crypto_positions(
         {'equity': NAV}, {'state': 'HIGH_VOL'},
         pooled_runner=runner or _runner,
-        regime_loader=lambda: regime,
+        snapshot_loader=lambda: snapshot,
         crypto_loader=lambda: ('HIGH_VOL', {'liquidity_param': 0.8}),
         hold_state=hold)
     return out, calls
@@ -63,9 +66,11 @@ def _pooled(runner=None, hold=NO_HOLD, regime=('LOW_VOL', {'liquidity_param': 1.
 
 def test_pooled_keeps_only_crypto_orders_and_counts_discards(capsys):
     orders, calls = _pooled()
-    assert calls == [('LOW_VOL', {'liquidity_param': 1.0}, 'HIGH_VOL', {'liquidity_param': 0.8})]
+    assert calls == [(SNAP, 'HIGH_VOL', {'liquidity_param': 0.8})]
     assert sorted(o['ticker'] for o in orders) == ['BTC-USD', 'ETH-USD']
-    assert 'crypto_redeploy: equity_orders_discarded=2 crypto_orders=2' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert ('crypto_redeploy: equity_orders_discarded=2 crypto_orders=2 eq_gross=10.0000 liq_eq=1.00 '
+            'snapshot_lane=daily_cycle snapshot_regime=LOW_VOL snapshot_at=2026-11-11T20:03:00+00:00') in out
 
 
 def test_pooled_orders_meet_the_executor_contract():
@@ -100,37 +105,46 @@ def test_pooled_ticker_hold_drops_that_ticker_buy_only():
     assert sorted(o['ticker'] for o in orders) == ['BTC-USD', 'ETH-USD']
 
 
-def test_pooled_no_equity_regime_holds_crypto():
+def test_pooled_no_snapshot_holds_crypto(capsys):
     def _never(*a):
-        raise AssertionError('runner must not run without an equity regime')
-    orders, _ = _pooled(runner=_never, regime=(None, None))
+        raise AssertionError('runner must not run without an equity conviction snapshot')
+    orders, _ = _pooled(runner=_never, snapshot=None)
     assert orders == []
+    assert 'crypto_redeploy: HELD (no usable equity conviction snapshot)' in capsys.readouterr().out
 
 
 def test_pooled_no_crypto_regime_no_orders():
     def _never(*a):
         raise AssertionError('runner must not run without a crypto regime')
     out = crs.size_crypto_positions({'equity': NAV}, {'state': None}, pooled_runner=_never,
-                                    regime_loader=lambda: ('LOW_VOL', {}),
+                                    snapshot_loader=lambda: SNAP,
                                     crypto_loader=lambda: (None, None), hold_state=NO_HOLD)
     assert out == []
 
 
-def test_default_runner_never_consumes_the_equity_force_fire_key(monkeypatch):
+def test_default_runner_sizes_the_crypto_block_against_the_snapshot(monkeypatch, capsys):
+    """The lane runs the crypto block ALONE with the snapshot's equity term: no
+    equity path (no signal load, no force-fire key), the crypto line printed."""
     import execution.regime_blended_sizer as _rbs
     monkeypatch.setattr(_rbs, '_check_force_fire_flag',
                         lambda: (_ for _ in ()).throw(AssertionError('force-fire key consumed')))
+    monkeypatch.setattr(_rbs, '_sharpe_cadence_path',
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError('equity path ran')))
     seen = {}
-
-    def _fake_path(signals, acct, regime_state, params, confirmer, **kw):
-        seen.update(signals=signals, regime_state=regime_state, params=params, **kw)
-        return [dict(o) for o in BOOK]
-    monkeypatch.setattr(_rbs, '_sharpe_cadence_path', _fake_path)
-    orders = crs._default_pooled_runner({'equity': NAV}, 'LOW_VOL', {'liquidity_param': 1.0},
+    fake_cb = {'targets': {'BTC-USD': 1.0}, 'line': 'crypto_sizing.apply[HIGH_VOL]: S_m=x', 'bench_ids': set(),
+               'bench_tkrs': set()}
+    monkeypatch.setattr(_rbs, '_crypto_book', lambda cr, cp, **kw: seen.update(cr=cr, cp=cp, **kw) or fake_cb)
+    monkeypatch.setattr(_rbs, '_crypto_only_orders',
+                        lambda cb, fl, **kw: seen.update(cb=cb, tail=kw) or [dict(o) for o in BOOK if 'USD' in o['ticker']])
+    orders = crs._default_pooled_runner({'equity': NAV, 'non_marginable_buying_power': 5.0}, SNAP,
                                         'HIGH_VOL', {'liquidity_param': 0.8})
-    assert len(orders) == 4
-    assert seen == {'signals': [], 'regime_state': 'LOW_VOL', 'params': {'liquidity_param': 1.0},
-                    'crypto_regime_state': 'HIGH_VOL', 'crypto_params': {'liquidity_param': 0.8}}
+    assert [o['ticker'] for o in orders] == ['BTC-USD', 'ETH-USD']
+    assert seen['cr'] == 'HIGH_VOL' and seen['cp'] == {'liquidity_param': 0.8}
+    assert seen['nav'] == NAV and seen['lam_global'] == 2.0 and seen['eq_gross'] == 10.0 and seen['liq_eq'] == 1.0
+    assert seen['account_state']['non_marginable_buying_power'] == 5.0
+    assert seen['cb'] is fake_cb and seen['tail']['crypto_regime_state'] == 'HIGH_VOL'
+    assert 'crypto_sizing.apply[HIGH_VOL]: S_m=x' in capsys.readouterr().out
+    assert _rbs._REDEPLOY_QUIET is False
 
 
 def test_flag_unset_runs_the_legacy_budget_model(monkeypatch):
@@ -222,8 +236,8 @@ def _drive(monkeypatch, *, via_redeploy):
     if via_redeploy:
         def _as_redeploy(*, signals, account_state, regime, run_date, strategy_state,
                          regime_params, confirmer=None, crypto_regime_state=None, crypto_params=None):
-            return crs._default_pooled_runner(account_state, regime['state'], regime_params,
-                                              crypto_regime_state, crypto_params)
+            snap = dict(SNAP, eq_gross=6.1, lam_global=hm.LAM)
+            return crs._default_pooled_runner(account_state, snap, crypto_regime_state, crypto_params)
         monkeypatch.setattr(_rbs, 'size_positions', _as_redeploy)
     # run() deletes OPENCLAW_QP_SHADOW; qp_shadow_enabled is patched True above.
     orders, h = hm.run(monkeypatch, pooled=True, lane='sameday', bench_flag=True, h=h)
@@ -238,6 +252,8 @@ def test_redeploy_pass_posts_no_equity_lines_but_the_crypto_line(monkeypatch):
     assert h.lines and all(l.startswith('crypto_sizing.apply[') for l in h.lines), h.lines
     assert h.written and h.written[-1].startswith('crypto_sizing.apply[')
     assert h.ops == [] and h.qp == []
+    assert h.snapshots == []                                 # the crypto lane never writes the snapshot
+    assert h.load_current == ['CRISIS']                      # only the crypto regime's weights were read
 
 
 def test_daily_pass_still_posts_equity_lines(monkeypatch):
@@ -254,9 +270,9 @@ def test_quiet_flag_restored_when_the_pass_raises(monkeypatch):
     def _boom(*a, **k):
         assert _rbs._REDEPLOY_QUIET is True
         raise RuntimeError('x')
-    monkeypatch.setattr(_rbs, '_sharpe_cadence_path', _boom)
+    monkeypatch.setattr(_rbs, '_crypto_book', _boom)
     with pytest.raises(RuntimeError):
-        crs._default_pooled_runner({'equity': NAV}, 'LOW_VOL', {}, 'HIGH_VOL', {})
+        crs._default_pooled_runner({'equity': NAV}, SNAP, 'HIGH_VOL', {})
     assert _rbs._REDEPLOY_QUIET is False
 
 
@@ -282,22 +298,20 @@ def test_quiet_silences_equity_flatten_alert_only(monkeypatch):
     assert len(alerts) == 2                                  # daily lane unchanged
 
 
-# ── fix round 1: equity regime resolved like the live trade step ─────────────
+# ── 2026-12-02: the lane reads the equity conviction snapshot of the last equity deploy ──
 
-class _FCur:
-    def __init__(self, regime_row, params_row):
-        self.regime_row, self.params_row, self.sql = regime_row, params_row, []
-        self._n = None
+class _SCur:
+    def __init__(self, row):
+        self.row, self.sql = row, []
 
     def execute(self, sql, params=None):
-        self.sql.append(sql)
-        self._n = self.regime_row if 'market_regime' in sql else self.params_row
+        self.sql.append((sql, params))
 
     def fetchone(self):
-        return self._n
+        return self.row
 
 
-class _FConn:
+class _SConn:
     def __init__(self, cur):
         self.c = cur
 
@@ -305,27 +319,57 @@ class _FConn:
         return self.c
 
 
-def test_equity_regime_from_handoff_first():
-    cur = _FCur({'state': 'CRISIS'}, {'liquidity_param': 0.5})
-    st, p = crs._load_equity_regime_and_params(
-        '2026-11-12', conn=_FConn(cur), handoff_reader=lambda d: {'regime': {'state': 'HIGH_VOL'}})
-    assert st == 'HIGH_VOL' and p == {'liquidity_param': 0.5}
-    assert not any('market_regime' in s for s in cur.sql)
+def _snap_row(hours_ago, **over):
+    from datetime import datetime, timedelta, timezone
+    import json
+    ts = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc) - timedelta(hours=hours_ago)
+    d = dict(SNAP, written_at=ts.isoformat(timespec='seconds'))
+    d.update(over)
+    return (json.dumps(d), ts)
 
 
-def test_equity_regime_falls_back_to_market_regime():
-    cur = _FCur({'state': 'CRISIS'}, None)
-    st, p = crs._load_equity_regime_and_params('2026-11-12', conn=_FConn(cur),
-                                               handoff_reader=lambda d: None)
-    assert st == 'CRISIS' and p == {'liquidity_param': 1.0, 'position_circuit_breaker_pct': 0.02}
+_NOW = __import__('datetime').datetime(2026, 12, 2, 20, 0, tzinfo=__import__('datetime').timezone.utc)
 
 
-def test_equity_regime_absent_fails_closed():
-    def _bad(d):
-        raise OSError('no handoff')
-    st, p = crs._load_equity_regime_and_params('2026-11-12', conn=_FConn(_FCur(None, None)),
-                                               handoff_reader=_bad)
-    assert (st, p) == (None, None)
+def test_snapshot_fresh_row_is_returned_with_floats_and_age():
+    cur = _SCur(_snap_row(5))
+    snap = crs._load_equity_conviction_snapshot(conn=_SConn(cur), now=_NOW)
+    assert snap['eq_gross'] == 10.0 and snap['liq_eq'] == 1.0 and snap['lam_global'] == 2.0
+    assert snap['age_h'] == 5.0 and snap['lane'] == 'daily_cycle'
+    import execution.regime_blended_sizer as _rbs
+    assert cur.sql[0][1] == (_rbs.EQUITY_CONVICTION_SNAPSHOT_KEY,)
+
+
+def test_snapshot_stale_missing_or_malformed_fails_closed(monkeypatch):
+    assert crs._load_equity_conviction_snapshot(conn=_SConn(_SCur(_snap_row(121))), now=_NOW) is None
+    assert crs._load_equity_conviction_snapshot(conn=_SConn(_SCur(None)), now=_NOW) is None
+    assert crs._load_equity_conviction_snapshot(conn=_SConn(_SCur(('{not json', _NOW))), now=_NOW) is None
+    assert crs._load_equity_conviction_snapshot(
+        conn=_SConn(_SCur(('{"eq_gross": "abc", "liq_eq": 1, "lam_global": 2}', _NOW))), now=_NOW) is None
+
+    class _Bad:
+        def cursor(self, **k):
+            raise OSError('db down')
+    assert crs._load_equity_conviction_snapshot(conn=_Bad(), now=_NOW) is None
+
+
+def test_snapshot_max_age_env_override_and_default(monkeypatch):
+    monkeypatch.delenv(crs.SNAPSHOT_MAX_AGE_H_ENV, raising=False)
+    assert crs._snapshot_max_age_h() == 120.0
+    assert crs._load_equity_conviction_snapshot(conn=_SConn(_SCur(_snap_row(119))), now=_NOW) is not None
+    monkeypatch.setenv(crs.SNAPSHOT_MAX_AGE_H_ENV, '1')
+    assert crs._load_equity_conviction_snapshot(conn=_SConn(_SCur(_snap_row(2))), now=_NOW) is None
+    monkeypatch.setenv(crs.SNAPSHOT_MAX_AGE_H_ENV, 'junk')
+    assert crs._snapshot_max_age_h() == 120.0
+
+
+def test_snapshot_without_written_at_uses_the_row_timestamp():
+    import json
+    from datetime import timedelta
+    raw = json.dumps({k: v for k, v in SNAP.items() if k != 'written_at'})
+    assert crs._load_equity_conviction_snapshot(conn=_SConn(_SCur((raw, _NOW - timedelta(hours=1)))),
+                                                now=_NOW)['age_h'] == 1.0
+    assert crs._load_equity_conviction_snapshot(conn=_SConn(_SCur((raw, None))), now=_NOW) is None
 
 
 # ── final-review fix wave: pooled redeploy gets the full account snapshot ────
