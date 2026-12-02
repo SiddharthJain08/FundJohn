@@ -750,10 +750,49 @@ def _pop_deferred(rcli) -> dict | None:
         return None
 
 
-def _maybe_fire_deferred_redeploy(ts_utc, *, dry_run: bool) -> str | None:
+_CANONICAL_STATES = ('LOW_VOL', 'TRANSITIONING', 'HIGH_VOL', 'CRISIS')
+
+
+def _deferred_target_state(reason: str) -> str | None:
+    """The NEW state a deferred redeploy was meant to size for, parsed from its
+    reason tag (`INTRADAY_HMM_<PRIOR>_<NEW>[_…]`): the canonical state the tag
+    ends with. None when it cannot be told (fail-open: fire as before)."""
+    r = str(reason or '')
+    for st in _CANONICAL_STATES:
+        if r == st or r.endswith('_' + st):
+            return st
+    return None
+
+
+def _latest_tick_state() -> str | None:
+    """State of the most recent intraday tick (intraday_regime_states), or
+    None on any failure (fail-open)."""
+    try:
+        conn = _connect_postgres()
+        if conn is None:
+            return None
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT state FROM intraday_regime_states ORDER BY ts_utc DESC LIMIT 1')
+                row = cur.fetchone()
+            return str(row[0]) if row and row[0] else None
+        finally:
+            conn.close()
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def _maybe_fire_deferred_redeploy(ts_utc, *, dry_run: bool, latest_state: str | None = None) -> str | None:
     """Fire a deferred redeploy if one is pending and we are inside the
     window. Never raises (the tick must finish). Returns the transition tag
-    or None when nothing fired."""
+    or None when nothing fired.
+
+    2026-12-02: a deferred redeploy is DISCARDED when the market has already
+    moved on — the latest tick's state differs from the state it was deferred
+    for. On 12-02 a TRANSITIONING→LOW_VOL flip deferred at 16:15 ET popped at
+    09:45 ET while the 09:30 tick already read TRANSITIONING again; the pop
+    spawned a full redeploy ($37k of churn) and the 10:00 ET confirmed
+    LOW_VOL→TRANSITIONING spawned a second one 15 minutes later."""
     try:
         if not _deferred_window(ts_utc):
             return None
@@ -761,6 +800,17 @@ def _maybe_fire_deferred_redeploy(ts_utc, *, dry_run: bool) -> str | None:
         marker = _pop_deferred(rcli)
         if marker is None:
             return None
+        target = _deferred_target_state(marker.get('reason'))
+        live = latest_state if latest_state is not None else _latest_tick_state()
+        if target and live and live != target:
+            logger.info('deferred redeploy %s DISCARDED — regime moved on: deferred for %s, latest tick %s '
+                        '(deferred_at=%s)', marker['reason'], target, live, marker.get('deferred_at'))
+            _post_to_discord(
+                'intraday-regime',
+                f':leftwards_arrow_with_hook: **deferred redeploy discarded** — {marker["reason"]} was deferred '
+                f'for {target} but the latest tick reads {live}; the live transition logic owns the next move',
+            )
+            return 'DEFERRED_REDEPLOY_DISCARDED'
         from src.execution.intraday_prefetch import acquire_inflight, prefetch_enabled
         if prefetch_enabled() and not acquire_inflight(rcli):
             # another redeploy is running — put the marker back for the next tick

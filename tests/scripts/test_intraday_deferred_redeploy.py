@@ -58,7 +58,9 @@ def test_fires_pending_marker_in_window_and_consumes_it(monkeypatch):
                         lambda reason, date_str, *, dry_run, episode=None:
                         spawns.append((reason, date_str, dry_run, episode)) or 'spawned')
     monkeypatch.setattr(m, '_post_to_discord', lambda ch, msg: posts.append((ch, msg)))
-    tag = m._maybe_fire_deferred_redeploy(_et('2026-11-24 09:45'), dry_run=False)
+    # 2026-12-02: the pop checks the latest tick against the deferred target —
+    # here they agree (HIGH_VOL), so the fire path is unchanged.
+    tag = m._maybe_fire_deferred_redeploy(_et('2026-11-24 09:45'), dry_run=False, latest_state='HIGH_VOL')
     assert tag == 'DEFERRED_REDEPLOY_SPAWNED'
     assert spawns == [('INTRADAY_HMM_LOW_VOL_HIGH_VOL_DEFERRED', '2026-11-24', False, None)]
     r.delete.assert_called_once_with(m.DEFERRED_KEY)      # one fire per marker
@@ -107,3 +109,44 @@ def test_confirmed_transition_spawn_still_builds_reason(monkeypatch):
                         seen.append((reason, date_str, dry_run, episode)) or 'spawned')
     assert m._spawn_redeploy('LOW_VOL', 'HIGH_VOL', '2026-11-24', dry_run=True, episode='ep') == 'spawned'
     assert seen == [('INTRADAY_HMM_LOW_VOL_HIGH_VOL', '2026-11-24', True, 'ep')]
+
+
+# ── 2026-12-02: a deferred redeploy is discarded when the regime moved on ──
+def test_deferred_target_state_parses_the_trailing_canonical_state(monkeypatch):
+    m = _load(monkeypatch)
+    assert m._deferred_target_state('INTRADAY_HMM_TRANSITIONING_LOW_VOL') == 'LOW_VOL'
+    assert m._deferred_target_state('INTRADAY_HMM_LOW_VOL_HIGH_VOL') == 'HIGH_VOL'
+    assert m._deferred_target_state('INTRADAY_HMM_HIGH_VOL_CRISIS') == 'CRISIS'
+    assert m._deferred_target_state('CRYPTO_HMM_CRISIS_TRANSITIONING') == 'TRANSITIONING'
+    assert m._deferred_target_state('something_else') is None
+    assert m._deferred_target_state(None) is None
+
+
+def test_regime_moved_on_discards_the_marker_without_spawning(monkeypatch):
+    m = _load(monkeypatch)
+    marker = {'reason': 'INTRADAY_HMM_TRANSITIONING_LOW_VOL', 'episode': None,
+              'date': '2026-12-01', 'deferred_at': '2026-12-01T16:15:12-05:00'}
+    r = _fake_redis(marker)
+    posts = []
+    monkeypatch.setattr(m, '_redis', lambda: r)
+    monkeypatch.setattr(m, '_spawn_redeploy_cmd', lambda *a, **k: pytest.fail('must not spawn'))
+    monkeypatch.setattr(m, '_post_to_discord', lambda ch, msg: posts.append((ch, msg)))
+    tag = m._maybe_fire_deferred_redeploy(_et('2026-12-02 09:45'), dry_run=False, latest_state='TRANSITIONING')
+    assert tag == 'DEFERRED_REDEPLOY_DISCARDED'
+    r.delete.assert_called_once_with(m.DEFERRED_KEY)      # consumed: it never fires later either
+    assert posts and 'discarded' in posts[0][1] and 'LOW_VOL' in posts[0][1] and 'TRANSITIONING' in posts[0][1]
+
+
+def test_unknown_latest_state_or_unparseable_reason_still_fires(monkeypatch):
+    m = _load(monkeypatch)
+    for marker, latest in (({'reason': 'INTRADAY_HMM_TRANSITIONING_LOW_VOL'}, None),
+                           ({'reason': 'MANUAL_REDEPLOY'}, 'TRANSITIONING')):
+        r = _fake_redis(marker)
+        spawns = []
+        monkeypatch.setattr(m, '_redis', lambda r=r: r)
+        monkeypatch.setattr(m, '_spawn_redeploy_cmd', lambda reason, date_str, *, dry_run, episode=None: spawns.append(reason) or 'spawned')
+        monkeypatch.setattr(m, '_post_to_discord', lambda ch, msg: None)
+        if latest is None:
+            monkeypatch.setattr(m, '_latest_tick_state', lambda: None)
+        tag = m._maybe_fire_deferred_redeploy(_et('2026-12-02 09:45'), dry_run=False, latest_state=latest)
+        assert tag == 'DEFERRED_REDEPLOY_SPAWNED' and spawns == [marker['reason'] + '_DEFERRED']
