@@ -86,15 +86,31 @@ inside the class) so the lifecycle's predicate detection registers it on the
 strategy at staging time. The imported predicate already satisfies Phase A's
 `(meta, as_of)` predicate contract — do not redefine or wrap it.
 
-**If `INFERRED_UNIVERSE_FILTER` is null:**
-Do NOT define `universe_filter`. The strategy will inherit the default (`sp500`) —
-no code needed.
+**If `INFERRED_UNIVERSE_FILTER` is null — DECLARE ONE ANYWAY (operator 2026-12-02).**
+Every equity/etp candidate must declare its universe at module scope. The backtest
+pre-filters the price panel from this declaration (12,988 tickers otherwise) and
+the staging budget is finite, so an undeclared universe is the single most common
+reason a candidate times out. Pick the NARROWEST pre-vetted predicate the paper's
+sample supports:
+
+- Paper tested on the S&P 500 / large caps / "the index" → `sp500`.
+- Russell 1000 / "large and mid caps" → `r1000`. Russell 3000 / "all US stocks" → `r3000`.
+- Cross-sectional optimisers and estimators (mean-variance / tangency / min-variance /
+  covariance-shrinkage / factor sorts over a covariance matrix / rank-and-trade books)
+  MUST declare `sp500` or `r1000`, never `r3000`, `no_otc`, `no_adr`, or null — their
+  per-bar cost scales with the square of the universe and `r3000` does not fit the budget.
+- A fixed basket (named ETFs/ETPs, crypto) → `backtest_tickers` in the manifest instead
+  (see "Manifest entry"), no `universe_filter`.
+
+Write the declaration exactly like the named case above. Do not rely on the
+default: a missing declaration is treated as "no universe" by the panel
+pre-filter, not as `sp500`.
 
 **Never inline a custom predicate body.** Phase D restricts strategy files to
-importing one of the 12 pre-vetted predicates (or omitting the symbol entirely).
-Custom predicate emission is out of scope; if none of the 12 fit, leave
-`universe_filter` undefined and the operator will adopt a better one via the
-Saturday `universe-recs` cycle.
+importing one of the 12 pre-vetted predicates. Custom predicate emission is out of
+scope; if none of the 12 fit, choose the closest superset (e.g. `r1000`) and say so
+in the module docstring — the operator can adopt a better one via the Saturday
+`universe-recs` cycle.
 
 ### Data dependency declaration
 
@@ -157,7 +173,7 @@ Add to the `"strategies"` object (inside it, before the closing `}`):
 
 For `crypto` (and fixed-basket `etp`) strategies add `"backtest_tickers": ["BTC-USD", "ETH-USD", ...]` inside
 `metadata` — exactly the tickers the module trades, nothing else. Equity strategies MUST NOT set it (their
-universe comes from `universe_filter`).
+universe comes from the mandatory module-scope `universe_filter` declaration — see "Universe predicate").
 
 **CRITICAL — filename casing:** `canonical_file` MUST exactly match the strategy_id case + `.py` (i.e. `<strategy_id>.py` verbatim — do NOT lowercase, do NOT transform). The orchestrator's `_resolveImplPath` uses this string to locate the file you wrote; any case drift makes the validator emit `Contract validation failed — File not found` and the strategy is quarantined as `validation_failed` even when the code is correct. The actual `.py` file you write to disk MUST use the same name — `src/strategies/implementations/<strategy_id>.py`. Project convention is uppercase `S_` (85 of 95 files) — match the strategy_id exactly, never invent your own casing.
 

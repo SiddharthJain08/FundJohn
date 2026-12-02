@@ -43,6 +43,20 @@ const MANIFEST_PATH       = path.join(OPENCLAW_DIR, 'src/strategies/manifest.jso
 // from _resolveTournamentN, which itself only fires for Tier-A rows when the
 // flag is >1 — never touches the N==1/absent path.
 const MAX_TOURNAMENT_VARIANTS = 8;
+// Approval/coding-chain backtest budget (operator 2026-12-02 "align the cap").
+// Was a hard 900 s while the staging lane itself budgets 90 min with 100 min
+// per job — the one inner number that disagreed with the lane. Measured need:
+// S_quadratic_risk_tangency_mvo 1 044 s of simulation on a pre-filtered panel
+// (per-bar optimiser cost, not load). 30 min covers that with margin and keeps
+// six Tier-A codings inside the Saturday finisher's 4 h TimeoutStartSec; the
+// lane's per-job cap stays the outer bound. Intraday candidates — the class
+// that used to eat this budget — are now rejected at the lint gate instead.
+// Override: OPENCLAW_APPROVAL_BACKTEST_TIMEOUT_MINS (positive integer minutes).
+function approvalBacktestTimeoutMs() {
+  const raw = parseInt(process.env.OPENCLAW_APPROVAL_BACKTEST_TIMEOUT_MINS || '', 10);
+  const mins = Number.isInteger(raw) && raw > 0 ? raw : 30;
+  return mins * 60_000;
+}
 
 // Maps a per-variant gate-chain failure reasonCode to the exact
 // implementation_queue.status string the SINGLE-SHOT path (below) writes for
@@ -1204,7 +1218,7 @@ class ResearchOrchestrator {
       const { stdout, stderr, code } = await _spawnPython(
         ['-m', 'backtest.unified_backtest', '--strategy-file', implPath,
          '--universe-cap', 'tier_liquid'],
-        { cwd: OPENCLAW_DIR, timeoutMs: 900_000, onChild: opts.onChild,
+        { cwd: OPENCLAW_DIR, timeoutMs: approvalBacktestTimeoutMs(), onChild: opts.onChild,
           // OPENCLAW_BT_TEARSHEET forced '0' regardless of ambient env/`.env`
           // (final fix wave, I2): unified_backtest.py's in-process tearsheet
           // hook is opt-in via this var, and _generateTearsheet (this
@@ -1215,7 +1229,7 @@ class ResearchOrchestrator {
           // (or a future `.env` entry — resurrect_failed_validation_queue.js
           // loads `.env` via dotenv before calling this same code path)
           // would silently reintroduce I2 (tearsheet render back inside this
-          // 900s budget) AND double-render every run (in-process + this
+          // approval backtest budget) AND double-render every run (in-process + this
           // file's out-of-band call).
           env: { ...process.env, PYTHONPATH: 'src', OPENCLAW_BT_TEARSHEET: '0' } });
       const runIdMatch = stdout.match(/run_id=([0-9a-f-]{36})/);
@@ -1658,7 +1672,7 @@ class ResearchOrchestrator {
     //
     // OPENCLAW_IC_SCREEN unset/not '1' (default) = shadow: compute + record
     // + log only, no candidate's fate changes, the backtest always runs. Set
-    // to exactly '1', a 'flat' verdict — and ONLY 'flat' — skips the ~900 s
+    // to exactly '1', a 'flat' verdict — and ONLY 'flat' — skips the (up to 30 min)
     // backtest. 'weak' and 'skipped' annotate and continue in BOTH modes;
     // 'skipped' is the thin-cross-section / one-sided-partial-coverage guard
     // that keeps long-only decile strategies (and one-sided
@@ -2538,4 +2552,5 @@ module.exports._isIcScreenShape = _isIcScreenShape;
 module.exports.buildCoderContext = buildCoderContext;
 module.exports._variantPath = _variantPath;
 module.exports.QUEUE_STATUS_FOR_REASON = QUEUE_STATUS_FOR_REASON;
+module.exports.approvalBacktestTimeoutMs = approvalBacktestTimeoutMs;
 module.exports._generateTearsheet = _generateTearsheet;
