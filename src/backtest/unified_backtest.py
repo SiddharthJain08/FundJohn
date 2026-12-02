@@ -65,7 +65,7 @@ from backtest import options_backtest  # SP-4 Phase 0
 from backtest import trackers as _trk  # six-repo D3: per-bar tracker layer
 from backtest.trackers import FinishedBacktest  # noqa: F401  (re-exported: main() reports it)
 from execution import regime_param_override  # noqa: E402  # per-(strategy, regime) bracket override
-from strategies.lifecycle import VALID_INSTRUMENT_CLASSES, _detect_module_instrument_class  # noqa: E402  # SP-4 dispatch
+from strategies.lifecycle import VALID_INSTRUMENT_CLASSES, _detect_module_instrument_class, _detect_module_predicate  # noqa: E402  # SP-4 dispatch
 from backtest.risk_free import RISK_FREE_ANNUAL_CONST as _RF_CONST, excess_sharpe as _excess_sharpe_rf, sharpe_pair as _sharpe_pair_rf, rf_source as _rf_source
 
 
@@ -1541,6 +1541,139 @@ def _universe_filter_ref_tier(strategy_id: str, *, manifest_path) -> Optional[st
     return ref.rsplit(':', 1)[1]
 
 
+# ── Panel pre-filter from the declared universe (operator 2026-12-01) ───────
+# WHY: `--universe-cap <tier>` bounds the RESOLVER (which names a strategy may
+# trade per bar) but not the PANEL READ, which only narrowed on manifest
+# backtest_tickers. A fresh staging candidate has none, so every approval
+# backtest read all 12 988 tickers × 2 744 days and burned the 900 s budget
+# before simulating (S_five_min_orb_sp500 / S_quadratic_risk_tangency_mvo,
+# 2026-11-28). The panel is now pre-filtered to the UNION over the window of
+# what the bounded resolver can return (a superset of every per-bar universe,
+# so signals are byte-identical for a capped run) — and, for strategies that
+# are not yet live, to the universe their module DECLARES
+# (`from ... universe_default import sp500 as universe_filter`, the same alias
+# lifecycle registers as universe_filter_ref at promotion), intersected with
+# the cap per bar via _IntersectResolver so the backtest universe equals what
+# the strategy will trade live. Point-in-time, zero DB: the frozen membership
+# artifact (universe_tier_membership_*.parquet) carries sp500 / r1000 / r3000.
+PANEL_PREFILTER_ENV = 'OPENCLAW_BT_PANEL_PREFILTER'            # '0' disables everything below
+DECLARED_UNIVERSE_ENV = 'OPENCLAW_BT_PANEL_DECLARED_UNIVERSE'  # unset: non-live strategies only; '1': all; '0': never
+DECLARED_TIER_BY_PREDICATE = {'sp500': 'sp500', 'r1000': 'tier_r1000', 'r3000': 'tier_r3000'}
+PANEL_PREFILTER_ALWAYS = ('SPY',)   # benchmark the sizer/reporting compare against; cheap
+
+
+def _manifest_state(strategy_id: str, *, manifest_path=None) -> Optional[str]:
+    try:
+        manifest_path = Path(manifest_path or ROOT / 'src' / 'strategies' / 'manifest.json')
+        return ((json.loads(manifest_path.read_text()).get('strategies', {}).get(strategy_id) or {})
+                .get('state'))
+    except Exception:
+        return None
+
+
+def _membership_artifact(data_dir=None):
+    data_dir = Path(data_dir or ROOT / 'data')
+    arts = (sorted(data_dir.glob('universe_tier_membership_shrink-*.parquet'))
+            or sorted(data_dir.glob('universe_tier_membership_*.parquet')))
+    return arts[-1] if arts else None
+
+
+class _IntersectResolver:
+    """Per-bar universe = a.resolve(as_of) ∩ b.resolve(as_of) (order of `a`).
+    Point-in-time exact: a name is tradeable on a bar only if BOTH the cap
+    tier and the declared universe held it on that bar."""
+    def __init__(self, a, b, label: str = ''):
+        self._a, self._b, self.label = a, b, label
+
+    def resolve(self, strategy_id: str, as_of) -> list[str]:
+        keep = set(self._b.resolve(strategy_id, as_of))
+        return [t for t in self._a.resolve(strategy_id, as_of) if t in keep]
+
+
+def _panel_sample_dates(start_date, end_date, today=None):
+    """First-of-month dates from start to min(end, today) plus the end itself —
+    the membership artifact is monthly, so this touches every snapshot."""
+    from datetime import date as _d
+    today = today or _d.today()
+    start = pd.Timestamp(start_date).date()
+    end = min(pd.Timestamp(end_date).date() if end_date else today, today)
+    out, cur = [], start
+    while cur <= end:
+        out.append(cur)
+        cur = (cur.replace(day=1) + pd.DateOffset(months=1)).date()
+    if not out or out[-1] != end:
+        out.append(end)
+    return out
+
+
+def _resolver_union(resolver, strategy_id: str, dates) -> set:
+    out: set = set()
+    for d in dates:
+        try:
+            out.update(resolver.resolve(strategy_id, d))
+        except Exception:
+            continue
+    return out
+
+
+def _declared_panel_tickers(strategy_id: str, filepath, resolver, bound_info: dict,
+                            start_date, end_date, instrument_class: str = 'equity', *,
+                            manifest_path=None, data_dir=None, today=None):
+    """Returns (tickers_or_None, resolver_to_use, info). tickers = sorted panel
+    pre-filter; None = no pre-filter (full panel, byte-identical legacy).
+    Only equity/etp runs without manifest backtest_tickers and without an
+    explicit caller-supplied resolver qualify."""
+    info = {'panel_prefilter_source': None, 'panel_prefilter_n': None, 'panel_prefilter_dates': None}
+    if os.environ.get(PANEL_PREFILTER_ENV) == '0' or instrument_class not in ('equity', 'etp'):
+        return None, resolver, info
+    if (bound_info or {}).get('universe_bound_source') == 'explicit':
+        return None, resolver, info
+    cap_tier = (bound_info or {}).get('universe_bound_tier')
+    pred = _detect_module_predicate(filepath) if filepath else None
+    declared_tier = DECLARED_TIER_BY_PREDICATE.get(pred or '')
+    flag = os.environ.get(DECLARED_UNIVERSE_ENV)
+    state = _manifest_state(strategy_id, manifest_path=manifest_path)
+    apply_declared = bool(declared_tier) and flag != '0' and (flag == '1' or state not in ('live', 'monitoring'))
+    if not cap_tier and not apply_declared:
+        return None, resolver, info
+    art = _membership_artifact(data_dir)
+    if art is None:
+        _log('WARNING panel pre-filter: no membership artifact — full panel read')
+        return None, resolver, info
+    from backtest.precomputed_resolver import PrecomputedResolver
+    dates = _panel_sample_dates(start_date, end_date, today=today)
+    source = []
+    use_resolver = resolver
+    if apply_declared:
+        try:
+            declared = PrecomputedResolver(art, declared_tier)
+        except ValueError as e:
+            _log(f'WARNING panel pre-filter: declared universe {pred!r} → tier {declared_tier!r} '
+                 f'not in {art.name} ({e}); ignoring the declaration')
+            declared = None
+        if declared is not None:
+            if resolver is not None and cap_tier:
+                use_resolver = _IntersectResolver(resolver, declared, label=f'{cap_tier}∩{declared_tier}')
+                source.append(f'cap:{cap_tier}∩declared:{pred}')
+            else:
+                use_resolver = declared
+                source.append(f'declared:{pred}')
+    if not source:
+        if resolver is None:
+            return None, resolver, info
+        source.append(f'cap:{cap_tier}')
+    members = _resolver_union(use_resolver, strategy_id, dates)
+    if not members:
+        _log(f'WARNING panel pre-filter: {"/".join(source)} resolved to no tickers over '
+             f'{len(dates)} sample dates — full panel read')
+        return None, resolver, info
+    members.update(PANEL_PREFILTER_ALWAYS)
+    tickers = sorted(members)
+    info.update(panel_prefilter_source='/'.join(source), panel_prefilter_n=len(tickers),
+                panel_prefilter_dates=len(dates))
+    return tickers, use_resolver, info
+
+
 def _bounded_resolver_info(strategy_id: str, *, manifest_path=None, data_dir=None,
                           cap_override: Optional[str] = None):
     """Universe ladder campaign W6: when the manifest sets
@@ -1775,10 +1908,21 @@ def run_backtest(strategy_id: str, *,
         _bound_info['universe_bound_source'] = 'explicit'   # caller-supplied resolver
 
     _bt_tickers = _manifest_backtest_tickers(strategy_id)
+    _panel_tickers = None
     if _bt_tickers:
         _log(f'prices: manifest backtest_tickers={_bt_tickers} (filtered panel read)')
+    else:
+        # Operator 2026-12-01: panel pre-filter from the bounded/declared universe.
+        _panel_tickers, resolver, _pf_info = _declared_panel_tickers(
+            strategy_id, filepath, resolver, _bound_info, start_date, end_date, instrument_class)
+        _bound_info.update(_pf_info)
+        if _panel_tickers:
+            if isinstance(resolver, _IntersectResolver) or _bound_info.get('universe_bound_source') == 'none':
+                _bound_info['universe_bound_source'] = 'declared' if '∩' not in (_pf_info.get('panel_prefilter_source') or '') else 'cap+declared'
+            _log(f'prices: panel pre-filter {len(_panel_tickers)} tickers '
+                 f'(source={_pf_info["panel_prefilter_source"]}, {_pf_info["panel_prefilter_dates"]} sample dates)')
     close_wide, bars_by_ticker = load_prices_panels(calendar=_calendar_for(instrument_class),
-                                                    tickers=_bt_tickers)
+                                                    tickers=_bt_tickers or _panel_tickers)
     regimes = load_regimes(instrument_class)
     _log(f'prices: {close_wide.shape[0]} dates × {close_wide.shape[1]} tickers; '
          f'regimes: {len(regimes)} days')
@@ -1803,7 +1947,7 @@ def run_backtest(strategy_id: str, *,
         # filter shrinks the panel but leaves the resolver (tier_liquid, ~4k
         # tickers) unbounded — restrict the per-bar universe to what the panel
         # actually holds so generate_signals never sees a ticker it can't price.
-        _sim_kwargs['restrict_universe_to_panel'] = bool(_bt_tickers)
+        _sim_kwargs['restrict_universe_to_panel'] = bool(_bt_tickers or _panel_tickers)
         # Honest cost model (2026-07-27): per-ticker half-spread slippage + the
         # live asset-eligibility gate, equity/etp only. Both fail back to the
         # flat/ungated behavior loudly, never fatally.
