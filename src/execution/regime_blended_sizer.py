@@ -2843,11 +2843,23 @@ def _sharpe_cadence_path(signals, account_state, regime_state, params, confirmer
     # 2026-08-12), NOT the regime-dampened effective lam used for gross
     # scaling above — the per-regime liquidity_param is a separate de-leverage
     # control, unrelated to λ, and must not shrink the cluster cap.
-    # exclude=_bench_exempt (not the raw _bench_tkrs, B3): the cluster-cap
-    # exemption is gated on OPENCLAW_BENCH_RELATIVE_SIZING like the per-ticker
-    # cap exemption above — both are inert while rule C itself is SHADOW.
-    target_usd = _apply_asset_corr_cap(target_usd, gate_net_sharpe, nav,
-                                       lam=lam_global, exclude=_bench_exempt)
+    # Benchmark tickers (operator ruling 2026-12-04, pipeline_config
+    # asset_corr_bench_mode): default anchor_counted — SPY stays IN the
+    # clustering as a PINNED member (never trimmed; rule C / the beta share own
+    # its size) and its gross is charged against its cluster's cap first, so
+    # alpha names highly correlated with SPY are capped like any other
+    # correlated cluster. anchor_only = pinned but not charged; excluded =
+    # legacy spec 2026-08-29 D6 (SPY removed before clustering). The set is
+    # _bench_exempt (not the raw _bench_tkrs, B3): gated on
+    # OPENCLAW_BENCH_RELATIVE_SIZING like the per-ticker cap exemption above.
+    _acc_mode = _asset_corr_bench_mode()
+    if _acc_mode == 'excluded':
+        target_usd = _apply_asset_corr_cap(target_usd, gate_net_sharpe, nav,
+                                           lam=lam_global, exclude=_bench_exempt)
+    else:
+        target_usd = _apply_asset_corr_cap(target_usd, gate_net_sharpe, nav,
+                                           lam=lam_global, pinned=_bench_exempt,
+                                           pinned_counts=(_acc_mode == 'anchor_counted'))
 
     # Benchmark-correlation removal (operator directive 2026-09-04): with the
     # beta budget holding the market through SPY, an alpha name highly
@@ -4205,6 +4217,40 @@ _ASSET_CORR_THR_DEFAULT = 0.70
 _ASSET_CORR_CAP_PCT_MIN = 0.05
 _ASSET_CORR_CAP_PCT_MAX = 0.50
 _ASSET_CORR_CAP_PCT_DEFAULT = 0.22
+# Benchmark tickers in the cluster cap (operator ruling 2026-12-04):
+#   anchor_counted — SPY takes part in the clustering, is never trimmed, and its
+#                    gross is charged against its cluster's cap first (default)
+#   anchor_only    — SPY takes part and is never trimmed; the cap binds the
+#                    correlated alpha names alone
+#   excluded       — legacy spec 2026-08-29 D6: SPY removed before clustering
+_ASSET_CORR_BENCH_MODES = ('anchor_counted', 'anchor_only', 'excluded')
+_ASSET_CORR_BENCH_MODE_DEFAULT = 'anchor_counted'
+ASSET_CORR_BENCH_MODE_KEY = 'asset_corr_bench_mode'
+
+
+def _asset_corr_bench_mode() -> str:
+    """How benchmark tickers enter the asset-correlation cluster cap.
+    pipeline_config.asset_corr_bench_mode wins (operator control, re-read every
+    cycle), env OPENCLAW_ASSET_CORR_BENCH_MODE is the fallback, then the
+    default. Unknown values and any DB error fall to the layer below — this
+    can never raise out of the sizer hot path."""
+    mode = os.environ.get('OPENCLAW_ASSET_CORR_BENCH_MODE', '').strip().lower()
+    if mode not in _ASSET_CORR_BENCH_MODES:
+        mode = _ASSET_CORR_BENCH_MODE_DEFAULT
+    try:
+        import psycopg2
+        with psycopg2.connect(os.environ['POSTGRES_URI']) as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT value FROM pipeline_config WHERE key = %s",
+                            (ASSET_CORR_BENCH_MODE_KEY,))
+                row = cur.fetchone()
+        if row and row[0] is not None:
+            v = str(row[0]).strip().lower()
+            if v in _ASSET_CORR_BENCH_MODES:
+                mode = v
+    except Exception:
+        pass
+    return mode
 
 
 def _load_asset_corr_cfg(default_thr: float = _ASSET_CORR_THR_DEFAULT,
@@ -4314,7 +4360,8 @@ def _apply_benchmark_corr_removal(target_usd, bench_tickers, nav):
         return target_usd
 
 
-def _apply_asset_corr_cap(target_usd, conviction, nav, lam=1.0, exclude=None):
+def _apply_asset_corr_cap(target_usd, conviction, nav, lam=1.0, exclude=None,
+                          pinned=None, pinned_counts=True):
     """Asset-correlation cluster cap (gated, post λ×NAV scaling, dollar terms).
     Enable + threshold resolve via _load_asset_corr_cfg (pipeline_config slider →
     env → default). Per-cluster cap = cap_pct·λ·NAV where λ is the GLOBAL
@@ -4325,14 +4372,27 @@ def _apply_asset_corr_cap(target_usd, conviction, nav, lam=1.0, exclude=None):
     changing targets. Disabled (and no shadow) -> identity (no correlation work).
     Fail-open: any error returns target_usd unchanged.
 
-    exclude (spec 2026-08-29 D6): tickers removed from the set BEFORE
-    clustering and re-inserted untouched after — benchmark tickers never
-    consume cluster budget and never cause alpha releases."""
+    exclude (spec 2026-08-29 D6, legacy mode): tickers removed from the set
+    BEFORE clustering and re-inserted untouched after — they never consume
+    cluster budget and never cause alpha releases.
+
+    pinned (operator ruling 2026-12-04, modes anchor_counted / anchor_only):
+    benchmark tickers that stay IN the clustering so the alpha names
+    correlated with them are capped like any other correlated cluster; the
+    pinned names themselves are never trimmed or released (rule C / the beta
+    share own their size). pinned_counts=True charges their gross against the
+    cluster cap first (see asset_correlation_filter.cap_correlated_clusters).
+
+    The line also carries corr_n (tickers with a correlation row) and
+    pairs>=thr (same-direction pairs at/above the threshold) so a cycle that
+    reports clusters>=2=0 can be told apart from a cycle whose correlation
+    read came back empty."""
     apply_on, corr_thr, cap_pct = _load_asset_corr_cfg()
     shadow_on = os.environ.get('OPENCLAW_ASSET_CORR_CAP_SHADOW') == '1'
     if not (apply_on or shadow_on):
         return target_usd
     exclude = set(exclude or ())
+    pinned = {t for t in (pinned or ()) if t not in exclude}
     kept = {t: v for t, v in target_usd.items() if t in exclude}
     work = {t: v for t, v in target_usd.items() if t not in exclude}
     if not work:
@@ -4344,12 +4404,19 @@ def _apply_asset_corr_cap(target_usd, conviction, nav, lam=1.0, exclude=None):
         corr = _ac.price_return_corr(list(work), window=window)
         capped, audit = _acf.cap_correlated_clusters(
             work, conviction, corr, nav, cap_pct=cap_pct, corr_thr=corr_thr,
-            lam=lam)
+            lam=lam, pinned=pinned, pinned_counts=pinned_counts)
+        _sgn = {t: (1 if v > 0 else -1) for t, v in work.items()}
+        pairs_at_thr = sum(
+            1 for a in corr for b in corr[a]
+            if a < b and a in _sgn and b in _sgn and _sgn[a] == _sgn[b]
+            and abs(corr[a][b]) >= corr_thr)
         logger.info(
             'asset_corr_cap.%s: thr=%.2f cap_pct=%.2f lam=%.2f cap_usd=%.0f excluded=%s '
+            'pinned=%s counted=%s corr_n=%d pairs>=thr=%d '
             'clusters>=2=%d gross %.0f->%.0f released=%.0f %s',
             'apply' if apply_on else 'shadow', corr_thr, cap_pct, lam,
             cap_pct * lam * nav, sorted(exclude),
+            sorted(pinned), bool(pinned_counts) if pinned else '-', len(corr), pairs_at_thr,
             sum(1 for c in audit['clusters'] if len(c['members']) >= 2),
             audit['total_gross_before'], audit['total_gross_after'], audit['released_usd'],
             [(c['members'], round(c['gross_before']), round(c['gross_after']))

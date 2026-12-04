@@ -7,6 +7,15 @@ architecture see /README.md and /ARCHITECTURE.md.
 
 ## Recent Changes
 
+### 2026-12-04 — SPY joins the asset-correlation de-gross (pinned cluster member)
+- Operator ruling: positions highly correlated with SPY are capped by the cluster cap like any other correlated cluster.
+  Spec 2026-08-29 D6 had removed benchmark tickers before clustering; now `cap_correlated_clusters(pinned=, pinned_counts=)`
+  keeps SPY IN the clustering, never trims it, and (default `anchor_counted`) charges its gross against the cluster cap first.
+- Mode `pipeline_config.asset_corr_bench_mode` / env `OPENCLAW_ASSET_CORR_BENCH_MODE`: `anchor_counted` | `anchor_only` |
+  `excluded` (legacy D6 kill switch). Line gains `pinned= counted= corr_n= pairs>=thr=`.
+- Spec `docs/superpowers/specs/2026-12-04-spy-in-asset-corr-degross-design.md`. Open finding: live `clusters>=2=0` on
+  12-03/12-04 not reproducible offline (15–21 clusters); the new tokens diagnose it next cycle.
+
 ### 2026-11-23 — Open re-arm of protective stops (09:36 ET, `sameday-open-reattach-0936`)
 - Operator decision (option 2) after fractional shares went live: fractional LONG positions can carry only a simple DAY stop
   (Alpaca rejects fractional GTC/OCO/bracket), and `stop_reattach` ran only after the ~10:25 and ~15:58 ET execute lanes, so

@@ -1,5 +1,7 @@
 """Spec D6 / §2.6: no beta cap. Benchmark tickers skip the per-ticker
-conviction cap and never enter the asset-correlation cluster filter."""
+conviction cap. Cluster filter: since the 2026-12-04 ruling they ENTER the
+clustering as PINNED members (never trimmed; charged against the cap in the
+default anchor_counted mode) — `excluded` mode keeps the legacy D6 removal."""
 import sys
 from datetime import date
 from pathlib import Path
@@ -32,7 +34,7 @@ def _row(sid, eff):
     return {'strategy_id': sid, 'daily_weight': eff, 'effective_sharpe': eff, 'cadence_days': 21.0, 'bt_n': 600}
 
 
-def run(monkeypatch, rows, carried, corr_spy=None, bench_flag='1'):
+def run(monkeypatch, rows, carried, corr_spy=None, bench_flag='1', bench_mode='anchor_counted'):
     monkeypatch.setenv('OPENCLAW_EOD_RECONCILE', '1')
     monkeypatch.setenv('OPENCLAW_EOD_SIGNAL_REGISTER', '1')
     # B3 (final fix wave, 2026-08-29): the cap/cluster-cap exemptions are
@@ -57,6 +59,7 @@ def run(monkeypatch, rows, carried, corr_spy=None, bench_flag='1'):
     monkeypatch.setattr(_sizer, '_load_broker_positions_usd', lambda: {})
     monkeypatch.setattr(_sizer, '_post_corr_cumsharpe_log', lambda line: None)
     monkeypatch.setattr(_sizer, '_maybe_flatten_zero_conviction', lambda *a, **k: None)
+    monkeypatch.setattr(_sizer, '_asset_corr_bench_mode', lambda: bench_mode)
     if corr_spy is not None:
         monkeypatch.setattr(_sizer, '_apply_asset_corr_cap', corr_spy)
     else:
@@ -83,13 +86,37 @@ def test_benchmark_ticker_not_capped_alpha_still_capped(monkeypatch):
     assert t['ZZTA'] <= CAP * (2.6 + 1.0) * LAM * NAV + 1e-6    # alpha cap formula still reads raw S_adj
 
 
-def test_cluster_cap_receives_exclude_set(monkeypatch):
+def _spy_stub(seen):
+    def spy(target_usd, conviction, nav, lam=1.0, exclude=None, pinned=None, pinned_counts=True):
+        seen['exclude'] = set(exclude or ()); seen['pinned'] = set(pinned or ())
+        seen['counted'] = pinned_counts
+        return target_usd
+    return spy
+
+
+def test_cluster_cap_pins_the_benchmark_by_default(monkeypatch):
+    # ruling 2026-12-04 (anchor_counted): SPY stays IN the clustering, pinned
+    # and charged against its cluster's cap; nothing is excluded
     seen = {}
-    def spy(target_usd, conviction, nav, lam=1.0, exclude=None):
-        seen['exclude'] = set(exclude or ()); return target_usd
     run(monkeypatch, [_row('S_beta_spy', 2.0), _row('S_hi', 2.6)],
-        [_carried('S_beta_spy', 'SPY'), _carried('S_hi', 'ZZTA')], corr_spy=spy)
-    assert seen['exclude'] == {'SPY'}
+        [_carried('S_beta_spy', 'SPY'), _carried('S_hi', 'ZZTA')], corr_spy=_spy_stub(seen))
+    assert seen == {'exclude': set(), 'pinned': {'SPY'}, 'counted': True}
+
+
+def test_cluster_cap_anchor_only_pins_without_charging(monkeypatch):
+    seen = {}
+    run(monkeypatch, [_row('S_beta_spy', 2.0), _row('S_hi', 2.6)],
+        [_carried('S_beta_spy', 'SPY'), _carried('S_hi', 'ZZTA')], corr_spy=_spy_stub(seen),
+        bench_mode='anchor_only')
+    assert seen == {'exclude': set(), 'pinned': {'SPY'}, 'counted': False}
+
+
+def test_cluster_cap_excluded_mode_keeps_the_legacy_d6_exclude_set(monkeypatch):
+    seen = {}
+    run(monkeypatch, [_row('S_beta_spy', 2.0), _row('S_hi', 2.6)],
+        [_carried('S_beta_spy', 'SPY'), _carried('S_hi', 'ZZTA')], corr_spy=_spy_stub(seen),
+        bench_mode='excluded')
+    assert seen['exclude'] == {'SPY'} and seen['pinned'] == set()
 
 
 def test_cap_exemptions_inert_with_flag_off(monkeypatch):
@@ -98,15 +125,13 @@ def test_cap_exemptions_inert_with_flag_off(monkeypatch):
     # ticker (bench_sleeve mock unchanged) -> SPY IS capped like any alpha
     # ticker, and the cluster cap receives an empty exclude set.
     seen = {}
-    def spy(target_usd, conviction, nav, lam=1.0, exclude=None):
-        seen['exclude'] = set(exclude or ()); return target_usd
     t = targets(run(monkeypatch, [_row('S_beta_spy', 2.0), _row('S_hi', 2.6)],
                     [_carried('S_beta_spy', 'SPY'), _carried('S_hi', 'ZZTA')],
-                    corr_spy=spy, bench_flag=None))
+                    corr_spy=_spy_stub(seen), bench_flag=None))
     # No hurdle applied either (flag off): raw S_adj shares 2.0:2.6, gross 4.6.
     # Raw SPY share = LAM*NAV*2.0/4.6 ≈ 86,957 > cap of CAP*(2+1)*LAM*NAV = 60,000.
     assert abs(t['SPY'] - CAP * (2.0 + 1.0) * LAM * NAV) < 1e-6
-    assert seen['exclude'] == set()
+    assert seen['exclude'] == set() and seen['pinned'] == set()
 
 
 def test_apply_asset_corr_cap_reinserts_excluded_untouched(monkeypatch):
@@ -115,8 +140,8 @@ def test_apply_asset_corr_cap_reinserts_excluded_untouched(monkeypatch):
     import execution.asset_correlation_filter as _acf
     monkeypatch.setattr(_ac, 'price_return_corr', lambda tickers, window=63: {t: {u: 0.9 for u in tickers} for t in tickers})
     calls = {}
-    def cap(target_usd, conviction, corr, nav, cap_pct, corr_thr, lam):
-        calls['tickers'] = set(target_usd)
+    def cap(target_usd, conviction, corr, nav, cap_pct, corr_thr, lam, pinned=None, pinned_counts=True):
+        calls['tickers'] = set(target_usd); calls['pinned'] = set(pinned or ())
         return {t: v * 0.5 for t, v in target_usd.items()}, {'clusters': [], 'total_gross_before': 0,
                                                              'total_gross_after': 0, 'released_usd': 0}
     monkeypatch.setattr(_acf, 'cap_correlated_clusters', cap)
