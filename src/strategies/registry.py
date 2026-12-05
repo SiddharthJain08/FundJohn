@@ -79,6 +79,11 @@ _IMPL_MAP = {
     'S_tr_06_eod_reversal':                ('strategies.implementations.S_tr_06_eod_reversal',                'EODCrossSectionalReversal'),
     'S21_iv_hv_spread':                   ('strategies.implementations.S21_iv_hv_spread',                    'IVHVSpread'),
     'S_sparse_basis_pursuit_sdf':         ('strategies.implementations.S_sparse_basis_pursuit_sdf',          'SparseBasisPursuitSdf'),
+    'S_pe_multiple_threshold_reversion':  ('strategies.implementations.S_pe_multiple_threshold_reversion',   'PeMultipleThresholdReversion'),
+    'S_pe_multiple_threshold_reversion_tv2': ('strategies.implementations.S_pe_multiple_threshold_reversion_tv2', 'PeMultipleThresholdReversionTv2'),
+    'S_gdx_gmm_regime_timing':             ('strategies.implementations.S_gdx_gmm_regime_timing',             'GdxGmmRegimeTiming'),
+    'S_gdx_gmm_regime_timing_tv2':         ('strategies.implementations.S_gdx_gmm_regime_timing_tv2',         'GdxGmmRegimeTimingTv2'),
+    'S_anchored_regime_hmm_allocation':    ('strategies.implementations.S_anchored_regime_hmm_allocation',    'AnchoredRegimeHmmAllocation'),
     # ── Top-10 cohort (2026-04) — shimmering-skipping-engelbart plan-ID ──
     'S_HV13_call_put_iv_spread_cohort2026':   ('strategies.implementations.shv13_call_put_iv_spread_cohort2026',   'CallPutIVSpread'),
     'S_HV14_otm_skew_factor_cohort2026':      ('strategies.implementations.shv14_otm_skew_factor_cohort2026',      'OTMSkewFactor'),

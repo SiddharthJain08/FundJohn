@@ -1,0 +1,5 @@
+{
+  "strategy_id": "S_pe_multiple_threshold_reversion",
+  "required": ["prices", "financials"],
+  "optional": []
+}

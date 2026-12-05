@@ -2087,5 +2087,21 @@
     ],
     "ejected": true,
     "ejected_at": "2026-11-28"
+  },
+  "S_adaptive_hedge_ratio_ensemble_tv2": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "ad8944b86def7516",
+    "formula_tokens": [
+      "beta",
+      "regime",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ],
+    "ejected": true,
+    "ejected_at": "2026-12-05"
   }
 }

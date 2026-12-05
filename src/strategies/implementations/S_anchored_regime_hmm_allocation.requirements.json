@@ -1,0 +1,5 @@
+{
+  "strategy_id": "S_anchored_regime_hmm_allocation",
+  "required": ["prices", "macro"],
+  "optional": []
+}
