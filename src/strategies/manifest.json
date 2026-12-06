@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-12-05T19:36:57.035Z",
+  "updated_at": "2026-12-05T19:47:00.654Z",
   "strategies": {
     "S_diversified_risk_perception_es_tv2": {
       "state": "live",
@@ -7508,8 +7508,8 @@
       "instrument_class": "etp"
     },
     "S_anchored_regime_hmm_allocation": {
-      "state": "staging",
-      "state_since": "2026-12-05T19:28:26.018Z",
+      "state": "live",
+      "state_since": "2026-12-05T19:47:00.654Z",
       "metadata": {
         "canonical_file": "S_anchored_regime_hmm_allocation.py",
         "class": "AnchoredRegimeHmmAllocation",
@@ -7518,9 +7518,13 @@
           "SPY",
           "TLT",
           "GLD"
-        ]
+        ],
+        "eligible_regimes": [
+          "LOW_VOL"
+        ],
+        "universe_filter_ref": "src.strategies.universe_default:tier_r3000",
+        "universe_filter_source": "fused_approval_default"
       },
-      "instrument_class": "etp",
       "history": [
         {
           "from_state": null,
@@ -7551,8 +7555,34 @@
             },
             "candidate_id": "d00dcb5a-106e-484b-b016-6f95b48a0ddb"
           }
+        },
+        {
+          "from_state": "staging",
+          "to_state": "candidate",
+          "timestamp": "2026-12-05T19:46:54.468502+00:00",
+          "actor": "auto_backtest",
+          "reason": "Auto-backtest: Sharpe 0.13, DD 33.0%, trades 3572",
+          "metadata": {}
+        },
+        {
+          "from_state": "candidate",
+          "to_state": "live",
+          "timestamp": "2026-12-05T19:47:00.654Z",
+          "actor": "system:auto-promotion",
+          "reason": "auto-promotion after fused staging approval (per-regime qualification gate)",
+          "metadata": {
+            "eligible_regimes_before": [
+              "LOW_VOL",
+              "CRISIS"
+            ],
+            "eligible_regimes_after": [
+              "LOW_VOL"
+            ],
+            "eligible_regimes_source": "gate_auto_qualifying"
+          }
         }
-      ]
+      ],
+      "instrument_class": "etp"
     }
   },
   "decommissioned": {

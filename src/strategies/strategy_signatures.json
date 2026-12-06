@@ -121,20 +121,6 @@
       "TRANSITIONING"
     ]
   },
-  "S_adaptive_hedge_ratio_ensemble_tv2": {
-    "regime_set_hash": "c722b3f150c07554",
-    "direction_hash": "ad8944b86def7516",
-    "formula_tokens": [
-      "beta",
-      "regime",
-      "value"
-    ],
-    "regimes": [
-      "HIGH_VOL",
-      "LOW_VOL",
-      "TRANSITIONING"
-    ]
-  },
   "S_aligned_economic_index_regime_timing": {
     "regime_set_hash": "c722b3f150c07554",
     "direction_hash": "a8f3862b96300e62",
@@ -205,6 +191,23 @@
       "rank_pct",
       "sma",
       "volume"
+    ]
+  },
+  "S_anchored_regime_hmm_allocation": {
+    "regime_set_hash": "631d94ef719aeb42",
+    "direction_hash": "a8f3862b96300e62",
+    "formula_tokens": [
+      "centroid",
+      "momentum",
+      "regime",
+      "rv",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING",
+      "TREND"
     ]
   },
   "S_ast_asset_class_trend_following": {
@@ -1049,6 +1052,35 @@
       "TRANSITIONING"
     ]
   },
+  "S_gdx_gmm_regime_timing": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "f2a0793adc86d594",
+    "formula_tokens": [
+      "atr",
+      "beta",
+      "regime",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ]
+  },
+  "S_gdx_gmm_regime_timing_tv2": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "f2a0793adc86d594",
+    "formula_tokens": [
+      "atr",
+      "regime",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ]
+  },
   "S_gem_dual_momentum_rotation": {
     "regime_set_hash": "c722b3f150c07554",
     "direction_hash": "a8f3862b96300e62",
@@ -1665,6 +1697,23 @@
       "beta",
       "regime",
       "reversion",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ]
+  },
+  "S_pe_multiple_threshold_reversion_tv2": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "f2a0793adc86d594",
+    "formula_tokens": [
+      "atr",
+      "earnings",
+      "regime",
+      "reversion",
+      "rv",
       "value"
     ],
     "regimes": [
@@ -4783,5 +4832,21 @@
     ],
     "ejected": true,
     "ejected_at": "2026-11-28"
+  },
+  "S_adaptive_hedge_ratio_ensemble_tv2": {
+    "regime_set_hash": "c722b3f150c07554",
+    "direction_hash": "ad8944b86def7516",
+    "formula_tokens": [
+      "beta",
+      "regime",
+      "value"
+    ],
+    "regimes": [
+      "HIGH_VOL",
+      "LOW_VOL",
+      "TRANSITIONING"
+    ],
+    "ejected": true,
+    "ejected_at": "2026-12-05"
   }
 }
