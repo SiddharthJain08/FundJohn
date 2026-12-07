@@ -228,7 +228,7 @@ def _record_posts(monkeypatch, h):
     monkeypatch.setattr(_qps, 'run_qp_shadow', lambda *a, **k: h.qp.append(1))
 
 
-def _drive(monkeypatch, *, via_redeploy):
+def _drive(monkeypatch, *, via_redeploy, **run_kw):
     hm = _harness()
     import execution.regime_blended_sizer as _rbs
     h = hm.H()
@@ -240,8 +240,37 @@ def _drive(monkeypatch, *, via_redeploy):
             return crs._default_pooled_runner(account_state, snap, crypto_regime_state, crypto_params)
         monkeypatch.setattr(_rbs, 'size_positions', _as_redeploy)
     # run() deletes OPENCLAW_QP_SHADOW; qp_shadow_enabled is patched True above.
-    orders, h = hm.run(monkeypatch, pooled=True, lane='sameday', bench_flag=True, h=h)
+    orders, h = hm.run(monkeypatch, pooled=True, lane='sameday', bench_flag=True, h=h, **run_kw)
     return orders, h, hm
+
+
+def test_redeploy_closes_held_btc_without_a_sleeve_row_when_the_bench_is_non_positive(monkeypatch):
+    # 2026-12-07: the 24/7 lane runs on weekends / before the 15:00 ET signals
+    # step, when no sleeve row exists for today. With the crypto bench ≤ 0 the
+    # registered sleeve has no conviction ⇒ the held BTC is CLOSED from the lane
+    # (12-06 06:00Z HIGH_VOL flip left it HELD until the next daily cycle).
+    import execution.regime_blended_sizer as _rbs
+    hm0 = _harness()
+    orders, h, hm = _drive(monkeypatch, via_redeploy=True, cr_rows=[], s_m_cr=-0.49,
+                           min_frac=0.0, cr_budget='0',
+                           broker={'SPY': 5_000.0, 'BTC-USD': 1_000.0},
+                           cr_carried=[hm0._carried('S_cr_a', 'ETH-USD')])
+    btc = [o for o in orders if o['ticker'] == 'BTC-USD']
+    assert len(btc) == 1 and btc[0]['strategy_id'] == '__close_orphan__'
+    assert btc[0]['target_usd'] == 0.0 and btc[0]['action'] == 'close_long'
+    assert not hm.eq_t(orders)                               # crypto-only lane: no equity orders
+    assert _rbs._REDEPLOY_QUIET is False
+    line = hm.shadow_lines(h, 'apply')[0]
+    assert "zero_conviction=['BTC-USD']" in line and 'S_m=-0.49' in line
+
+
+def test_redeploy_holds_btc_without_a_sleeve_row_when_the_bench_is_positive(monkeypatch):
+    hm0 = _harness()
+    orders, h, hm = _drive(monkeypatch, via_redeploy=True, cr_rows=[], s_m_cr=0.6,
+                           min_frac=0.0, cr_budget='0',
+                           broker={'SPY': 5_000.0, 'BTC-USD': 1_000.0},
+                           cr_carried=[hm0._carried('S_cr_a', 'ETH-USD')])
+    assert not any(o['ticker'] == 'BTC-USD' for o in orders)
 
 
 def test_redeploy_pass_posts_no_equity_lines_but_the_crypto_line(monkeypatch):

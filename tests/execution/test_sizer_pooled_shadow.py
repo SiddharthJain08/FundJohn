@@ -65,7 +65,8 @@ class H:
 def run(monkeypatch, *, crypto=True, pooled=False, bench_flag=False, s_m_eq=2.0, s_m_cr=0.8,
         broker=None, nmbp=None, hold=None, eq_frac=10.0, btc_frac=0.25, gross_frac=0.50,
         eq_carried=None, cr_params=None, eq_params=None, lane='eod', eq_rows=None, cr_carried=None,
-        sigs=None, scalars=None, h=None, cr_rows=None, min_frac=0.10, cr_budget='1'):
+        sigs=None, scalars=None, h=None, cr_rows=None, min_frac=0.10, cr_budget='1',
+        bench_sleeves=None):
     h = h if h is not None else H()
     monkeypatch.setenv('OPENCLAW_EOD_RECONCILE', '1')
     if lane == 'eod':
@@ -159,7 +160,8 @@ def run(monkeypatch, *, crypto=True, pooled=False, bench_flag=False, s_m_eq=2.0,
         kw = {'crypto_regime_state': CR_REGIME, 'crypto_params': cr_params or _params()}
     with _mock.patch('execution.strategy_weights.load_current', side_effect=_load_current), \
          _mock.patch('execution.benchmark_sleeve.load_benchmark_sleeve_ids',
-                     return_value={'S_beta_spy', 'S_beta_btc'}), \
+                     return_value=(bench_sleeves if bench_sleeves is not None
+                                   else {'S_beta_spy', 'S_beta_btc'})), \
          _mock.patch('execution.benchmark_sizing.regime_benchmark_sharpe_for_sizing', side_effect=_s_m):
         if sigs is None:
             sigs = [] if lane == 'eod' else [dict(x) for x in EQ_CARRIED]
@@ -1004,12 +1006,45 @@ def test_held_btc_with_live_sleeve_signal_and_no_conviction_is_closed(monkeypatc
 
 
 def test_held_btc_without_a_live_sleeve_signal_is_held(monkeypatch):
-    # data absence (no sleeve signal in the window) ⇒ HOLD, never a close
+    # data absence (no sleeve signal in the window) with a POSITIVE bench ⇒ HOLD,
+    # never a close: the sleeve would size BTC if its row were there
     broker = {'SPY': 5_000.0, 'BTC-USD': 12_000.0}
     orders, h = _zero_conviction_cell(monkeypatch, broker=broker,
                                       cr_carried=[_carried('S_cr_a', 'ETH-USD')])
     assert not any(o['ticker'] == 'BTC-USD' for o in orders)
     assert 'zero_conviction' not in shadow_lines(h, 'apply')[0]
+
+
+def test_held_btc_without_sleeve_row_but_non_positive_bench_is_closed(monkeypatch):
+    # 2026-12-07: the 24/7 lane runs before today's sleeve row exists (weekend /
+    # pre-20:00Z); a registered sleeve with bench ≤ 0 is zero conviction anyway ⇒ close
+    broker = {'SPY': 5_000.0, 'BTC-USD': 1_000.0}
+    orders, h = _zero_conviction_cell(monkeypatch, broker=broker, s_m_cr=-0.49,
+                                      cr_carried=[_carried('S_cr_a', 'ETH-USD')])
+    btc = [o for o in orders if o['ticker'] == 'BTC-USD']
+    assert len(btc) == 1
+    assert btc[0]['strategy_id'] == '__close_orphan__' and btc[0]['target_usd'] == 0.0
+    assert btc[0]['current_usd'] == 1_000.0 and btc[0]['action'] == 'close_long'
+    line = shadow_lines(h, 'apply')[0]
+    assert "zero_conviction=['BTC-USD']" in line and 'S_m=-0.49' in line
+
+
+def test_held_btc_without_sleeve_row_and_unresolvable_bench_is_held(monkeypatch):
+    # comparator missing (None) ⇒ cannot say the sleeve has no conviction ⇒ HOLD
+    broker = {'SPY': 5_000.0, 'BTC-USD': 1_000.0}
+    orders, h = _zero_conviction_cell(monkeypatch, broker=broker, s_m_cr=None,
+                                      cr_carried=[_carried('S_cr_a', 'ETH-USD')])
+    assert not any(o['ticker'] == 'BTC-USD' for o in orders)
+    assert 'zero_conviction' not in shadow_lines(h, 'apply')[0]
+
+
+def test_no_sleeve_registered_never_closes_held_btc(monkeypatch):
+    # without the sleeve among bench_ids there is nothing to bind BTC to ⇒ untouched
+    broker = {'SPY': 5_000.0, 'BTC-USD': 1_000.0}
+    orders, h = _zero_conviction_cell(monkeypatch, broker=broker, s_m_cr=-0.49,
+                                      cr_carried=[_carried('S_cr_a', 'ETH-USD')],
+                                      bench_sleeves={'S_beta_spy'})
+    assert not any(o['ticker'] == 'BTC-USD' for o in orders)
 
 
 def test_hold_flat_keeps_a_zero_conviction_btc(monkeypatch):

@@ -74,3 +74,13 @@ not exist until the first equity sizing pass after deploy; until then the
 crypto lane HOLDs (fail-closed). With crypto in HIGH_VOL (bench −0.488) the
 first 15:00 ET cycle after deploy flags the held BTC as zero-conviction and the
 15:50 ET lane closes it.
+
+## Addendum 2026-12-07 — close without today's sleeve row
+The sleeve's BTC row is minted once a trading day (15:00 ET signals step). The
+24/7 lane therefore found no live sleeve signal after the 12-06 06:00Z
+CRISIS→HIGH_VOL flip and HELD BTC ~1.5 days with bench −0.49 (the 12-07 daily
+cycle closed it). Rule refined: when the sleeve is REGISTERED but not acting and
+BTC is held with no target, the block resolves the regime comparator; bench ≤ 0
+⇒ zero conviction ⇒ close from any lane. Positive or unresolvable bench without
+the row stays a HOLD (true data absence: the sleeve would size it). Tests in
+`test_sizer_pooled_shadow.py` and `test_crypto_redeploy_pooled.py`.

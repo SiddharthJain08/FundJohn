@@ -7,6 +7,15 @@ architecture see /README.md and /ARCHITECTURE.md.
 
 ## Recent Changes
 
+### 2026-12-07 — Crypto lane closes a held BTC on a non-positive sleeve bench without today's sleeve row
+- The sleeve's BTC signal exists only for "today" (minted at the 15:00 ET signals step), so the 24/7 crypto lane saw no
+  sleeve on the 12-06 06:00Z CRISIS→HIGH_VOL flip (`S_m=na n=0 bench=[]`) and HELD BTC ~1.5 days with bench −0.49 until the
+  12-07 daily cycle closed it. `_crypto_pooled_block` now resolves the regime comparator for a held BTC when the sleeve is
+  registered but not acting; bench ≤ 0 ⇒ `zero_conviction` ⇒ close. Positive/unresolvable bench without the row = HOLD.
+- 12-07 15:00 ET: first live `asset_corr_cap.apply` with `pinned=['SPY'] counted=True corr_n=91 pairs>=thr=120
+  clusters>=2=14 released=0` — the correlation read and clustering work in the lane; the 12-03/12-04 zero-cluster lines
+  remain unexplained but did not recur.
+
 ### 2026-12-04 — SPY joins the asset-correlation de-gross (pinned cluster member)
 - Operator ruling: positions highly correlated with SPY are capped by the cluster cap like any other correlated cluster.
   Spec 2026-08-29 D6 had removed benchmark tickers before clustering; now `cap_correlated_clusters(pinned=, pinned_counts=)`

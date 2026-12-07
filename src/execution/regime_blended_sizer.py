@@ -2000,20 +2000,42 @@ def _crypto_pooled_block(*, crypto_regime_state, crypto_params, nav, lam_global,
     # in-regime bench is ≤ 0 (no weight row), the hurdle zeroed it, or caps
     # removed it ⇒ a HELD BTC position has no conviction behind it and is
     # CLOSED by the emission tail's orphan pass (never HELD on the old I1
-    # rule). HOLD remains for data absence (no sleeve signal in the window),
-    # a failed block (the wrapper returns None) and the breaker's hold-flat.
+    # rule). HOLD remains for a failed block (the wrapper returns None), the
+    # breaker's hold-flat, and TRUE data absence: no sleeve signal in the
+    # window while the sleeve's in-regime bench is positive or unresolvable
+    # (the sleeve WOULD size BTC if its row were there).
+    # 2026-12-07 follow-up: the sleeve's row is minted once a trading day at
+    # the 15:00 ET signals step, so the 24/7 crypto lane finds NO live sleeve
+    # signal on weekends and before 20:00Z — the 12-06 06:00Z CRISIS→HIGH_VOL
+    # flip left BTC HELD ~1.5 days with bench −0.49 until the 12-07 15:00 ET
+    # cycle closed it. A REGISTERED always-on sleeve whose in-regime bench is
+    # ≤ 0 has zero conviction whether or not today's row exists ⇒ resolve the
+    # comparator for a held BTC and close.
     zero_conv: set = set()
-    if sleeve_acting and not hold and n_held == 0 and float(targets.get(BTC_TICKER) or 0.0) == 0.0:
+    if (sleeve_acting or sleeve_ids) and not hold and n_held == 0 \
+            and float(targets.get(BTC_TICKER) or 0.0) == 0.0:
         try:
             _held_btc = float((_crypto_held_usd() or {}).get(BTC_TICKER) or 0.0)
         except Exception as e:  # noqa: BLE001
             logger.warning('crypto_sizing: held-crypto read failed (%s); BTC not zero-targeted', e)
             _held_btc = 0.0
         if abs(_held_btc) > 0:
-            zero_conv = {BTC_TICKER}
-            logger.warning('crypto_sizing: %s held (%.0f) with NO conviction in %s (bench=%s) — '
-                           'bound to conviction ⇒ target 0 (close)', BTC_TICKER, _held_btc,
-                           crypto_regime_state, _ps._fmt_s_m(s_m))
+            if sleeve_acting:
+                no_conviction = True
+            else:
+                if s_m is None:
+                    s_m = _load_s_m()
+                no_conviction = s_m is not None and s_m <= 0.0
+            if no_conviction:
+                zero_conv = {BTC_TICKER}
+                logger.warning('crypto_sizing: %s held (%.0f) with NO conviction in %s (bench=%s%s) — '
+                               'bound to conviction ⇒ target 0 (close)', BTC_TICKER, _held_btc,
+                               crypto_regime_state, _ps._fmt_s_m(s_m),
+                               '' if sleeve_acting else ', no live sleeve row')
+            else:
+                logger.info('crypto_sizing: %s held (%.0f) with no live sleeve row and bench=%s in %s — '
+                            'HELD (data absence: the sleeve would size it)', BTC_TICKER, _held_btc,
+                            _ps._fmt_s_m(s_m), crypto_regime_state)
     res['zero_conviction'] = zero_conv
     # The acting sleeve attributes its BTC target and supplies its own bracket
     # (the -40 % / +400 % buy-and-hold stop, never an alpha's 2xATR), even
