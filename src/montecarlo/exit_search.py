@@ -135,3 +135,377 @@ def search(trades: list, store, run_config: dict, *, seed: int, n_bootstrap: int
         out["reasons"].append(f"dsr={dsr}<{DSR_MIN}")
     out["decision"] = "keep_baseline" if out["reasons"] else "candidate"
     return out
+
+
+# ── apply path (DB + confirming backtest) ───────────────────────────────────
+STAGE = "exit"
+ACTOR = "mc_exit_search"
+STOP_SCALE_BOUNDS = (0.25, 4.0)
+TARGET_SCALE_BOUNDS = (0.25, 6.0)
+CELL_REGIMES = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")
+HOOK_UNSUPPORTED_FRAC = 0.01
+_OVERRIDE_KEYS = ("stop_pct", "target_pct", "stop_scale", "target_scale")
+
+
+def _log(msg: str) -> None:
+    import sys
+    print(f"[mc.exit_search] {msg}", file=sys.stderr, flush=True)
+
+
+def _rollback(conn) -> None:
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
+
+def eligible(conn, strategy_id: str) -> tuple:
+    """(ok, reason): registry approved, not a benchmark sleeve, enforced
+    strategy-level MC verdict == 'pass'."""
+    from montecarlo import gate
+    status, sleeve = gate._registry(conn, strategy_id)
+    if status != "approved":
+        return False, f"registry status={status}"
+    if sleeve:
+        return False, "benchmark sleeve"
+    v = gate.strategy_verdict(conn, strategy_id, enforced_only=True)
+    if v != "pass":
+        return False, f"mc verdict={v}"
+    return True, "ok"
+
+
+def _cell_eligibility(conn, strategy_id: str) -> dict:
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT regime_state, eligible FROM strategy_regime_params "
+                    "WHERE strategy_id = %s", (strategy_id,))
+        return {str(rg): bool(e) for rg, e in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def eligible_cells(cells: dict) -> list:
+    """Canonical regimes whose row is eligible; a missing row is NOT eligible."""
+    return [rg for rg in CELL_REGIMES if cells.get(rg) is True]
+
+
+def _empty(strategy_id, base_run_id, regimes, decision, reason) -> dict:
+    return {"strategy_id": strategy_id, "base_run_id": base_run_id, "regimes": list(regimes),
+            "decision": decision, "reasons": [reason], "n_trades": 0, "pbo": None,
+            "candidate": None, "baseline_sharpe": None, "candidate_sharpe": None,
+            "p_improve": None, "dsr": None, "kernel_match": None, "grid": []}
+
+
+def search_strategy(conn, strategy_id: str, *, cfg: dict) -> dict:
+    """Load the primary run as Stage 1 does (judged trade set, engine bars
+    trimmed to the run window), keep trades entered in currently eligible
+    cells, and run `search`."""
+    import gc
+    import zlib
+    from montecarlo import kernel, series, verdict
+    from montecarlo.kernel import _setting
+
+    ss = series.load_strategy_series(conn, strategy_id, parity_tol=(cfg or {}).get("parity_tol"),
+                                     prices_loader=kernel.engine_prices_loader())
+    if ss is None:
+        return _empty(strategy_id, None, [], "insufficient", "no primary run")
+    run_id = ss.run_id
+    run_cfg = dict(ss.run_config or {})
+    gap_fill = _setting(run_cfg, "gap_fill", "OPENCLAW_BT_GAP_FILL", "level")
+    regimes: list = []
+
+    def _out(res):
+        res.update({"strategy_id": strategy_id, "base_run_id": run_id, "regimes": regimes,
+                    "gap_fill": gap_fill, "trade_set": ss.trade_set})
+        return res
+
+    why = series.unsupported_reason(run_cfg)
+    if why:
+        return _out(_empty(strategy_id, run_id, regimes, "unsupported", why))
+    if not run_cfg.get("start_date") or not run_cfg.get("end_date"):
+        s_date, e_date = verdict._run_window(conn, run_id)
+        run_cfg["start_date"] = run_cfg.get("start_date") or verdict._iso(s_date)
+        run_cfg["end_date"] = run_cfg.get("end_date") or verdict._iso(e_date)
+    regimes.extend(eligible_cells(_cell_eligibility(conn, strategy_id)))
+    if not run_cfg.get("start_date") or not run_cfg.get("end_date"):
+        return _out(_empty(strategy_id, run_id, regimes, "unsupported", "no_run_window"))
+    if not regimes:
+        return _out(_empty(strategy_id, run_id, regimes, "insufficient", "no_eligible_cells"))
+    allowed = set(regimes)
+    trades = [t for t in ss.rows["ALL"].trades if t.get("entry_regime") in allowed]
+    if trades:
+        hook_frac = sum(1 for t in trades if nulls._is_hook(t)) / len(trades)
+        if hook_frac > HOOK_UNSUPPORTED_FRAC:
+            return _out(_empty(strategy_id, run_id, regimes, "unsupported",
+                               f"hook_exits frac={hook_frac:.3f}>{HOOK_UNSUPPORTED_FRAC}"))
+    store = kernel.BarStore(verdict._trim(ss.bars, run_cfg.get("end_date")))
+    ss.bars = {}
+    ss.rows = {}
+    gc.collect()
+    try:
+        res = search(trades, store, run_cfg,
+                     seed=zlib.crc32(f"{run_id}:exit_search".encode()),
+                     n_bootstrap=int((cfg or {}).get("n_bootstrap") or 5000),
+                     block_floor=int((cfg or {}).get("block_floor") or 5))
+    finally:
+        del store, trades
+        gc.collect()
+    return _out(res)
+
+
+def _existing_params(conn, strategy_id: str) -> dict:
+    """{regime: {stop_pct, target_pct, stop_scale, target_scale}} of every row."""
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT regime_state, stop_pct, target_pct, stop_scale, target_scale "
+                    "FROM strategy_regime_params WHERE strategy_id = %s", (strategy_id,))
+        return {str(r[0]): {k: (None if v is None else float(v))
+                            for k, v in zip(_OVERRIDE_KEYS, r[1:])}
+                for r in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def _clamp(raw: float, bounds: tuple) -> float:
+    return min(bounds[1], max(bounds[0], raw))
+
+
+def compose_scales(existing: dict, candidate: dict, regimes) -> tuple:
+    """new scale = existing scale (or 1.0) x candidate, clamped. A composed
+    1.0 on a NULL scale stays NULL (None) so the leg keeps the exact pre-scale
+    expression. -> ({regime: {'stop_scale','target_scale'}}, reasons)."""
+    out, why = {}, []
+    for rg in regimes:
+        ex = existing.get(rg) or {}
+        row = {}
+        for key, bounds in (("stop_scale", STOP_SCALE_BOUNDS),
+                            ("target_scale", TARGET_SCALE_BOUNDS)):
+            old = ex.get(key)
+            raw = (1.0 if old is None else float(old)) * float(candidate[key])
+            val = _clamp(raw, bounds)
+            if val != raw:
+                why.append(f"clamped {key} {rg} {raw:.4g}->{val:.4g}")
+            row[key] = None if (old is None and val == 1.0) else val
+        out[rg] = row
+    return out, why
+
+
+def build_override_map(existing: dict, composed: dict) -> dict:
+    """Injected param_override equal to the post-apply DB state: every regime
+    with any override keeps its values; searched regimes get the composed
+    scales. (A regime absent from an injected map gets NO override.)"""
+    out = {}
+    for rg, ex in existing.items():
+        row = {k: ex.get(k) for k in _OVERRIDE_KEYS if ex.get(k) is not None}
+        if row:
+            out[rg] = row
+    for rg, c in composed.items():
+        row = dict(out.get(rg) or {})
+        for k, v in c.items():
+            if v is None:
+                row.pop(k, None)
+            else:
+                row[k] = v
+        if row:
+            out[rg] = row
+        else:
+            out.pop(rg, None)
+    return out
+
+
+def _rebuild_panel(strategy_id: str) -> None:
+    from backtest.backtest_panel import rebuild
+    rebuild(strategy_id)
+
+
+def _reassign(strategy_id: str) -> int:
+    """Chosen-tier sleeve/eligibility refresh, exactly as coupling runs it."""
+    import os
+    import subprocess
+    import sys
+    from execution import backtest_coupled_recs as bcr
+    r = subprocess.run([sys.executable, "scripts/run_universe_shrink.py",
+                        "--strategy", strategy_id, "--reassign"],
+                       cwd=str(bcr._repo_root()), timeout=900, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": "src"})
+    return r.returncode
+
+
+def _set_scales(em, sid, rg, stop_scale, target_scale, **kw) -> None:
+    em.set_params(strategy_id=sid, regime_state=rg, stop_scale=stop_scale,
+                  target_scale=target_scale, actor=ACTOR, source=ACTOR, **kw)
+
+
+def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None) -> dict:
+    """Candidate only: one deferred-commit confirming backtest with the
+    composed scales (chosen-tier strategies: a tier probe judged against the
+    chosen-tier baseline, then the full-universe canonical run), accepted iff
+    confirm Sharpe − baseline > 0 on ≥ 30 trades. Any failure rolls the run
+    back and leaves strategy_regime_params as it was."""
+    from execution import backtest_coupled_recs as bcr
+    from execution import regime_param_override as rpo
+    from montecarlo import gate
+    from strategies import eligibility_manager as em
+
+    out = dict(result)
+    out["reasons"] = list(out.get("reasons") or [])
+    out.update({"applied": False, "confirm_sharpe": None, "confirm_baseline": None,
+                "new_run_id": None, "apply_reason": None})
+    if out.get("decision") != "candidate":
+        out["apply_reason"] = "not_candidate"
+        return out
+    sid, cand = out["strategy_id"], out["candidate"]
+    regimes = list(out.get("regimes") or [])
+    existing = _existing_params(conn, sid)
+    composed, clamped = compose_scales(existing, cand, regimes)
+    out["reasons"].extend(clamped)
+    out["composed"] = composed
+    cmap = build_override_map(existing, composed)
+    out["override_map"] = cmap
+
+    def _refuse(reason, decision="confirm_rejected"):
+        out["decision"], out["apply_reason"] = decision, reason
+        _log(f"{sid}: not applied ({reason})")
+        return out
+
+    if dry_run:
+        out["apply_reason"] = "dry_run"
+        return out
+    if not rpo.gate_on():
+        return _refuse("coupling_gate_off")
+    if not regimes:
+        return _refuse("no_regimes")
+    if gate._primary_run_id(conn, sid) != str(out.get("base_run_id")):
+        return _refuse("stale_base_run")
+    resolver, tier = bcr._chosen_resolver(sid)
+    base, src = None, None
+    if resolver is not None:
+        base, src = bcr._chosen_baseline_sharpe(sid, tier), f"chosen:{tier}"
+    if base is None:
+        sb = bcr._stored_baseline(sid)
+        base, src = ((sb or {}).get("sharpe"), "stored_total")
+    if base is None:
+        return _refuse("no_baseline")
+    base = float(base)
+    out["confirm_baseline"], out["confirm_baseline_source"] = base, src
+    _rollback(conn)        # end the read transaction before a long backtest
+
+    runner = runner or bcr._run_candidate
+    cconn, written, phase = None, [], "confirm_error"
+    try:
+        cconn, run_id, metrics = runner(sid, cmap, resolver=resolver)
+        cs = float((metrics or {}).get("sharpe") or 0.0)
+        n = int((metrics or {}).get("total_trades") or 0)
+        out["confirm_sharpe"], out["confirm_n_trades"] = cs, n
+        if not bcr.qualifies(baseline_sharpe=base, candidate_sharpe=cs, candidate_n_trades=n):
+            cconn.rollback()
+            _log(f"{sid}: confirm {base:.3f}->{cs:.3f} n={n} on {tier or 'full'} -> reject")
+            return _refuse("confirm_not_better")
+        if resolver is not None:
+            cconn.rollback()
+            cconn.close()
+            cconn = None
+            cconn, run_id, full = runner(sid, cmap)
+            out["confirm_full_sharpe"] = (full or {}).get("sharpe")
+        note = (f"mc exit search: stop x{cand['stop_scale']} target x{cand['target_scale']} "
+                f"confirm {base:.3f}->{cs:.3f} on {tier or 'full'} n={n}")
+        phase = "apply_failed"
+        for rg in regimes:
+            c = composed[rg]
+            prior = existing.get(rg) or {}
+            _set_scales(em, sid, rg,
+                        c["stop_scale"] if c["stop_scale"] is not None
+                        else (em.NULL_SENTINEL if prior.get("stop_scale") is not None else None),
+                        c["target_scale"] if c["target_scale"] is not None
+                        else (em.NULL_SENTINEL if prior.get("target_scale") is not None else None),
+                        reason=note, bt_sharpe_before=base, bt_sharpe_after=cs, bt_n_trades=n)
+            written.append(rg)
+        with cconn.cursor() as cur:
+            cur.execute("UPDATE strategy_backtest_runs SET notes=%s WHERE run_id=%s",
+                        (note, run_id))
+        cconn.commit()
+    except Exception as e:  # noqa: BLE001 — nothing may stay half-applied
+        msg = f"{type(e).__name__}: {e}"[:300]
+        if cconn is not None:
+            _rollback(cconn)
+        for rg in written:
+            prior = existing.get(rg) or {}
+            try:
+                _set_scales(em, sid, rg,
+                            prior.get("stop_scale") if prior.get("stop_scale") is not None
+                            else em.NULL_SENTINEL,
+                            prior.get("target_scale") if prior.get("target_scale") is not None
+                            else em.NULL_SENTINEL,
+                            reason=f"mc exit search restore after failure: {msg}")
+            except Exception as e2:  # noqa: BLE001
+                out["reasons"].append(f"restore_failed {rg}: {type(e2).__name__}: {e2}"[:300])
+        _log(f"{sid}: confirm/apply failed ({msg}); rolled back")
+        return _refuse(f"{phase}: {msg}", decision="error")
+    finally:
+        if cconn is not None:
+            try:
+                cconn.close()
+            except Exception:
+                pass
+
+    out.update({"applied": True, "decision": "applied", "new_run_id": str(run_id),
+                "apply_reason": "confirm_better"})
+    _log(f"{sid}: APPLIED {note} new run {run_id}")
+    try:
+        _rebuild_panel(sid)
+    except Exception as e:  # noqa: BLE001
+        out["reasons"].append(f"panel_rebuild_skipped: {e}"[:200])
+    if resolver is not None:
+        try:
+            out["reassign_rc"] = _reassign(sid)
+        except Exception as e:  # noqa: BLE001
+            out["reasons"].append(f"reassign_skipped: {e}"[:200])
+    return out
+
+
+_SQL_SUPERSEDE = ("UPDATE strategy_mc_searches SET superseded = TRUE "
+                  "WHERE strategy_id = %s AND stage = 'exit' AND NOT superseded")
+_SQL_INSERT = """INSERT INTO strategy_mc_searches
+    (strategy_id, stage, base_run_id, grid, pbo, chosen, decision, new_run_id, reasons, applied)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"""
+
+
+def record(conn, result: dict) -> int:
+    """Supersede the strategy's older exit rows (never DELETE) and append one."""
+    import psycopg2.extras
+    from montecarlo.verdict import _jsonable
+    cand = result.get("candidate") or {}
+    chosen = {
+        "stop_scale": cand.get("stop_scale"), "target_scale": cand.get("target_scale"),
+        "baseline_sharpe": result.get("baseline_sharpe"),
+        "candidate_sharpe": result.get("candidate_sharpe"),
+        "p_improve": result.get("p_improve"), "dsr": result.get("dsr"),
+        "kernel_match": result.get("kernel_match"), "n_trades": result.get("n_trades"),
+        "regimes": result.get("regimes"), "confirm_sharpe": result.get("confirm_sharpe"),
+        "confirm_baseline": result.get("confirm_baseline"),
+        "confirm_baseline_source": result.get("confirm_baseline_source"),
+        "confirm_n_trades": result.get("confirm_n_trades"),
+        "composed": result.get("composed"), "gap_fill": result.get("gap_fill"),
+        "trade_set": result.get("trade_set"), "apply_reason": result.get("apply_reason"),
+        "new_run_verdict": result.get("new_run_verdict"),
+    }
+    reasons = list(result.get("reasons") or [])
+    if result.get("apply_reason"):
+        reasons.append(f"apply:{result['apply_reason']}")
+    cur = conn.cursor()
+    try:
+        cur.execute(_SQL_SUPERSEDE, (result["strategy_id"],))
+        cur.execute(_SQL_INSERT, (
+            result["strategy_id"], STAGE, result.get("base_run_id"),
+            psycopg2.extras.Json(_jsonable(result.get("grid") or [])), _fin(result.get("pbo")),
+            psycopg2.extras.Json(_jsonable(chosen)), result.get("decision"),
+            result.get("new_run_id"), psycopg2.extras.Json(_jsonable(reasons)),
+            bool(result.get("applied"))))
+        rid = int(cur.fetchone()[0])
+        conn.commit()
+        return rid
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()

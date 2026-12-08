@@ -7,6 +7,25 @@
                        [--force-window] [--allow-mass-deprecate]
                        [--gate-mode {cells_only,full}]
   run_mc_validation.py --resurrect SID --actor operator:<name>
+  run_mc_validation.py (--exit-search SID ... | --exit-search-backlog)
+                       [--no-apply] [--dry-run] [--limit N] [--force-window]
+
+--exit-search / --exit-search-backlog (Stage 2): per strategy — eligible
+            (registry approved, not a sleeve, enforced MC verdict pass; else
+            counted `ineligible`, no row) → exit_search.search_strategy (stored
+            trades in currently eligible cells replayed under 36 stop/target
+            scales) → a `candidate` gets ONE deferred-commit confirming
+            backtest (exit_search.confirm_and_apply; 25-min window lead before
+            it, else rc=5 and the search is not recorded) → applied ⇒ the new
+            primary run's verdict through the single-strategy path → a
+            strategy_mc_searches row (stage='exit'; older rows superseded).
+            --no-apply records without confirming; --dry-run writes nothing.
+            Backlog = approved non-sleeve strategies whose current primary run
+            has no live exit row (base_run_id or new_run_id). Same lock (rc=6)
+            and window guard (rc=5) as --all. An error is recorded
+            (decision='error') and never aborts the batch. The confirming
+            backtest runs IN this process: it is bounded only by the cgroup
+            the CLI runs in.
 
 --all       self-proof preflight (rc=3 when not ok, nothing gated) → every
             strategy with a primary run that is registry approved /
@@ -91,7 +110,7 @@ for _p in (str(ROOT / "src"), str(ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from montecarlo import gate, selfproof, verdict  # noqa: E402
+from montecarlo import exit_search, gate, selfproof, verdict  # noqa: E402
 
 LOG_DIR = ROOT / "logs"
 LOCK_PATH = LOG_DIR / ".mc_validation.lock"
@@ -104,7 +123,16 @@ TARGET_STATES = ("candidate", "staging")
 RC_OK, RC_ERR, RC_USAGE, RC_SELFPROOF, RC_FOLLOWUP, RC_WINDOW, RC_LOCKED = 0, 1, 2, 3, 4, 5, 6
 RC_DEGENERATE, RC_MASS_DEPRECATE = 7, 8
 WINDOW_LEAD_MIN = 20
+CONFIRM_LEAD_MIN = 25          # a confirming backtest takes ~9–16 min
+EXIT_COUNT_KEYS = ("candidate", "applied", "keep_baseline", "insufficient", "unsupported",
+                   "ineligible", "errors")
 KEPT_LABEL = "error (kept previous verdict)"
+
+_SQL_EXIT_SEARCHES = """
+SELECT strategy_id, base_run_id::text, new_run_id::text
+  FROM strategy_mc_searches
+ WHERE stage = 'exit' AND NOT superseded
+"""
 
 _SQL_PRIMARY = """
 SELECT p.strategy_id, p.run_id, r.status,
@@ -174,6 +202,16 @@ def _current_verdict_run_ids(conn, sid: str) -> set:
         cur.execute("SELECT DISTINCT run_id::text FROM strategy_mc_verdicts_current "
                     "WHERE strategy_id = %s", (sid,))
         return {r[0] for r in cur.fetchall() if r[0] is not None}
+    finally:
+        cur.close()
+
+
+def _exit_search_rows(conn) -> list:
+    """[(sid, base_run_id, new_run_id)] of every live (non-superseded) exit search."""
+    cur = conn.cursor()
+    try:
+        cur.execute(_SQL_EXIT_SEARCHES)
+        return [tuple(r) for r in cur.fetchall()]
     finally:
         cur.close()
 
@@ -727,6 +765,40 @@ def run_all(args) -> int:
         lock.close()
 
 
+def single_verdicts(conn, sids: list, *, args, cfg: dict, gate_mode: str) -> dict:
+    """The single-strategy verdict path (no lock taken here): compute →
+    finalize_single against the stored critical p → persist → gate. Without
+    a usable critical p the p-values are only printed (dry run)."""
+    critical = cfg.get("bh_critical_p")
+    usable = verdict.usable_critical_p(critical)
+    rows = {r["sid"]: r for r in _primary_rows(conn)}
+    labels = {sid: (r.get("status") or "unregistered") + (" sleeve" if r.get("sleeve") else "")
+              for sid, r in rows.items()}
+    bench = verdict.make_bench_series_for(conn)
+    results = []
+    for sid in sids:
+        res, _ = compute_one(conn, sid, (rows.get(sid) or {}).get("run_id"), cfg, bench)
+        results.append(res)
+        gc.collect()
+    counts, really, actions, kept, stale = {}, False, [], [], []
+    if not usable:
+        _log(f"no usable stored {CRITICAL_KEY}: printing p-values only (dry run)")
+        print(format_table(results, labels, finalised=False), flush=True)
+        critical = None
+    else:
+        for r in results:
+            verdict.finalize_single(r, float(critical), cfg)
+        if not args.dry_run:
+            to_persist, kept = split_kept_errors(conn, results)
+            persist_enforced(conn, to_persist, not args.no_gate and gate.gate_enabled())
+        print(format_table(results, labels, finalised=True), flush=True)
+        actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
+                                            no_gate=args.no_gate, gate_mode=gate_mode,
+                                            stale=stale)
+    return {"results": results, "counts": counts, "really": really, "actions": actions,
+            "kept": kept, "stale": stale, "critical": critical}
+
+
 def run_strategies(args) -> int:
     t0 = time.monotonic()
     if _window_hit(args, WINDOW_LEAD_MIN):
@@ -759,30 +831,9 @@ def run_strategies(args) -> int:
             print(summary_line([], counts={}, gate_on=False, critical=None,
                                elapsed=time.monotonic() - t0, gate_mode=gate_mode), flush=True)
             return RC_OK
-        rows = {r["sid"]: r for r in _primary_rows(conn)}
-        labels = {sid: (r.get("status") or "unregistered") + (" sleeve" if r.get("sleeve") else "")
-                  for sid, r in rows.items()}
-        bench = verdict.make_bench_series_for(conn)
-        results = []
-        for sid in sids:
-            res, _ = compute_one(conn, sid, (rows.get(sid) or {}).get("run_id"), cfg, bench)
-            results.append(res)
-            gc.collect()
-        counts, really, actions, kept, stale = {}, False, [], [], []
-        if not usable:
-            _log(f"no usable stored {CRITICAL_KEY}: printing p-values only (dry run)")
-            print(format_table(results, labels, finalised=False), flush=True)
-            critical = None
-        else:
-            for r in results:
-                verdict.finalize_single(r, float(critical), cfg)
-            if not args.dry_run:
-                to_persist, kept = split_kept_errors(conn, results)
-                persist_enforced(conn, to_persist, not args.no_gate and gate.gate_enabled())
-            print(format_table(results, labels, finalised=True), flush=True)
-            actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
-                                                no_gate=args.no_gate, gate_mode=gate_mode,
-                                                stale=stale)
+        v = single_verdicts(conn, sids, args=args, cfg=cfg, gate_mode=gate_mode)
+        results, counts, really, actions = v["results"], v["counts"], v["really"], v["actions"]
+        kept, stale, critical = v["kept"], v["stale"], v["critical"]
         line = summary_line(results, counts=counts, gate_on=really, critical=critical,
                             elapsed=time.monotonic() - t0, gate_mode=gate_mode,
                             stale=len(stale), kept=len(kept))
@@ -791,6 +842,171 @@ def run_strategies(args) -> int:
             _post_digest("[MC single] " + line,
                          _digest_lines(results, actions, [], [], counts, gate_mode=gate_mode))
         return RC_OK
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        lock.close()
+
+
+def exit_backlog(primary_rows: list, search_rows: list) -> list:
+    """Approved non-sleeve strategies whose CURRENT primary run has no live
+    exit-search row (as base run, or as the run an applied search created).
+    MC-verdict eligibility is checked per strategy afterwards."""
+    done = {}
+    for sid, base, new in search_rows:
+        done.setdefault(sid, set()).update(x for x in (base, new) if x)
+    return sorted(r["sid"] for r in primary_rows
+                  if r.get("status") == "approved" and not r.get("sleeve") and r.get("run_id")
+                  and str(r["run_id"]) not in done.get(r["sid"], set()))
+
+
+def exit_summary_line(counts: dict, n: int, elapsed: float) -> str:
+    return ("mc_exit_search: strategies=%d " % n
+            + " ".join(f"{k}={int(counts.get(k, 0))}" for k in EXIT_COUNT_KEYS)
+            + f" elapsed_s={elapsed:.1f}")
+
+
+def _exit_line(res: dict) -> str:
+    c = res.get("candidate") or {}
+    bits = [f"{res['strategy_id']}: decision={res.get('decision')}",
+            f"n={res.get('n_trades')}", f"pbo={_f(res.get('pbo'), '.3f')}",
+            f"p_improve={_f(res.get('p_improve'), '.3f')}", f"dsr={_f(res.get('dsr'), '.3f')}",
+            f"km={_f(res.get('kernel_match'), '.3f')}",
+            f"sharpe {_f(res.get('baseline_sharpe'), '.3f')}->{_f(res.get('candidate_sharpe'), '.3f')}"]
+    if c:
+        bits.append(f"stop x{c.get('stop_scale')} target x{c.get('target_scale')}")
+    if res.get("composed"):
+        bits.append("composed=" + json.dumps(res["composed"], sort_keys=True))
+    if res.get("confirm_sharpe") is not None or res.get("confirm_baseline") is not None:
+        bits.append(f"confirm {_f(res.get('confirm_baseline'), '.3f')}->"
+                    f"{_f(res.get('confirm_sharpe'), '.3f')}")
+    if res.get("apply_reason"):
+        bits.append(f"apply={res['apply_reason']}")
+    if res.get("reasons"):
+        bits.append("(" + "; ".join(map(str, res["reasons"])) + ")")
+    return " ".join(bits)
+
+
+def run_exit_search(args) -> int:
+    """Stage 2 exit search: eligible → search → (candidate) confirm + apply →
+    record → (applied) verdict of the new primary run. --no-apply records
+    the search only; --dry-run writes nothing at all."""
+    t0 = time.monotonic()
+    counts = {k: 0 for k in EXIT_COUNT_KEYS}
+    apply_ok = not args.dry_run and not args.no_apply
+    if _window_hit(args, WINDOW_LEAD_MIN):
+        _log("refusing to start inside the weekday 19:45–21:30Z compute window "
+             f"({WINDOW_LEAD_MIN}-min lead; use --force-window to override)")
+        print(exit_summary_line(counts, 0, time.monotonic() - t0), flush=True)
+        return RC_WINDOW
+    lock = acquire_lock()
+    if lock is None:
+        _log(f"another MC validation holds {LOCK_PATH}; refusing (rc={RC_LOCKED})")
+        return RC_LOCKED
+    conn = _connect()
+    rc, done, lines = RC_OK, 0, []
+    try:
+        cfg = verdict.load_cfg(conn)
+        gate_mode = resolve_gate_mode(conn, args)
+        if args.exit_search_backlog:
+            sids = exit_backlog(_primary_rows(conn), _exit_search_rows(conn))
+            _log(f"backlog: {len(sids)} approved strategies without an exit search "
+                 f"for their current primary run")
+        else:
+            sids = list(dict.fromkeys(args.exit_search))
+        searched = 0
+        for sid in sids:
+            try:
+                ok, why = exit_search.eligible(conn, sid)
+            except Exception as e:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                ok, why = False, f"eligibility lookup failed ({type(e).__name__}: {e})"
+            if not ok:
+                counts["ineligible"] += 1
+                done += 1
+                print(f"{sid}: ineligible ({why})", flush=True)
+                continue
+            if args.limit is not None and searched >= int(args.limit):
+                _log(f"--limit {args.limit} reached; remaining strategies not searched")
+                break
+            lead = CONFIRM_LEAD_MIN if apply_ok else WINDOW_LEAD_MIN
+            if _window_hit(args, lead):
+                _log(f"compute window ({lead}-min lead) reached before {sid}: stopping")
+                rc = RC_WINDOW
+                break
+            ts = time.monotonic()
+            searched += 1
+            try:
+                res = exit_search.search_strategy(conn, sid, cfg=cfg)
+                if res.get("decision") == "candidate":
+                    counts["candidate"] += 1
+                    if args.dry_run:
+                        res = exit_search.confirm_and_apply(conn, res, dry_run=True)
+                    elif not args.no_apply:
+                        if _window_hit(args, CONFIRM_LEAD_MIN):
+                            _log(f"compute window ({CONFIRM_LEAD_MIN}-min lead) reached before "
+                                 f"the confirming backtest of {sid}: stopping, search NOT recorded")
+                            counts["candidate"] -= 1
+                            rc = RC_WINDOW
+                            break
+                        res = exit_search.confirm_and_apply(conn, res, dry_run=False)
+                dec = res.get("decision")
+                if dec == "applied":
+                    counts["applied"] += 1
+                elif dec == "error":
+                    counts["errors"] += 1
+                elif dec in counts and dec != "candidate":
+                    counts[dec] += 1
+                if dec == "applied":
+                    try:
+                        v = single_verdicts(conn, [sid], args=args, cfg=cfg, gate_mode=gate_mode)
+                        r0 = (v["results"] or [{}])[0]
+                        res["new_run_verdict"] = (r0.get("verdict") if v["critical"] is not None
+                                                  else "not judged (no usable critical p)")
+                    except Exception as e:  # noqa: BLE001
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        res["new_run_verdict"] = f"error: {type(e).__name__}: {e}"[:300]
+                    res.setdefault("reasons", []).append(f"new_run_verdict={res['new_run_verdict']}")
+                if not args.dry_run:
+                    exit_search.record(conn, res)
+            except Exception as e:  # noqa: BLE001 — one strategy never aborts the batch
+                msg = f"{type(e).__name__}: {e}"[:500]
+                _log(f"{sid}: exit search failed ({msg})")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                counts["errors"] += 1
+                res = {"strategy_id": sid, "decision": "error", "reasons": [msg]}
+                if not args.dry_run:
+                    try:
+                        exit_search.record(conn, res)
+                    except Exception as e2:  # noqa: BLE001
+                        _log(f"{sid}: error row not recorded ({e2})")
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+            done += 1
+            ln = _exit_line(res)
+            lines.append(ln)
+            print(ln + f" [{time.monotonic() - ts:.1f}s]", flush=True)
+            gc.collect()
+        line = exit_summary_line(counts, done, time.monotonic() - t0)
+        print(line, flush=True)
+        if not args.dry_run and done:
+            applied = [l for l in lines if "decision=applied" in l]
+            others = [l for l in lines if "decision=applied" not in l]
+            _post_digest("[MC exit] " + line, applied + others)
+        return rc
     finally:
         try:
             conn.close()
@@ -826,6 +1042,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--all", action="store_true")
     mode.add_argument("--strategy", action="append", metavar="SID")
     mode.add_argument("--resurrect", metavar="SID")
+    mode.add_argument("--exit-search", action="append", metavar="SID",
+                      help="Stage 2 exit search for SID (repeatable)")
+    mode.add_argument("--exit-search-backlog", action="store_true",
+                      help="exit search every eligible strategy whose current primary run "
+                           "has no live exit-search row")
     ap.add_argument("--actor", default=None, help="operator:<name> (required by --resurrect)")
     ap.add_argument("--no-gate", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -840,6 +1061,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="set by the primary-run hook (unknown id ⇒ exit 0, not rc=2)")
     ap.add_argument("--allow-mass-deprecate", action="store_true",
                     help="apply even when planned deprecations exceed mc_max_deprecate_share")
+    ap.add_argument("--no-apply", action="store_true",
+                    help="exit search: search and record only (no confirming backtest)")
     ap.add_argument("--gate-mode", choices=("cells_only", "full"), default=None,
                     help="override pipeline_config.mc_gate_mode for this run "
                          "(default cells_only: failing cells off, no deprecation)")
@@ -852,6 +1075,8 @@ def main(argv=None) -> int:
         return run_resurrect(args)
     if args.all:
         return run_all(args)
+    if args.exit_search or args.exit_search_backlog:
+        return run_exit_search(args)
     return run_strategies(args)
 
 

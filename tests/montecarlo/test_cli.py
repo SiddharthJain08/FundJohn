@@ -997,3 +997,189 @@ def test_resume_across_gate_modes_reuses_checkpoint(env, tmp_path):
         assert cli.main(["--all", "--no-gate", "--skip-selfproof", "--resume",
                          "--gate-mode", mode]) == 0
         assert "S_ZZA" not in calls["compute"]
+
+
+# ── Stage 2: --exit-search / --exit-search-backlog ─────────────────────────
+EXIT_RE = re.compile(
+    r"^mc_exit_search: strategies=\d+ candidate=\d+ applied=\d+ keep_baseline=\d+ "
+    r"insufficient=\d+ unsupported=\d+ ineligible=\d+ errors=\d+ elapsed_s=\d+\.\d$", re.M)
+
+
+def _exit_line(out):
+    assert EXIT_RE.findall(out), out
+    return [l for l in out.splitlines() if l.startswith("mc_exit_search:")][-1]
+
+
+@pytest.fixture
+def xenv(env, monkeypatch):
+    cli, calls, state = env
+    es = cli.exit_search
+    calls.update({"x_elig": [], "x_search": [], "x_confirm": [], "x_record": []})
+    state.update({"x_ineligible": {}, "x_decision": {}, "x_raise": set(),
+                  "x_apply": {}, "x_searches": []})
+
+    def elig(conn, sid):
+        calls["x_elig"].append(sid)
+        why = state["x_ineligible"].get(sid)
+        return (False, why) if why else (True, "ok")
+    monkeypatch.setattr(es, "eligible", elig)
+
+    def search(conn, sid, *, cfg):
+        calls["x_search"].append(sid)
+        if sid in state["x_raise"]:
+            raise MemoryError("replay blew up")
+        run = next((r["run_id"] for r in state["rows"] if r["sid"] == sid), None)
+        return {"strategy_id": sid, "base_run_id": run, "regimes": ["LOW_VOL"],
+                "decision": state["x_decision"].get(sid, "candidate"), "reasons": [],
+                "candidate": {"stop_scale": 2.0, "target_scale": 1.5}, "n_trades": 400}
+    monkeypatch.setattr(es, "search_strategy", search)
+
+    def confirm(conn, result, *, dry_run, runner=None):
+        calls["x_confirm"].append((result["strategy_id"], dry_run))
+        out = dict(result, applied=False, apply_reason="dry_run" if dry_run else "confirm_not_better")
+        if not dry_run and state["x_apply"].get(result["strategy_id"]):
+            out.update(applied=True, decision="applied", new_run_id="new-" + result["strategy_id"],
+                       apply_reason="confirm_better")
+        elif not dry_run:
+            out["decision"] = "confirm_rejected"
+        return out
+    monkeypatch.setattr(es, "confirm_and_apply", confirm)
+
+    def record(conn, result):
+        calls["x_record"].append((result["strategy_id"], result.get("decision")))
+        return len(calls["x_record"])
+    monkeypatch.setattr(es, "record", record)
+    monkeypatch.setattr(cli, "_exit_search_rows", lambda conn: list(state["x_searches"]))
+    return cli, calls, state
+
+
+def test_exit_dry_run_writes_nothing(xenv, capsys):
+    cli, calls, state = xenv
+    assert cli.main(["--exit-search", "S_ZZA", "--dry-run"]) == 0
+    assert calls["x_confirm"] == [("S_ZZA", True)]
+    assert calls["x_record"] == [] and calls["persist"] == [] and calls["digest"] == []
+    line = _exit_line(capsys.readouterr().out)
+    assert "strategies=1 candidate=1 applied=0" in line
+
+
+def test_exit_no_apply_records_without_confirm(xenv, capsys):
+    cli, calls, state = xenv
+    assert cli.main(["--exit-search", "S_ZZA", "--no-apply"]) == 0
+    assert calls["x_confirm"] == []
+    assert calls["x_record"] == [("S_ZZA", "candidate")]
+    assert "candidate=1" in _exit_line(capsys.readouterr().out)
+
+
+def test_exit_ineligible_skipped_with_reason(xenv, capsys):
+    cli, calls, state = xenv
+    state["x_ineligible"] = {"S_ZZA": "mc verdict=fail"}
+    assert cli.main(["--exit-search", "S_ZZA", "--exit-search", "S_ZZB"]) == 0
+    assert calls["x_search"] == ["S_ZZB"]
+    assert [r[0] for r in calls["x_record"]] == ["S_ZZB"]
+    out = capsys.readouterr().out
+    assert "S_ZZA: ineligible (mc verdict=fail)" in out
+    assert "ineligible=1" in _exit_line(out)
+
+
+def test_exit_error_recorded_and_batch_continues(xenv, capsys):
+    cli, calls, state = xenv
+    state["x_raise"] = {"S_ZZA"}
+    state["x_decision"] = {"S_ZZB": "keep_baseline"}
+    assert cli.main(["--exit-search", "S_ZZA", "--exit-search", "S_ZZB"]) == 0
+    assert calls["x_search"] == ["S_ZZA", "S_ZZB"]
+    assert calls["x_record"] == [("S_ZZA", "error"), ("S_ZZB", "keep_baseline")]
+    line = _exit_line(capsys.readouterr().out)
+    assert "errors=1" in line and "keep_baseline=1" in line and "strategies=2" in line
+
+
+def test_exit_applied_runs_single_verdict_then_digest(xenv, capsys):
+    cli, calls, state = xenv
+    state["cfg"]["bh_critical_p"] = 0.01
+    state["x_apply"] = {"S_ZZA": True}
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    assert calls["x_confirm"] == [("S_ZZA", False)]
+    assert calls["compute"] == ["S_ZZA"]            # verdict for the new primary run
+    assert calls["plan"] == [["S_ZZA"]]
+    assert calls["x_record"] == [("S_ZZA", "applied")]
+    line = _exit_line(capsys.readouterr().out)
+    assert "applied=1" in line and "candidate=1" in line
+    assert calls["digest"] and calls["digest"][-1][0].startswith("[MC exit] ")
+
+
+def test_exit_rejected_no_verdict(xenv, capsys):
+    cli, calls, state = xenv
+    state["cfg"]["bh_critical_p"] = 0.01
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    assert calls["compute"] == [] and calls["x_record"] == [("S_ZZA", "confirm_rejected")]
+
+
+def test_exit_lock_held_rc6(xenv):
+    cli, calls, state = xenv
+    held = cli.acquire_lock()
+    try:
+        assert cli.main(["--exit-search", "S_ZZA"]) == 6
+        assert calls["x_search"] == []
+    finally:
+        held.close()
+
+
+def test_exit_inside_window_rc5(xenv):
+    cli, calls, state = xenv
+    state["clock"] = [datetime(2026, 12, 7, 19, 30, tzinfo=timezone.utc)]
+    assert cli.main(["--exit-search", "S_ZZA"]) == 5
+    assert calls["x_search"] == []
+
+
+def test_exit_window_before_confirm_rc5_nothing_recorded(xenv, capsys):
+    cli, calls, state = xenv
+    state["clock"] = [datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 19, 22, tzinfo=timezone.utc)]
+    assert cli.main(["--exit-search", "S_ZZA", "--exit-search", "S_ZZB"]) == 5
+    assert calls["x_search"] == ["S_ZZA"] and calls["x_confirm"] == []
+    assert calls["x_record"] == []
+    _exit_line(capsys.readouterr().out)
+
+
+def test_exit_force_window_confirms(xenv):
+    cli, calls, state = xenv
+    state["clock"] = [datetime(2026, 12, 7, 19, 50, tzinfo=timezone.utc)]
+    assert cli.main(["--exit-search", "S_ZZA", "--force-window"]) == 0
+    assert calls["x_confirm"] == [("S_ZZA", False)]
+
+
+def test_exit_backlog_filter_pure():
+    cli = _load_cli()
+    prim = [{"sid": "S_ZZA", "run_id": "ra", "status": "approved", "sleeve": False},
+            {"sid": "S_ZZB", "run_id": "rb", "status": "approved", "sleeve": False},
+            {"sid": "S_ZZC", "run_id": "rc", "status": "approved", "sleeve": False},
+            {"sid": "S_ZZD", "run_id": "rd", "status": "approved", "sleeve": False},
+            {"sid": "S_ZZP", "run_id": "rp", "status": "pending_approval", "sleeve": False},
+            {"sid": "S_ZZS", "run_id": "rs", "status": "approved", "sleeve": True}]
+    searches = [("S_ZZA", "ra", None),          # searched on the current run
+                ("S_ZZB", "old", "rb"),         # applied: created the current run
+                ("S_ZZC", "old", None)]         # searched an older run only
+    assert cli.exit_backlog(prim, searches) == ["S_ZZC", "S_ZZD"]
+
+
+def test_exit_backlog_sql_reads_live_exit_rows_only():
+    cli = _load_cli()
+    sql = " ".join(cli._SQL_EXIT_SEARCHES.split())
+    assert "stage = 'exit'" in sql and "NOT superseded" in sql
+    assert sql.upper().startswith("SELECT")
+
+
+def test_exit_backlog_mode_and_limit(xenv, capsys):
+    cli, calls, state = xenv
+    state["x_searches"] = [("S_ZZA", "ra", None)]
+    assert cli.main(["--exit-search-backlog", "--limit", "1"]) == 0
+    assert calls["x_search"] == ["S_ZZB"]          # S_ZZA done, sleeve/pending/deprecated out
+    _exit_line(capsys.readouterr().out)
+
+
+def test_exit_modes_are_exclusive():
+    cli = _load_cli()
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["--all", "--exit-search", "S_ZZA"])
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["--exit-search-backlog", "--strategy", "S_ZZA"])

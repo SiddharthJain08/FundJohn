@@ -34,3 +34,4 @@ from . import scheduled_jobs  # noqa: F401
 from . import crypto_breaker  # noqa: F401
 from . import activation_bench  # noqa: F401
 from . import mc_verdict_coverage  # noqa: F401
+from . import mc_exit_search_coverage  # noqa: F401
