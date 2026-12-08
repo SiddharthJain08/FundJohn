@@ -484,9 +484,11 @@ true. Where §7 and this section differ, this section wins.
 4. **One scale pair per strategy, over its live cells.** The search set is the
    judged trades entered in currently eligible cells (≥ 300), and the chosen
    pair is written to those cells. The per-regime search of §7 is deferred.
-5. **Open positions are not re-anchored.** `stop_reattach` re-applies each
-   submission's own stop distance daily, so a one-off broker replace would be
-   reverted; new geometry reaches new signals only. No broker calls.
+5. **No broker re-anchor call.** Stage 2 makes no broker calls, but open
+   positions DO migrate: the engine's re-emission updates the open
+   `execution_signals` row's stop/target and `stop_reattach` follows the most
+   recent submission — the same behaviour as today's absolute overrides. A
+   tightened stop can therefore close a held position at the next cycle.
 6. **Confirming run** reuses the coupling module's deferred-commit helpers;
    because a deferred commit skips the primary-run hook, the exit search
    computes the new run's verdict itself.
@@ -498,3 +500,50 @@ true. Where §7 and this section differ, this section wins.
    are removed and replaced by one `--exit-search-backlog` step; step 1 memos
    stay (chat, research page and paper hunt read them) but stop writing
    size/eligibility proposals unless `OPENCLAW_REVIEW_PROPOSALS=1`.
+
+## 16. Stage 2 as built (2026-12-08, branch `mc-stage2`)
+
+- **Search** (`src/montecarlo/exit_search.py`): 6 × 6 grid, stop × {0.5, 0.75,
+  1, 1.5, 2, 3}, target × {0.5, 1, 1.5, 2, 3, 4}; search set = non-hook trades
+  entered in currently eligible cells, ≥ 300; one kernel replay per variant →
+  (days × 36) matrix, NaN on days without a position.
+- **Gates:** CSCV (10 blocks, 252 splits) PBO < 0.30; paired block bootstrap
+  P(candidate > baseline) ≥ 0.90; White reality check on the 35 difference
+  series (joint stationary bootstrap, max statistic, fixed-scale
+  studentisation) `p_reality ≤ 0.05` — this REPLACED the planned Deflated
+  Sharpe gate, which tested "Sharpe > 0" and was trivially 1.0 for any Stage 1
+  pass (`chosen.dsr` now stores 1 − p_reality; `dsr_level` is informational).
+  Candidate = best plateau score, ties to the variant nearest the baseline.
+- **Never auto-applied:** a gated optimum on the grid edge
+  (`candidate_at_edge`); a candidate whose median stop/target distance × scale
+  leaves the live executor's [1 %, 50 %] bracket bounds
+  (`distance_out_of_live_bounds`).
+- **Confirm + apply** (`confirm_and_apply`): one deferred-commit backtest with
+  an injected map carrying every regime's existing overrides plus the composed
+  scales (existing × candidate, clamped [0.25, 4] / [0.25, 6]); accept iff
+  Sharpe − baseline ≥ 0.10 and ≥ 30 trades; chosen-tier strategies need a
+  chosen-tier baseline, and their full-universe run must not be below the
+  stored total. Params are written only after the last backtest; any failure
+  rolls back and restores. The new run's verdict is computed in-process
+  (`applied` / `applied_unjudged` / `applied_verdict_regressed`).
+- **Storage:** migration 174 — `strategy_regime_params.stop_scale /
+  target_scale` (NULL = × 1, byte-identical to before), and
+  `strategy_mc_searches.reasons / superseded / applied`; metrics live in
+  `chosen` JSONB. Rows that must not block a retry are written superseded.
+- **CLI:** `scripts/run_mc_validation.py --exit-search SID |
+  --exit-search-backlog [--no-apply] [--dry-run] [--limit N]`; same lock; leads
+  30 min before a search, 60 / 80 before a confirm, plus a 10:45–11:45Z guard
+  (options refresh). Summary line `mc_exit_search: strategies= candidate=
+  at_edge= applied= unjudged= regressed= keep_baseline= …`.
+- **Saturday script:** critique / position-recs / coupling / auto-apply steps
+  removed; one `--exit-search-backlog --no-apply` step (search and record
+  only — applies are operator-run until the operator enables auto-apply);
+  comprehensive-review memos stay, their size/eligibility proposals are off
+  unless `OPENCLAW_REVIEW_PROPOSALS=1`.
+- **Dashboard:** "Strategy Adjustments" → "Validation" (recent changes incl.
+  stop× / target× deltas, exit-search table from `/api/mc/exit-searches`).
+- **Known limits:** daily bars understate the intraday path, so tight
+  stop/target variants are flattered (edge rule covers 0.5×, not 0.75×); the
+  objective is exposure-blind; scales compose again on every re-search
+  (bounded by the clamps); max hold and per-regime search are not built; step
+  5b's keep-test is still Sharpe-based.

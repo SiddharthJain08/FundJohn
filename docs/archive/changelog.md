@@ -7,6 +7,20 @@ architecture see /README.md and /ARCHITECTURE.md.
 
 ## Recent Changes
 
+### 2026-12-08 — Monte Carlo Stage 2 (exit search) built on `mc-stage2`
+- Spec §15 (amendments) + §16 (as built); plan `docs/superpowers/plans/2026-12-08-monte-carlo-stage2-exit-search.md`.
+- New: `src/montecarlo/exit_search.py`, `stats.cscv_pbo` / `plateau_scores`, CLI `--exit-search SID | --exit-search-backlog
+  [--no-apply]`, system check `mc_exit_search_coverage` (WARN), `/api/mc/exit-searches`, dashboard section "Validation".
+- Migration 174 (applied to the live DB 17:22Z): `strategy_regime_params.stop_scale / target_scale` — multiplicative scale on
+  the strategy's own (or absolute-override) stop/target distance, applied by the override function shared by backtest and
+  live engine; NULL = unchanged (all 1416 rows NULL at merge).
+- Gates: PBO < 0.30, paired bootstrap ≥ 0.90, White reality check p ≤ 0.05 (replaced the Deflated-Sharpe gate), confirm
+  backtest Δ Sharpe ≥ 0.10; grid-edge optima and candidates outside the live bracket bounds [1 %, 50 %] are never applied.
+- `weekend_saturday.sh`: critique / position-recs / backtest-coupling / proposal auto-apply steps removed; one
+  `--exit-search-backlog --no-apply` step. Applies are operator-run (`--exit-search SID`).
+- First dry run (17:35Z, nothing written): `S_earnings_sue_pead` picked stop ×0.5 / target ×0.5 (grid corner; now
+  `candidate_at_edge`, never auto-applied) — daily-bar fill bias suspected.
+
 ### 2026-12-08 — Monte Carlo validation engine, Stage 1 (verdict + gate) merged; first fleet run NOT applied
 - Spec `docs/superpowers/specs/2026-12-08-monte-carlo-validation-engine-design.md` (§14 = as built), plan
   `docs/superpowers/plans/2026-12-08-monte-carlo-stage1-verdict.md`, ledger
