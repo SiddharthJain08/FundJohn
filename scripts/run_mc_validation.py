@@ -20,18 +20,31 @@
             strategy_mc_searches row (stage='exit'; older rows superseded).
             A gated optimum on the grid edge is `candidate_at_edge`: recorded,
             never confirmed. No usable stored critical p ⇒ no confirm
-            (`no_critical_p`); a window hit inside the confirm (25-min lead,
-            45 for chosen-tier strategies) ⇒ rc=5. Both are recorded
-            superseded=TRUE, so the backlog offers the strategy again. A
-            verdict failure after the commit ⇒ `applied_unjudged` (named in
-            the digest).
-            --no-apply records without confirming; --dry-run writes nothing.
+            (`no_critical_p`). A confirm is accepted only when its Sharpe
+            beats the baseline by ≥ exit_search.CONFIRM_MIN_DELTA (0.10) on
+            ≥ 30 trades (chosen-tier: and the full-universe canonical run is
+            not below the base run's stored total Sharpe). A new run whose
+            verdict is computed but not `pass` stays applied (no auto-revert)
+            as `applied_verdict_regressed` (`regressed=N`, named in the
+            digest); a verdict failure after the commit ⇒ `applied_unjudged`.
+            Windows (exit-search modes only): the weekday 19:45–21:30Z compute
+            window AND the weekday 10:45–11:45Z options-aggregates refresh;
+            leads: 30 min before each search, 60 before the first confirming
+            run (80 for chosen-tier strategies, two runs), 45 before the
+            chosen-tier canonical run; a hit ⇒ rc=5 (--force-window bypasses).
+            Rows that must not stop the backlog from offering the strategy
+            again are recorded superseded=TRUE: a window hit, no_critical_p,
+            coupling_gate_off, a confirm `error`, any non-applied error row.
+            --no-apply records without confirming: its `candidate` row is
+            NEVER applied later by the backlog (which skips a run with a live
+            row) — only an explicit `--exit-search SID`, which always
+            re-searches (even when a live row exists for the run) and may
+            apply. --dry-run writes nothing.
             Backlog = approved non-sleeve strategies whose current primary run
             has no live exit row (base_run_id or new_run_id). Same lock (rc=6)
-            and window guard (rc=5) as --all. An error is recorded
-            (decision='error') and never aborts the batch. The confirming
-            backtest runs IN this process: it is bounded only by the cgroup
-            the CLI runs in.
+            as --all. An error is recorded (decision='error') and never aborts
+            the batch. The confirming backtest runs IN this process: it is
+            bounded only by the cgroup the CLI runs in.
 
 --all       self-proof preflight (rc=3 when not ok, nothing gated) → every
             strategy with a primary run that is registry approved /
@@ -129,8 +142,8 @@ TARGET_STATES = ("candidate", "staging")
 RC_OK, RC_ERR, RC_USAGE, RC_SELFPROOF, RC_FOLLOWUP, RC_WINDOW, RC_LOCKED = 0, 1, 2, 3, 4, 5, 6
 RC_DEGENERATE, RC_MASS_DEPRECATE = 7, 8
 WINDOW_LEAD_MIN = 20
-CONFIRM_LEAD_MIN = 25          # a confirming backtest takes ~9–16 min
-EXIT_COUNT_KEYS = ("candidate", "at_edge", "applied", "unjudged", "keep_baseline",
+EXIT_SEARCH_LEAD_MIN = 30      # exit search: before each search (confirm leads live in exit_search)
+EXIT_COUNT_KEYS = ("candidate", "at_edge", "applied", "unjudged", "regressed", "keep_baseline",
                    "insufficient", "unsupported",
                    "ineligible", "errors")
 KEPT_LABEL = "error (kept previous verdict)"
@@ -279,6 +292,20 @@ def in_compute_window(now: datetime, lead_minutes: int = 0) -> bool:
         return False
     hm = now.hour * 60 + now.minute
     return 19 * 60 + 45 - int(lead_minutes) <= hm < 21 * 60 + 30
+
+
+def in_options_refresh_window(now: datetime, lead_minutes: int = 0) -> bool:
+    """Weekdays 10:45–11:45Z (the 11:05Z options-aggregates refresh, OOM-prone
+    with a co-tenant); lead_minutes starts it earlier. Exit-search modes only."""
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return 10 * 60 + 45 - int(lead_minutes) <= hm < 11 * 60 + 45
+
+
+def in_exit_search_window(now: datetime, lead_minutes: int = 0) -> bool:
+    return (in_compute_window(now, lead_minutes)
+            or in_options_refresh_window(now, lead_minutes))
 
 
 def acquire_lock(path: Path = None):
@@ -598,6 +625,13 @@ def _window_hit(args, lead: int = 0) -> bool:
     return not args.force_window and in_compute_window(_now_utc(), lead_minutes=lead)
 
 
+def _exit_window_hit(args, lead: int = 0) -> bool:
+    return not args.force_window and in_exit_search_window(_now_utc(), lead_minutes=lead)
+
+
+EXIT_WINDOWS = "weekday 19:45–21:30Z compute / 10:45–11:45Z options-refresh windows"
+
+
 # ── modes ───────────────────────────────────────────────────────────────────
 def run_all(args) -> int:
     t0 = time.monotonic()
@@ -900,13 +934,16 @@ def _judge_new_run(conn, res: dict, *, args, cfg: dict, gate_mode: str) -> None:
     """Verdict of the run an applied search committed, through the
     single-strategy path. A failure (raise, or a compute error result) after
     the commit leaves the change applied but unjudged: decision
-    `applied_unjudged`."""
+    `applied_unjudged`. A verdict that is computed but not `pass` leaves it
+    applied (no auto-revert) as `applied_verdict_regressed`."""
     try:
         v = single_verdicts(conn, [res["strategy_id"]], args=args, cfg=cfg, gate_mode=gate_mode)
         r0 = (v["results"] or [{}])[0]
         if r0.get("compute_error") or v["critical"] is None:
             raise RuntimeError(r0.get("compute_error") or "no usable critical p")
         res["new_run_verdict"] = r0.get("verdict")
+        if res["new_run_verdict"] != "pass":
+            res["decision"] = "applied_verdict_regressed"
     except Exception as e:  # noqa: BLE001
         try:
             conn.rollback()
@@ -923,10 +960,9 @@ def run_exit_search(args) -> int:
     the search only; --dry-run writes nothing at all."""
     t0 = time.monotonic()
     counts = {k: 0 for k in EXIT_COUNT_KEYS}
-    apply_ok = not args.dry_run and not args.no_apply
-    if _window_hit(args, WINDOW_LEAD_MIN):
-        _log("refusing to start inside the weekday 19:45–21:30Z compute window "
-             f"({WINDOW_LEAD_MIN}-min lead; use --force-window to override)")
+    if _exit_window_hit(args, EXIT_SEARCH_LEAD_MIN):
+        _log(f"refusing to start inside the {EXIT_WINDOWS} "
+             f"({EXIT_SEARCH_LEAD_MIN}-min lead; use --force-window to override)")
         print(exit_summary_line(counts, 0, time.monotonic() - t0), flush=True)
         return RC_WINDOW
     lock = acquire_lock()
@@ -934,7 +970,7 @@ def run_exit_search(args) -> int:
         _log(f"another MC validation holds {LOCK_PATH}; refusing (rc={RC_LOCKED})")
         return RC_LOCKED
     conn = _connect()
-    rc, done, lines = RC_OK, 0, []
+    rc, done, lines, hit_lead = RC_OK, 0, [], []
     try:
         cfg = verdict.load_cfg(conn)
         gate_mode = resolve_gate_mode(conn, args)
@@ -962,9 +998,9 @@ def run_exit_search(args) -> int:
             if args.limit is not None and searched >= int(args.limit):
                 _log(f"--limit {args.limit} reached; remaining strategies not searched")
                 break
-            lead = CONFIRM_LEAD_MIN if apply_ok else WINDOW_LEAD_MIN
-            if _window_hit(args, lead):
-                _log(f"compute window ({lead}-min lead) reached before {sid}: stopping")
+            if _exit_window_hit(args, EXIT_SEARCH_LEAD_MIN):
+                _log(f"{EXIT_WINDOWS} ({EXIT_SEARCH_LEAD_MIN}-min lead) reached before "
+                     f"{sid}: stopping")
                 rc = RC_WINDOW
                 break
             ts = time.monotonic()
@@ -983,12 +1019,19 @@ def run_exit_search(args) -> int:
                             res.update(decision="confirm_rejected", apply_reason="no_critical_p",
                                        superseded=True, applied=False)
                         else:
+                            def _confirm_hit(lead):
+                                hit = _exit_window_hit(args, lead)
+                                if hit:
+                                    hit_lead.append(lead)
+                                return hit
                             res = exit_search.confirm_and_apply(
-                                conn, res, dry_run=False,
-                                window_hit=lambda lead: _window_hit(args, lead))
+                                conn, res, dry_run=False, window_hit=_confirm_hit)
                             if res.get("apply_reason") == "window":
                                 res["superseded"] = True
                                 rc = RC_WINDOW
+                            elif (res.get("decision") == "error"
+                                  or res.get("apply_reason") == "coupling_gate_off"):
+                                res["superseded"] = True   # never blocks the backlog
                 elif dec == "candidate_at_edge":
                     counts["at_edge"] += 1
                 dec = res.get("decision")
@@ -999,6 +1042,8 @@ def run_exit_search(args) -> int:
                     counts["applied"] += 1
                 elif dec == "applied_unjudged":
                     counts["unjudged"] += 1
+                elif dec == "applied_verdict_regressed":
+                    counts["regressed"] += 1
                 elif dec == "error":
                     counts["errors"] += 1
                 elif dec in counts and dec not in ("candidate",):
@@ -1016,8 +1061,11 @@ def run_exit_search(args) -> int:
                 err = {"strategy_id": sid, "decision": "error", "reasons": [msg]}
                 if res:          # keep what is known (an apply may already be committed)
                     err.update({k: res.get(k) for k in ("base_run_id", "new_run_id", "applied",
-                                                         "candidate", "regimes", "composed")})
+                                                         "candidate", "regimes", "composed",
+                                                         "superseded")})
                     err["reasons"] = list(res.get("reasons") or []) + [msg]
+                if not err.get("applied"):
+                    err["superseded"] = True      # a non-applied error never blocks the backlog
                 res = err
                 if not args.dry_run:
                     try:
@@ -1034,15 +1082,20 @@ def run_exit_search(args) -> int:
             print(ln + f" [{time.monotonic() - ts:.1f}s]", flush=True)
             gc.collect()
             if rc == RC_WINDOW:
-                _log(f"compute window ({CONFIRM_LEAD_MIN}-min lead) reached at the confirming "
+                lead_s = f"{hit_lead[-1]}-min lead" if hit_lead else "lead unknown"
+                _log(f"{EXIT_WINDOWS} ({lead_s}) reached at the confirming "
                      f"backtest of {sid}: stopping (row recorded superseded)")
                 break
         line = exit_summary_line(counts, done, time.monotonic() - t0)
         print(line, flush=True)
         if not args.dry_run and done:
             unjudged = [l.split(":", 1)[0] for l in lines if "decision=applied_unjudged" in l]
+            regressed = [l.split(":", 1)[0] for l in lines
+                         if "decision=applied_verdict_regressed" in l]
             head = ([f"UNJUDGED (applied, new run has no verdict): {', '.join(unjudged)}"]
                     if unjudged else [])
+            head += ([f"REGRESSED (applied, new run's MC verdict is not pass): "
+                      f"{', '.join(regressed)}"] if regressed else [])
             applied = [l for l in lines if "decision=applied" in l]
             others = [l for l in lines if "decision=applied" not in l]
             _post_digest("[MC exit] " + line, head + applied + others)
@@ -1083,7 +1136,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--strategy", action="append", metavar="SID")
     mode.add_argument("--resurrect", metavar="SID")
     mode.add_argument("--exit-search", action="append", metavar="SID",
-                      help="Stage 2 exit search for SID (repeatable)")
+                      help="Stage 2 exit search for SID (repeatable); always re-searches, even "
+                           "when a live exit row exists for its run, and may apply")
     mode.add_argument("--exit-search-backlog", action="store_true",
                       help="exit search every eligible strategy whose current primary run "
                            "has no live exit-search row")
@@ -1102,7 +1156,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-mass-deprecate", action="store_true",
                     help="apply even when planned deprecations exceed mc_max_deprecate_share")
     ap.add_argument("--no-apply", action="store_true",
-                    help="exit search: search and record only (no confirming backtest)")
+                    help="exit search: search and record only (no confirming backtest); a "
+                         "recorded candidate is applied only by an explicit --exit-search SID")
     ap.add_argument("--gate-mode", choices=("cells_only", "full"), default=None,
                     help="override pipeline_config.mc_gate_mode for this run "
                          "(default cells_only: failing cells off, no deprecation)")

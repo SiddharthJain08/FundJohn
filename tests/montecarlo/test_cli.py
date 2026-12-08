@@ -1002,7 +1002,7 @@ def test_resume_across_gate_modes_reuses_checkpoint(env, tmp_path):
 # ── Stage 2: --exit-search / --exit-search-backlog ─────────────────────────
 EXIT_RE = re.compile(
     r"^mc_exit_search: strategies=\d+ candidate=\d+ at_edge=\d+ applied=\d+ unjudged=\d+ "
-    r"keep_baseline=\d+ "
+    r"regressed=\d+ keep_baseline=\d+ "
     r"insufficient=\d+ unsupported=\d+ ineligible=\d+ errors=\d+ elapsed_s=\d+\.\d$", re.M)
 
 
@@ -1017,8 +1017,10 @@ def xenv(env, monkeypatch):
     es = cli.exit_search
     calls.update({"x_elig": [], "x_search": [], "x_confirm": [], "x_record": []})
     state.update({"x_ineligible": {}, "x_decision": {}, "x_raise": set(),
-                  "x_apply": {}, "x_searches": [], "x_record_fail": set()})
+                  "x_apply": {}, "x_searches": [], "x_record_fail": set(),
+                  "x_confirm_decision": {}})
     state["cfg"]["bh_critical_p"] = 0.01
+    state["clock"] = [datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)]   # off both windows
 
     def elig(conn, sid):
         calls["x_elig"].append(sid)
@@ -1039,8 +1041,12 @@ def xenv(env, monkeypatch):
     def confirm(conn, result, *, dry_run, runner=None, window_hit=None):
         calls["x_confirm"].append((result["strategy_id"], dry_run))
         out = dict(result, applied=False, apply_reason="dry_run" if dry_run else "confirm_not_better")
-        if not dry_run and window_hit is not None and window_hit(25):
+        if not dry_run and window_hit is not None and window_hit(60):
             out.update(decision="confirm_rejected", apply_reason="window")
+            return out
+        forced = state["x_confirm_decision"].get(result["strategy_id"])
+        if not dry_run and forced:
+            out.update(decision=forced[0], apply_reason=forced[1])
             return out
         if not dry_run and state["x_apply"].get(result["strategy_id"]):
             out.update(applied=True, decision="applied", new_run_id="new-" + result["strategy_id"],
@@ -1256,3 +1262,111 @@ def test_exit_modes_are_exclusive():
         cli.build_parser().parse_args(["--all", "--exit-search", "S_ZZA"])
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["--exit-search-backlog", "--strategy", "S_ZZA"])
+
+
+# ── final fix wave: F3 regressed, F4 windows, F9 retry semantics ───────────
+def test_exit_regressed_verdict_stays_applied(xenv, capsys, monkeypatch):
+    cli, calls, state = xenv
+    state["x_apply"] = {"S_ZZA": True}
+    monkeypatch.setattr(cli, "single_verdicts", lambda conn, sids, **k: {
+        "results": [{"strategy_id": sids[0], "verdict": "fail"}], "critical": 0.01})
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    assert calls["x_record"] == [("S_ZZA", "applied_verdict_regressed")]
+    row = calls["x_record_rows"][0]
+    assert row["applied"] is True and row["new_run_verdict"] == "fail"
+    line = _exit_line(capsys.readouterr().out)
+    assert "applied=0 unjudged=0 regressed=1" in line
+    head = calls["digest"][-1][1]
+    assert any("REGRESSED" in l and "S_ZZA" in l for l in head)
+
+
+def test_exit_pass_verdict_is_applied(xenv, capsys, monkeypatch):
+    cli, calls, state = xenv
+    state["x_apply"] = {"S_ZZA": True}
+    monkeypatch.setattr(cli, "single_verdicts", lambda conn, sids, **k: {
+        "results": [{"strategy_id": sids[0], "verdict": "pass"}], "critical": 0.01})
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    assert calls["x_record"] == [("S_ZZA", "applied")]
+    assert "applied=1 unjudged=0 regressed=0" in _exit_line(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("hh,mm,lead,hit", [
+    (10, 14, 30, False), (10, 15, 30, True), (11, 44, 0, True), (11, 45, 0, False),
+    (9, 44, 60, False), (9, 45, 60, True), (19, 15, 30, True), (19, 14, 30, False)])
+def test_exit_search_window_weekday(hh, mm, lead, hit):
+    cli = _load_cli()
+    now = datetime(2026, 12, 7, hh, mm, tzinfo=timezone.utc)          # Monday
+    assert cli.in_exit_search_window(now, lead) is hit
+
+
+def test_exit_search_window_weekend_and_stage1_unchanged():
+    cli = _load_cli()
+    sat = datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)
+    assert cli.in_exit_search_window(sat, 30) is False
+    mon = datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)
+    assert cli.in_compute_window(mon, 30) is False                    # Stage 1 ignores 10:45–11:45Z
+
+
+def test_exit_options_window_rc5(xenv):
+    cli, calls, state = xenv
+    state["clock"] = [datetime(2026, 12, 7, 10, 20, tzinfo=timezone.utc)]
+    assert cli.main(["--exit-search", "S_ZZA"]) == 5
+    assert calls["x_search"] == []
+
+
+def test_exit_confirm_lead_in_rc5_log(xenv, capsys):
+    cli, calls, state = xenv
+    state["clock"] = [datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 9, 50, tzinfo=timezone.utc)]
+    assert cli.main(["--exit-search", "S_ZZA"]) == 5
+    out = capsys.readouterr().out
+    assert "60-min lead) reached at the confirming backtest of S_ZZA" in out
+
+
+@pytest.mark.parametrize("decision,reason", [("error", "confirm_error: boom"),
+                                             ("confirm_rejected", "coupling_gate_off")])
+def test_exit_retryable_rows_recorded_superseded(xenv, decision, reason):
+    cli, calls, state = xenv
+    state["x_confirm_decision"] = {"S_ZZA": (decision, reason)}
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    row = calls["x_record_rows"][0]
+    assert row["decision"] == decision and row["superseded"] is True
+
+
+def test_exit_confirm_rejected_row_stays_live(xenv):
+    cli, calls, state = xenv
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    row = calls["x_record_rows"][0]
+    assert row["decision"] == "confirm_rejected" and not row.get("superseded")
+
+
+def test_exit_non_applied_error_row_superseded(xenv):
+    cli, calls, state = xenv
+    state["x_raise"] = {"S_ZZA"}
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    row = calls["x_record_rows"][0]
+    assert row["decision"] == "error" and row["superseded"] is True
+
+
+def test_exit_applied_error_row_stays_live(xenv):
+    cli, calls, state = xenv
+    state["x_apply"] = {"S_ZZA": True}
+    state["x_record_fail"] = {"S_ZZA"}
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    row = calls["x_record_rows"][0]
+    assert row["decision"] == "error" and row["applied"] is True and not row.get("superseded")
+
+
+def test_explicit_exit_search_re_searches_despite_live_row(xenv, capsys):
+    """A --no-apply candidate row is live for the run (the backlog skips it);
+    an explicit --exit-search SID still searches and may apply."""
+    cli, calls, state = xenv
+    state["x_searches"] = [("S_ZZA", "ra", None)]
+    assert cli.exit_backlog(state["rows"], state["x_searches"]) == ["S_ZZB"]
+    state["x_apply"] = {"S_ZZA": True}
+    assert cli.main(["--exit-search", "S_ZZA"]) == 0
+    assert calls["x_search"] == ["S_ZZA"] and calls["x_confirm"] == [("S_ZZA", False)]
+    assert calls["x_record"][0][1] in ("applied", "applied_verdict_regressed",
+                                       "applied_unjudged")
+    assert calls["x_record_rows"][0]["applied"] is True

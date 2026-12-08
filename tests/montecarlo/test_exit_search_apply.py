@@ -98,7 +98,9 @@ def apply_env(monkeypatch):
             raise st["runner_raises"]
         c = FakeConn(results=st.get("cconn_results"))
         st["cconns"].append(c)
-        return c, f"run-{len(st['runner'])}", dict(st["metrics"])
+        seq = st.get("metrics_seq")
+        m = seq[len(st["runner"]) - 1] if seq else st["metrics"]
+        return c, f"run-{len(st['runner'])}", dict(m)
     st["runner_fn"] = runner
     return st
 
@@ -286,7 +288,7 @@ def test_window_before_first_run_refuses(apply_env):
     leads = []
     res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"],
                                window_hit=lambda lead: leads.append(lead) or True)
-    assert leads == [25] and st["runner"] == [] and st["set_params"] == []
+    assert leads == [60] and st["runner"] == [] and st["set_params"] == []
     assert res["decision"] == "confirm_rejected" and res["apply_reason"] == "window"
 
 
@@ -301,7 +303,7 @@ def test_chosen_tier_window_leads_and_second_run_hit(apply_env):
         return len(leads) == 2            # free at the first check, hit before the canonical run
     res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"],
                                window_hit=hit)
-    assert leads == [45, 25]
+    assert leads == [80, 45]
     assert len(st["runner"]) == 1 and st["set_params"] == [] and st["panel"] == []
     probe = st["cconns"][0]
     assert probe.commits == 0 and probe.rollbacks >= 1 and probe.closed
@@ -314,7 +316,7 @@ def test_window_free_applies(apply_env):
     leads = []
     res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"],
                                window_hit=lambda lead: leads.append(lead) or False)
-    assert res["applied"] is True and leads == [25]
+    assert res["applied"] is True and leads == [60]
 
 
 # C1 — edge candidates are never confirmed
@@ -444,6 +446,7 @@ def test_search_strategy_filters_to_eligible_cells(monkeypatch):
     assert seen["seed"] == zlib.crc32(b"11111111-1111-1111-1111-111111111111:exit_search")
     assert out["regimes"] == ["LOW_VOL", "CRISIS"] and out["strategy_id"] == "S_ZZX"
     assert out["base_run_id"] == ss.run_id and out["gap_fill"] == "open"
+    assert out["median_distances"] == {}          # fixture trades carry no levels
 
 
 def test_search_strategy_ends_read_txn_before_replay(monkeypatch):
@@ -494,3 +497,97 @@ def test_cell_eligibility_missing_row_is_not_eligible():
     cells = es._cell_eligibility(conn, "S_ZZX")
     assert cells == {"LOW_VOL": True, "HIGH_VOL": False}
     assert es.eligible_cells(cells) == ["LOW_VOL"]
+
+
+# F2 — confirm must show a real effect
+@pytest.mark.parametrize("cs,ok", [(0.58, False), (0.5999, False), (0.62, True), (0.9, True)])
+def test_confirm_min_delta(apply_env, cs, ok):
+    st = apply_env
+    st["metrics"] = {"sharpe": cs, "total_trades": 400}
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"])
+    assert es.CONFIRM_MIN_DELTA == 0.10
+    assert res["applied"] is ok
+    if not ok:
+        assert res["apply_reason"] == "confirm_not_better" and st["set_params"] == []
+
+
+def test_chosen_tier_full_run_worse_refuses(apply_env):
+    st = apply_env
+    st["resolver"] = ("RESOLVER", "tier_liquid")
+    st["chosen_base"] = 0.7
+    st["stored"] = {"sharpe": 0.5}
+    st["metrics_seq"] = [{"sharpe": 0.9, "total_trades": 400},
+                         {"sharpe": 0.45, "total_trades": 900}]
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"])
+    assert len(st["runner"]) == 2
+    assert res["applied"] is False and res["decision"] == "confirm_rejected"
+    assert res["apply_reason"] == "full_run_worse"
+    assert st["set_params"] == [] and st["panel"] == [] and st["reassign"] == []
+    probe, full = st["cconns"]
+    assert full.commits == 0 and full.rollbacks >= 1 and full.closed
+
+
+def test_chosen_tier_full_run_at_least_base_applies(apply_env):
+    st = apply_env
+    st["resolver"] = ("RESOLVER", "tier_liquid")
+    st["chosen_base"] = 0.7
+    st["stored"] = {"sharpe": 0.5}
+    st["metrics_seq"] = [{"sharpe": 0.9, "total_trades": 400},
+                         {"sharpe": 0.5, "total_trades": 900}]
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"])
+    assert res["applied"] is True and res["confirm_full_baseline"] == 0.5
+
+
+def test_chosen_tier_without_full_baseline_refuses(apply_env):
+    st = apply_env
+    st["resolver"] = ("RESOLVER", "tier_liquid")
+    st["chosen_base"] = 0.7
+    st["stored"] = {}
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"])
+    assert st["runner"] == [] and res["apply_reason"] == "no_full_baseline"
+
+
+# F8 — live bracket bounds, checked before any compute
+@pytest.mark.parametrize("dist,stop,target,bad", [
+    ({"stop": 0.04, "target": 0.08}, 2.0, 1.5, False),
+    ({"stop": 0.04, "target": 0.08}, 0.2, 1.5, True),       # stop 0.8 % < 1 %
+    ({"stop": 0.30, "target": 0.08}, 2.0, 1.5, True),       # stop 60 % > 50 %
+    ({"stop": 0.04, "target": 0.20}, 2.0, 3.0, True),       # target 60 %
+    ({"stop": 0.04, "target": None}, 2.0, 40.0, False)])    # absent leg not checked
+def test_live_bounds_refuse_before_compute(apply_env, dist, stop, target, bad):
+    st = apply_env
+    r = cand_result(stop=stop, target=target)
+    r["median_distances"] = {"LOW_VOL": dist, "HIGH_VOL": {"stop": 0.9, "target": 0.9}}
+    res = es.confirm_and_apply(FakeConn(), r, dry_run=False, runner=st["runner_fn"])
+    if bad:
+        assert st["runner"] == [] and st["set_params"] == []
+        assert res["decision"] == "confirm_rejected"
+        assert res["apply_reason"] == "distance_out_of_live_bounds"
+        assert any(x.startswith("live_bounds LOW_VOL") for x in res["reasons"])
+    else:
+        assert res["apply_reason"] != "distance_out_of_live_bounds"
+
+
+def test_live_bounds_refuse_in_dry_run_too(apply_env):
+    st = apply_env
+    r = cand_result(stop=0.2)
+    r["median_distances"] = {"LOW_VOL": {"stop": 0.04, "target": 0.08}}
+    res = es.confirm_and_apply(FakeConn(), r, dry_run=True, runner=st["runner_fn"])
+    assert res["apply_reason"] == "distance_out_of_live_bounds" and st["runner"] == []
+
+
+def test_median_distances_from_stored_levels():
+    trades = [
+        {"entry_regime": "LOW_VOL", "entry_price": 100.0, "signal_stop": 96.0,
+         "signal_target": 110.0},
+        {"entry_regime": "LOW_VOL", "entry_price": 100.0, "signal_stop": 98.0,
+         "signal_target": None},
+        {"entry_regime": "LOW_VOL", "entry_price": 50.0, "signal_stop": 52.0,     # short
+         "signal_target": 45.0},
+        {"entry_regime": "LOW_VOL", "entry_price": 100.0, "signal_stop": 1.0,
+         "exit_reason": "strategy_exit:x"},                                       # hook: ignored
+        {"entry_regime": "CRISIS", "entry_price": None, "signal_stop": 90.0}]
+    md = es.median_distances(trades)
+    assert md["LOW_VOL"]["stop"] == pytest.approx(0.04)
+    assert md["LOW_VOL"]["target"] == pytest.approx(0.10)
+    assert "CRISIS" not in md

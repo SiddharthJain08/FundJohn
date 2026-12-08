@@ -184,6 +184,9 @@ STOP_SCALE_BOUNDS = (0.25, 4.0)
 TARGET_SCALE_BOUNDS = (0.25, 6.0)
 CELL_REGIMES = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")
 HOOK_UNSUPPORTED_FRAC = 0.01
+CONFIRM_MIN_DELTA = 0.10           # confirm Sharpe − baseline must show a real effect
+CONFIRM_MIN_TRADES = 30
+LIVE_DISTANCE_BOUNDS = (0.01, 0.50)   # live executor floors bracket distances at 1 %, caps at 50 %
 _OVERRIDE_KEYS = ("stop_pct", "target_pct", "stop_scale", "target_scale")
 
 
@@ -236,6 +239,47 @@ def _empty(strategy_id, base_run_id, regimes, decision, reason) -> dict:
             "p_improve": None, "dsr": None, "kernel_match": None, "grid": []}
 
 
+def median_distances(trades: list) -> dict:
+    """{regime: {'stop': median |stop/entry − 1|, 'target': …}} from the
+    stored levels of the non-hook trades (None where a leg is absent)."""
+    by: dict = {}
+    for t in _non_hook(trades):
+        e = t.get("entry_price")
+        try:
+            e = float(e)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(e) or e <= 0:
+            continue
+        d = by.setdefault(str(t.get("entry_regime")), {"stop": [], "target": []})
+        for leg, key in (("stop", "signal_stop"), ("target", "signal_target")):
+            v = t.get(key)
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(v) and v > 0:
+                d[leg].append(abs(v / e - 1.0))
+    return {rg: {leg: (float(np.median(v)) if v else None) for leg, v in d.items()}
+            for rg, d in by.items()}
+
+
+def live_bounds_violations(distances: dict, candidate: dict, regimes) -> list:
+    """Searched regimes whose median stored distance × candidate scale falls
+    outside LIVE_DISTANCE_BOUNDS (a leg without stored levels is not checked)."""
+    lo, hi = LIVE_DISTANCE_BOUNDS
+    bad = []
+    for rg in regimes:
+        md = (distances or {}).get(rg) or {}
+        for leg, key in (("stop", "stop_scale"), ("target", "target_scale")):
+            if md.get(leg) is None:
+                continue
+            x = float(md[leg]) * float(candidate[key])
+            if not (lo <= x <= hi):
+                bad.append(f"{rg} {leg} {x:.4f}")
+    return bad
+
+
 def search_strategy(conn, strategy_id: str, *, cfg: dict) -> dict:
     """Load the primary run as Stage 1 does (judged trade set, engine bars
     trimmed to the run window), keep trades entered in currently eligible
@@ -278,6 +322,7 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict) -> dict:
         if hook_frac > HOOK_UNSUPPORTED_FRAC:
             return _out(_empty(strategy_id, run_id, regimes, "unsupported",
                                f"hook_exits frac={hook_frac:.3f}>{HOOK_UNSUPPORTED_FRAC}"))
+    distances = median_distances(trades)
     store = kernel.BarStore(verdict._trim(ss.bars, run_cfg.get("end_date")))
     _rollback(conn)        # no idle-in-transaction across the replay
     ss.bars = {}
@@ -291,6 +336,7 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict) -> dict:
     finally:
         del store, trades
         gc.collect()
+    res["median_distances"] = distances
     return _out(res)
 
 
@@ -396,13 +442,17 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None,
                       window_hit=None) -> dict:
     """Candidate only: one deferred-commit confirming backtest with the
     composed scales (chosen-tier strategies: a tier probe judged against the
-    chosen-tier baseline, then the full-universe canonical run), accepted iff
-    confirm Sharpe − baseline > 0 on ≥ 30 trades. Any failure rolls the run
-    back and leaves strategy_regime_params as it was.
+    chosen-tier baseline, then the full-universe canonical run, refused
+    `full_run_worse` when its total Sharpe is below the base run's stored
+    total), accepted iff confirm Sharpe − baseline ≥ CONFIRM_MIN_DELTA on
+    ≥ 30 trades. Before any compute, a candidate whose scaled median stop or
+    target distance leaves LIVE_DISTANCE_BOUNDS is refused
+    `distance_out_of_live_bounds`. Any failure rolls the run back and leaves
+    strategy_regime_params as it was.
 
     window_hit(lead_minutes) -> bool: checked before the first confirming
-    run (lead 25, chosen-tier 45 — two runs) and before the chosen-tier
-    canonical run (lead 25); a hit ⇒ nothing applied, reason `window`."""
+    run (lead 60, chosen-tier 80 — two runs) and before the chosen-tier
+    canonical run (lead 45); a hit ⇒ nothing applied, reason `window`."""
     from execution import backtest_coupled_recs as bcr
     from execution import regime_param_override as rpo
     from montecarlo import gate
@@ -429,6 +479,10 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None,
         _log(f"{sid}: not applied ({reason})")
         return out
 
+    bad = live_bounds_violations(out.get("median_distances"), cand, regimes)
+    if bad:
+        out["reasons"].extend(f"live_bounds {b}" for b in bad)
+        return _refuse("distance_out_of_live_bounds")
     if dry_run:
         out["apply_reason"] = "dry_run"
         return out
@@ -452,7 +506,10 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None,
         return _refuse("no_baseline")
     base = float(base)
     out["confirm_baseline"], out["confirm_baseline_source"] = base, src
-    if window_hit is not None and window_hit(45 if resolver is not None else 25):
+    full_base = sb.get("sharpe")
+    if resolver is not None and full_base is None:
+        return _refuse("no_full_baseline")
+    if window_hit is not None and window_hit(80 if resolver is not None else 60):
         return _refuse("window")
     _rollback(conn)        # end the read transaction before a long backtest
 
@@ -464,7 +521,7 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None,
         n = int((metrics or {}).get("total_trades") or 0)
         out["confirm_sharpe"], out["confirm_n_trades"] = cs, n
         out["confirm_end_date"] = _run_end_date(cconn, run_id)
-        if not bcr.qualifies(baseline_sharpe=base, candidate_sharpe=cs, candidate_n_trades=n):
+        if not (cs - base >= CONFIRM_MIN_DELTA and n >= CONFIRM_MIN_TRADES):
             cconn.rollback()
             _log(f"{sid}: confirm {base:.3f}->{cs:.3f} n={n} on {tier or 'full'} -> reject")
             return _refuse("confirm_not_better")
@@ -472,11 +529,17 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None,
             cconn.rollback()
             cconn.close()
             cconn = None
-            if window_hit is not None and window_hit(25):
+            if window_hit is not None and window_hit(45):
                 return _refuse("window")
             cconn, run_id, full = runner(sid, cmap)
-            out["confirm_full_sharpe"] = (full or {}).get("sharpe")
+            fs = (full or {}).get("sharpe")
+            out["confirm_full_sharpe"] = fs
+            out["confirm_full_baseline"] = float(full_base)
             out["confirm_end_date"] = _run_end_date(cconn, run_id)
+            if fs is None or float(fs) < float(full_base):
+                cconn.rollback()
+                _log(f"{sid}: full canonical {float(full_base):.3f}->{fs} -> reject")
+                return _refuse("full_run_worse")
         note = (f"mc exit search: stop x{cand['stop_scale']} target x{cand['target_scale']} "
                 f"confirm {base:.3f}->{cs:.3f} on {tier or 'full'} n={n}")
         phase = "apply_failed"
@@ -565,6 +628,9 @@ def record(conn, result: dict) -> int:
         "new_run_verdict": result.get("new_run_verdict"),
         "base_end_date": result.get("base_end_date"),
         "confirm_end_date": result.get("confirm_end_date"),
+        "confirm_full_sharpe": result.get("confirm_full_sharpe"),
+        "confirm_full_baseline": result.get("confirm_full_baseline"),
+        "median_distances": result.get("median_distances"),
     }
     reasons = list(result.get("reasons") or [])
     if result.get("apply_reason"):
