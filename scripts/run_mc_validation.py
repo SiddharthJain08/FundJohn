@@ -2,8 +2,9 @@
 """Monte Carlo validation engine, Stage 1: CLI entry point.
 
   run_mc_validation.py (--all | --strategy SID ...) [--no-gate] [--dry-run]
-                       [--skip-selfproof] [--selfproof-seeds N] [--limit N]
-                       [--resume] [--force-window]
+                       [--skip-selfproof [--gate-without-selfproof]]
+                       [--selfproof-seeds N] [--limit N] [--resume]
+                       [--force-window] [--allow-mass-deprecate]
   run_mc_validation.py --resurrect SID --actor operator:<name>
 
 --all       self-proof preflight (rc=3 when not ok, nothing gated) → every
@@ -15,26 +16,44 @@
             when the gate applied ≥ 1 action) activation_assigner --all +
             strategy_weights --rebuild (trigger=mc_verdict; rc=4 on failure)
             → digest to #botjohn-log.
+            DEGENERATE run (empty BH family or zero rejections): verdict rows
+            are kept as superseded evidence (judgeable rows `unverifiable`
+            no_critical_p), the critical p is NOT stored, nothing is gated,
+            rc=7. Mass-deprecation interlock: planned deprecations above
+            pipeline_config.mc_max_deprecate_share (default 0.50) of the
+            approved non-sleeve strategies judged pass/fail in this run ⇒
+            nothing applied, verdicts kept as superseded evidence, critical p
+            stored, rc=8 — unless --allow-mass-deprecate.
 --strategy  no self-proof; finalize_single against the stored critical p. No
-            stored critical p ⇒ nothing to judge: exits 0 before computing
-            (--dry-run still computes and prints p-values).
+            usable stored critical p (missing / non-numeric / ≤ 0) ⇒ nothing
+            to judge: exits 0 before computing (--dry-run still computes and
+            prints p-values). An id not in strategy_registry ⇒ rc=2.
 --dry-run   compute and print; writes NOTHING (no rows, no critical p, no
             checkpoint, no gate, no activation, no digest).
 --no-gate   persist verdicts + critical p, plan and print actions, apply
             nothing; digest marked gate=off. OPENCLAW_MC_GATE=0 is the same
-            for the gate.
+            for the gate. --skip-selfproof on --all implies the same unless
+            --gate-without-selfproof.
 --resume    reuse checkpointed per-strategy results (logs/mc_fleet_<date>.jsonl,
             newest file) whose run_id is still the strategy's primary run.
 --limit N   compute at most N strategies this invocation (checkpointed); when
             strategies remain, stop before finalisation (rerun with --resume).
 
+A compute error never overwrites a strategy's current verdict rows of the
+same run (reported as `error (kept previous verdict)`).
+
 Concurrency: a non-blocking flock on logs/.mc_validation.lock; --all exits
 rc=6 when it is held, --strategy exits 0 (the primary-run hook fires dozens
-of times during a fleet re-gate; no queueing). --all refuses to start
-19:45–21:30Z on weekdays (rc=5) unless --force-window.
+of times during a fleet re-gate; no queueing).
+Compute window (weekdays 19:45–21:30Z, --force-window bypasses): --all checks
+before every strategy with a 20-minute lead and stops (rc=5, --resume
+continues); it re-checks (no lead) before the gate and before the follow-ups
+(rc=5, verdicts persisted, the rest not run). --strategy (incl. the hook
+child) exits 0 without computing inside the window (20-minute lead).
 
-Exit codes: 0 ok · 1 error · 2 usage · 3 self-proof failed · 4 activation /
-weights follow-up failed · 5 compute window · 6 lock held (--all).
+Exit codes: 0 ok · 1 error · 2 usage / unknown strategy · 3 self-proof failed ·
+4 activation / weights follow-up failed · 5 compute window · 6 lock held
+(--all) · 7 degenerate fleet run · 8 mass-deprecation interlock.
 """
 from __future__ import annotations
 
@@ -66,6 +85,9 @@ FP_KEYS = ("n_null", "n_bootstrap", "max_trades", "parity_tol", "block_floor")
 TARGET_STATUSES = ("approved", "pending_approval")
 TARGET_STATES = ("candidate", "staging")
 RC_OK, RC_ERR, RC_USAGE, RC_SELFPROOF, RC_FOLLOWUP, RC_WINDOW, RC_LOCKED = 0, 1, 2, 3, 4, 5, 6
+RC_DEGENERATE, RC_MASS_DEPRECATE = 7, 8
+WINDOW_LEAD_MIN = 20
+KEPT_LABEL = "error (kept previous verdict)"
 
 _SQL_PRIMARY = """
 SELECT p.strategy_id, p.run_id, r.status,
@@ -114,6 +136,27 @@ def _primary_rows(conn) -> list:
         cur.execute(_SQL_PRIMARY)
         return [{"sid": s, "run_id": r, "status": st, "sleeve": bool(sl)}
                 for s, r, st, sl in cur.fetchall()]
+    finally:
+        cur.close()
+
+
+def _registered_ids(conn, sids: list) -> set:
+    """Ids of `sids` present in strategy_registry (any status)."""
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM strategy_registry WHERE id = ANY(%s)", (list(sids),))
+        return {r[0] for r in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def _current_verdict_run_ids(conn, sid: str) -> set:
+    """run_ids of the strategy's CURRENT verdict rows (empty = none)."""
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT DISTINCT run_id::text FROM strategy_mc_verdicts_current "
+                    "WHERE strategy_id = %s", (sid,))
+        return {r[0] for r in cur.fetchall() if r[0] is not None}
     finally:
         cur.close()
 
@@ -167,12 +210,13 @@ def _run_followups(runner=subprocess.run) -> tuple:
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
-def in_compute_window(now: datetime) -> bool:
-    """Weekdays 19:45–21:30Z (the live compute/execute window)."""
+def in_compute_window(now: datetime, lead_minutes: int = 0) -> bool:
+    """Weekdays 19:45–21:30Z (the live compute/execute window); lead_minutes
+    starts it earlier (20 ⇒ from 19:25Z)."""
     if now.weekday() >= 5:
         return False
     hm = now.hour * 60 + now.minute
-    return 19 * 60 + 45 <= hm < 21 * 60 + 30
+    return 19 * 60 + 45 - int(lead_minutes) <= hm < 21 * 60 + 30
 
 
 def acquire_lock(path: Path = None):
@@ -214,7 +258,7 @@ def error_result(sid: str, run_id, exc: BaseException, cfg: dict) -> dict:
         st["reasons"] = {"precedence": "compute_error", "error": msg}
         rows[rg] = st
     return {"strategy_id": sid, "run_id": run_id, "trade_set": None,
-            "instrument_class": None, "rows": rows,
+            "instrument_class": None, "rows": rows, "compute_error": msg,
             "config": verdict._config_blob(cfg, None)}
 
 
@@ -269,6 +313,39 @@ def compute_one(conn, sid: str, run_id, cfg: dict, bench) -> dict:
     return normalise(res), True
 
 
+def split_kept_errors(conn, results: list) -> tuple:
+    """F7: an error result is not persisted when the strategy already has
+    current verdict rows of the same run_id. -> (to_persist, kept_sids)."""
+    keep, kept = [], []
+    for r in results:
+        if r.get("compute_error") and r.get("run_id") is not None:
+            try:
+                cur_runs = _current_verdict_run_ids(conn, r["strategy_id"])
+            except Exception as e:     # can't tell ⇒ keep what is there
+                _log(f"{r['strategy_id']}: current verdict lookup failed ({e}); "
+                     f"error result not persisted")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                cur_runs = {str(r["run_id"])}
+            if str(r["run_id"]) in cur_runs:
+                r["kept_previous"] = True
+                kept.append(r["strategy_id"])
+                continue
+        keep.append(r)
+    return keep, kept
+
+
+def deprecate_share(actions: list, results: list, approved: set) -> tuple:
+    """(n_deprecate, denominator): the denominator is the approved non-sleeve
+    strategies of this run whose strategy-level verdict is pass or fail."""
+    n_dep = sum(1 for a in actions if a.get("action") == "deprecate")
+    den = sum(1 for r in results if r["strategy_id"] in approved
+              and r.get("verdict") in ("pass", "fail"))
+    return n_dep, den
+
+
 # ── output ──────────────────────────────────────────────────────────────────
 def _f(x, fmt):
     try:
@@ -297,6 +374,8 @@ def format_table(results: list, labels: dict, finalised: bool) -> str:
     for r in results:
         sid = r["strategy_id"]
         sv = r.get("verdict") if finalised else "n/a (no critical p)"
+        if r.get("kept_previous"):
+            sv = KEPT_LABEL
         rid = str(r.get("run_id") or "—")[:8]
         lines.append(f"{sid} [{labels.get(sid, '?')}] run={rid} verdict={sv}")
         for rg in REGIMES:
@@ -322,7 +401,8 @@ def format_actions(actions: list) -> str:
     return "\n".join(out)
 
 
-def summary_line(results: list, *, counts: dict, gate_on: bool, critical, elapsed: float) -> str:
+def summary_line(results: list, *, counts: dict, gate_on: bool, critical, elapsed: float,
+                 stale: int = 0, kept: int = 0) -> str:
     n = {v: 0 for v in verdict.VERDICTS}
     for r in results:
         if r.get("verdict") in n:
@@ -331,7 +411,9 @@ def summary_line(results: list, *, counts: dict, gate_on: bool, critical, elapse
     return (f"mc_validation: strategies={len(results)} pass={n['pass']} fail={n['fail']} "
             f"insufficient={n['insufficient']} unverifiable={n['unverifiable']} "
             f"unsupported={n['unsupported']} cells_off={int(counts.get('cell_off', 0))} "
-            f"deprecated={int(counts.get('deprecate', 0))} gate={'on' if gate_on else 'off'} "
+            f"deprecated={int(counts.get('deprecate', 0))} "
+            f"manifest_errors={len(counts.get('manifest_errors') or [])} "
+            f"stale={int(stale)} errors_kept={int(kept)} gate={'on' if gate_on else 'off'} "
             f"critical_p={cp} elapsed_s={elapsed:.1f}")
 
 
@@ -350,10 +432,16 @@ def _capped(names: list, cap: int) -> str:
     return ", ".join(names[:cap]) + (f" … +{len(names) - cap} more" if len(names) > cap else "")
 
 
-def _digest_lines(results, actions, sp_lines, extra) -> list:
+def _digest_lines(results, actions, sp_lines, extra, counts=None) -> list:
     """Most important first: the Discord helper clips the post at 1900 chars,
-    so follow-up failures and deprecations lead; long name lists are capped."""
-    lines = list(extra)
+    so manifest errors, follow-up failures and deprecations lead; long name
+    lists are capped."""
+    counts = counts or {}
+    lines = [f"MANIFEST ERROR {e['strategy_id']}: {e['error']}"
+             for e in counts.get("manifest_errors") or []]
+    lines += [f"AUDIT ERROR {e['strategy_id']}: {e['error']}"
+              for e in counts.get("audit_errors") or []]
+    lines += list(extra)
     deps = [a["strategy_id"] for a in actions if a.get("action") == "deprecate"]
     offs = [f"{a['strategy_id']} {a.get('regime')}" for a in actions if a.get("action") == "cell_off"]
     if actions:
@@ -377,21 +465,35 @@ def _digest_lines(results, actions, sp_lines, extra) -> list:
 
 
 # ── gate + follow-ups (shared by both modes) ────────────────────────────────
-def gate_step(conn, results: list, *, dry_run: bool, no_gate: bool) -> tuple:
-    actions = gate.plan_actions(conn, results)
+def gate_step(conn, results: list, *, dry_run: bool, no_gate: bool,
+              stale: list = None, actions: list = None) -> tuple:
+    if actions is None:
+        actions = gate.plan_actions(conn, results, stale=stale)
     print(format_actions(actions), flush=True)
     really = not dry_run and not no_gate and gate.gate_enabled()
     counts = gate.apply_actions(conn, actions, dry_run=not really)
+    for e in counts.get("manifest_errors") or []:
+        print(f"MANIFEST ERROR {e['strategy_id']}: {e['error']}", flush=True)
+    for e in counts.get("audit_errors") or []:
+        print(f"AUDIT ERROR {e['strategy_id']}: {e['error']}", flush=True)
     return actions, counts, really
+
+
+def _applied(counts: dict) -> int:
+    return int(counts.get("cell_off", 0)) + int(counts.get("deprecate", 0))
+
+
+def _window_hit(args, lead: int = 0) -> bool:
+    return not args.force_window and in_compute_window(_now_utc(), lead_minutes=lead)
 
 
 # ── modes ───────────────────────────────────────────────────────────────────
 def run_all(args) -> int:
     t0 = time.monotonic()
     now = _now_utc()
-    if in_compute_window(now) and not args.force_window:
+    if _window_hit(args, WINDOW_LEAD_MIN):
         _log("refusing to start inside the weekday 19:45–21:30Z compute window "
-             "(use --force-window to override)")
+             f"({WINDOW_LEAD_MIN}-min lead; use --force-window to override)")
         return RC_WINDOW
     lock = acquire_lock()
     if lock is None:
@@ -416,6 +518,12 @@ def run_all(args) -> int:
                 return RC_SELFPROOF
         else:
             print(sp_lines[0], flush=True)
+        no_gate = bool(args.no_gate)
+        gate_note = []
+        if args.skip_selfproof and not args.gate_without_selfproof:
+            no_gate = True
+            gate_note = ["gate=off (selfproof skipped)"]
+            _log("--skip-selfproof without --gate-without-selfproof: gate OFF")
 
         rows = _primary_rows(conn)
         targets = select_targets(rows, _manifest_states())
@@ -440,6 +548,11 @@ def run_all(args) -> int:
                 _log(f"--limit {args.limit} reached: {left} strategies not computed; "
                      f"no finalisation — rerun with --resume")
                 return RC_OK
+            if _window_hit(args, WINDOW_LEAD_MIN):
+                _log(f"compute window ({WINDOW_LEAD_MIN}-min lead) reached before {sid}: "
+                     f"stopping cleanly; {len(targets) - i} strategies not computed, "
+                     f"results so far are in {ck} — rerun with --resume to continue")
+                return RC_WINDOW
             ts = time.monotonic()
             res, ok = compute_one(conn, sid, t["run_id"], cfg, bench)
             if ok and not args.dry_run:
@@ -450,29 +563,90 @@ def run_all(args) -> int:
             del res
             gc.collect()
 
+        fam_n = verdict.bh_family_size(results, approved_ids=approved)
         critical = verdict.finalize_fleet(results, approved_ids=approved, cfg=cfg)
-        if not args.dry_run:
-            verdict.persist(conn, results, dry_run=False)
-            _store_critical_p(conn, critical)
+        to_persist, kept = split_kept_errors(conn, results) if not args.dry_run else (results, [])
         print(format_table(results, labels, finalised=True), flush=True)
+
+        def _finish(rc, counts, really, actions, extra, stale_n, crit_shown, tag="[MC] "):
+            line = summary_line(results, counts=counts, gate_on=really, critical=crit_shown,
+                                elapsed=time.monotonic() - t0, stale=stale_n, kept=len(kept))
+            print(line, flush=True)
+            if not args.dry_run:
+                _post_digest(tag + line, _digest_lines(results, actions, sp_lines,
+                                                       extra, counts))
+            return rc
+
+        # F1 — degenerate fleet run: nothing stored as current, nothing gated
+        if not verdict.usable_critical_p(critical):
+            msg = f"DEGENERATE: no rejections in a family of {fam_n}"
+            _log(msg + " — critical p NOT stored, verdicts kept as superseded "
+                 "evidence, gate NOT applied, no follow-ups")
+            if not args.dry_run:
+                verdict.persist(conn, to_persist, dry_run=False, superseded=True)
+            print(msg, flush=True)
+            return _finish(RC_DEGENERATE, {}, False, [], [msg] + gate_note, 0, critical,
+                           tag="[MC] DEGENERATE — ")
+
+        # F1 — mass-deprecation interlock (planned on the un-persisted results)
+        stale: list = []
+        planned = gate.plan_actions(conn, results, stale=stale)
+        n_dep, den = deprecate_share(planned, results, approved)
+        share_max = float(cfg.get("max_deprecate_share", 0.50))
+        if (n_dep and n_dep > share_max * den and not args.allow_mass_deprecate
+                and not no_gate and gate.gate_enabled()):
+            deps = [a["strategy_id"] for a in planned if a.get("action") == "deprecate"]
+            msg = (f"MASS-DEPRECATION INTERLOCK: {n_dep} planned deprecations > "
+                   f"{share_max:.2f} of {den} judged approved strategies — NOTHING applied "
+                   f"(rerun with --allow-mass-deprecate to apply)")
+            _log(msg)
+            print(format_actions(planned), flush=True)
+            if not args.dry_run:
+                verdict.persist(conn, to_persist, dry_run=False, superseded=True)
+                _store_critical_p(conn, critical)
+            extra = [msg, "planned deprecations: " + ", ".join(deps)] + gate_note
+            for ln in extra[1:]:
+                print(ln, flush=True)
+            return _finish(RC_MASS_DEPRECATE, {}, False, [], extra, len(stale), critical,
+                           tag="[MC] INTERLOCK — ")
+
+        if not args.dry_run:
+            verdict.persist(conn, to_persist, dry_run=False)
+            _store_critical_p(conn, critical)
+
+        # F2 — re-check the window before the gate
+        if _window_hit(args):
+            msg = ("compute window reached before the gate: verdicts + critical p persisted, "
+                   "gate and follow-ups NOT run — rerun with --resume to apply the gate")
+            _log(msg)
+            print(format_actions(planned), flush=True)
+            extra = [msg, f"planned (NOT applied): {len(planned)} actions"] + gate_note
+            return _finish(RC_WINDOW, {}, False, [], extra, len(stale), critical)
+
+        stale = []
         actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
-                                            no_gate=args.no_gate)
-        rc, extra = RC_OK, []
-        if really and (counts.get("cell_off", 0) + counts.get("deprecate", 0)) > 0:
-            rc_a, rc_w = _run_followups()
-            extra.append(f"activation_assigner rc={rc_a} strategy_weights rc="
-                         f"{'skipped' if rc_w is None else rc_w}")
-            if rc_a != 0 or (rc_w or 0) != 0:
-                extra.append("FOLLOW-UP FAILED — eligibility/weights may be stale")
-                rc = RC_FOLLOWUP
+                                            no_gate=no_gate, stale=stale)
+        rc, extra = RC_OK, list(gate_note)
+        if stale:
+            extra.append(f"stale={len(stale)}: " + _capped(stale, 10))
+        if really and _applied(counts) > 0:
+            if _window_hit(args):
+                msg = ("compute window reached before the follow-ups: gate applied, "
+                       "activation_assigner + strategy_weights NOT run — the daily cycle's "
+                       "activation and weights steps pick the changes up")
+                _log(msg)
+                extra.append(msg)
+                rc = RC_WINDOW
+            else:
+                rc_a, rc_w = _run_followups()
+                extra.append(f"activation_assigner rc={rc_a} strategy_weights rc="
+                             f"{'skipped' if rc_w is None else rc_w}")
+                if rc_a != 0 or (rc_w or 0) != 0:
+                    extra.append("FOLLOW-UP FAILED — eligibility/weights may be stale")
+                    rc = RC_FOLLOWUP
             for ln in extra:
                 print(ln, flush=True)
-        line = summary_line(results, counts=counts, gate_on=really, critical=critical,
-                            elapsed=time.monotonic() - t0)
-        print(line, flush=True)
-        if not args.dry_run:
-            _post_digest("[MC] " + line, _digest_lines(results, actions, sp_lines, extra))
-        return rc
+        return _finish(rc, counts, really, actions, extra, len(stale), critical)
     finally:
         try:
             conn.close()
@@ -483,17 +657,28 @@ def run_all(args) -> int:
 
 def run_strategies(args) -> int:
     t0 = time.monotonic()
+    if _window_hit(args, WINDOW_LEAD_MIN):
+        _log(f"inside the weekday 19:45–21:30Z compute window ({WINDOW_LEAD_MIN}-min lead): "
+             f"not computing {', '.join(args.strategy)}; exiting 0")
+        return RC_OK
     lock = acquire_lock()
     if lock is None:
         _log(f"another MC validation holds {LOCK_PATH}; exiting 0 (no queueing)")
         return RC_OK
     conn = _connect()
     try:
+        sids = list(dict.fromkeys(args.strategy))
+        known = _registered_ids(conn, sids)
+        unknown = [s for s in sids if s not in known]
+        if unknown:
+            _log(f"not in strategy_registry: {', '.join(unknown)} — nothing computed (rc=2)")
+            return RC_USAGE
         cfg = verdict.load_cfg(conn)
         critical = cfg.get("bh_critical_p")
-        if critical is None and not args.dry_run:
-            _log(f"no stored {CRITICAL_KEY} (no fleet run yet) — refusing to judge/gate "
-                 f"single strategies; run --all first")
+        usable = verdict.usable_critical_p(critical)
+        if not usable and not args.dry_run:
+            _log(f"no usable stored {CRITICAL_KEY} ({critical!r}: missing / non-numeric / <= 0) "
+                 f"— refusing to judge/gate single strategies; run --all first")
             print(summary_line([], counts={}, gate_on=False, critical=None,
                                elapsed=time.monotonic() - t0), flush=True)
             return RC_OK
@@ -502,27 +687,30 @@ def run_strategies(args) -> int:
                   for sid, r in rows.items()}
         bench = verdict.make_bench_series_for(conn)
         results = []
-        for sid in dict.fromkeys(args.strategy):
+        for sid in sids:
             res, _ = compute_one(conn, sid, (rows.get(sid) or {}).get("run_id"), cfg, bench)
             results.append(res)
             gc.collect()
-        counts, really, actions = {}, False, []
-        if critical is None:
-            _log(f"no stored {CRITICAL_KEY}: printing p-values only (dry run)")
+        counts, really, actions, kept, stale = {}, False, [], [], []
+        if not usable:
+            _log(f"no usable stored {CRITICAL_KEY}: printing p-values only (dry run)")
             print(format_table(results, labels, finalised=False), flush=True)
+            critical = None
         else:
             for r in results:
                 verdict.finalize_single(r, float(critical), cfg)
             if not args.dry_run:
-                verdict.persist(conn, results, dry_run=False)
+                to_persist, kept = split_kept_errors(conn, results)
+                verdict.persist(conn, to_persist, dry_run=False)
             print(format_table(results, labels, finalised=True), flush=True)
             actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
-                                                no_gate=args.no_gate)
+                                                no_gate=args.no_gate, stale=stale)
         line = summary_line(results, counts=counts, gate_on=really, critical=critical,
-                            elapsed=time.monotonic() - t0)
+                            elapsed=time.monotonic() - t0, stale=len(stale), kept=len(kept))
         print(line, flush=True)
-        if really and (counts.get("cell_off", 0) + counts.get("deprecate", 0)) > 0:
-            _post_digest("[MC single] " + line, _digest_lines(results, actions, [], []))
+        if really and (_applied(counts) > 0 or counts.get("manifest_errors")):
+            _post_digest("[MC single] " + line,
+                         _digest_lines(results, actions, [], [], counts))
         return RC_OK
     finally:
         try:
@@ -567,6 +755,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--force-window", action="store_true")
+    ap.add_argument("--gate-without-selfproof", action="store_true",
+                    help="with --skip-selfproof: gate anyway")
+    ap.add_argument("--allow-mass-deprecate", action="store_true",
+                    help="apply even when planned deprecations exceed mc_max_deprecate_share")
     return ap
 
 

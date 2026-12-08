@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 REGIMES = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS", "ALL")
 SUMMARY_RE = re.compile(
     r"^mc_validation: strategies=\d+ pass=\d+ fail=\d+ insufficient=\d+ unverifiable=\d+ "
-    r"unsupported=\d+ cells_off=\d+ deprecated=\d+ gate=(on|off) critical_p=\S+ "
+    r"unsupported=\d+ cells_off=\d+ deprecated=\d+ manifest_errors=\d+ stale=\d+ "
+    r"errors_kept=\d+ gate=(on|off) critical_p=\S+ "
     r"elapsed_s=\d+\.\d$", re.M)
 
 
@@ -68,7 +69,8 @@ class FakeConn:
 def env(monkeypatch, tmp_path):
     cli = _load_cli()
     calls = {"compute": [], "persist": [], "store": [], "apply": [], "plan": [],
-             "followups": 0, "digest": [], "selfproof": [], "single": []}
+             "followups": 0, "digest": [], "selfproof": [], "single": [],
+             "registered": [], "current_runs": []}
     rows = [
         {"sid": "S_ZZA", "run_id": "ra", "status": "approved", "sleeve": False},
         {"sid": "S_ZZB", "run_id": "rb", "status": "approved", "sleeve": False},
@@ -78,14 +80,26 @@ def env(monkeypatch, tmp_path):
     ]
     state = {"selfproof_ok": True, "raise_for": set(), "apply_result": None,
              "followup_rc": (0, 0), "cfg": dict(verdict.DEFAULTS), "rows": rows,
-             "manifest": {"S_ZZDEP": "deprecated"}}
+             "manifest": {"S_ZZDEP": "deprecated"}, "actions": None, "stale": [],
+             "current_runs": {}, "clock": [datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)]}
 
     monkeypatch.delenv("OPENCLAW_MC_GATE", raising=False)
     monkeypatch.setattr(cli, "LOG_DIR", tmp_path)
     monkeypatch.setattr(cli, "LOCK_PATH", tmp_path / ".mc_validation.lock")
     monkeypatch.setattr(cli, "_connect", lambda: FakeConn())
-    monkeypatch.setattr(cli, "_now_utc",
-                        lambda: datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc))  # Monday
+    def now():                     # Monday 10:00Z; tests may queue a moving clock
+        return state["clock"].pop(0) if len(state["clock"]) > 1 else state["clock"][0]
+    monkeypatch.setattr(cli, "_now_utc", now)
+
+    def registered(conn, sids):
+        calls["registered"].append(list(sids))
+        return {r["sid"] for r in state["rows"] if r.get("status")}
+    monkeypatch.setattr(cli, "_registered_ids", registered)
+
+    def current_runs(conn, sid):
+        calls["current_runs"].append(sid)
+        return set(state["current_runs"].get(sid, ()))
+    monkeypatch.setattr(cli, "_current_verdict_run_ids", current_runs)
     monkeypatch.setattr(cli, "_primary_rows", lambda conn: list(state["rows"]))
     monkeypatch.setattr(cli, "_manifest_states", lambda: dict(state["manifest"]))
     monkeypatch.setattr(cli.verdict, "load_cfg", lambda conn=None: dict(state["cfg"]))
@@ -95,7 +109,8 @@ def env(monkeypatch, tmp_path):
         calls["compute"].append(sid)
         if sid in state["raise_for"]:
             raise MemoryError("boom")
-        return fake_result(sid, next(r["run_id"] for r in state["rows"] if r["sid"] == sid))
+        return fake_result(sid, next(r["run_id"] for r in state["rows"] if r["sid"] == sid),
+                           p=state.get("p", 0.0005))
     monkeypatch.setattr(cli.verdict, "compute_strategy", compute)
 
     def selfproof(*, seeds, cfg):
@@ -105,20 +120,30 @@ def env(monkeypatch, tmp_path):
                 "ok": state["selfproof_ok"],
                 "detail": {"seeds": seeds, "elapsed_s": 1.0, "fixture": {"days": 1500}}}
     monkeypatch.setattr(cli.selfproof, "run_selfproof", selfproof)
-    monkeypatch.setattr(cli.verdict, "persist",
-                        lambda conn, results, *, dry_run: calls["persist"].append(
-                            ([r["strategy_id"] for r in results], dry_run)) or [])
+    def persist(conn, results, *, dry_run, superseded=False):
+        calls["persist"].append(([r["strategy_id"] for r in results], dry_run)
+                                + ((True,) if superseded else ()))
+        return []
+    monkeypatch.setattr(cli.verdict, "persist", persist)
     monkeypatch.setattr(cli, "_store_critical_p", lambda conn, p: calls["store"].append(p))
 
-    def plan(conn, results):
+    def plan(conn, results, stale=None):
         calls["plan"].append([r["strategy_id"] for r in results])
+        if stale is not None:
+            stale.extend(state["stale"])
+        if state["actions"] is not None:
+            return [dict(a) for a in state["actions"]]
         return [{"strategy_id": "S_ZZA", "regime": "CRISIS", "action": "cell_off",
                  "verdict_id": None, "detail": {}}]
     monkeypatch.setattr(cli.gate, "plan_actions", plan)
 
     def apply(conn, actions, *, dry_run):
         calls["apply"].append(dry_run)
-        return state["apply_result"] or {"cell_off": len(actions), "deprecate": 0, "skipped": 0}
+        if state["apply_result"]:
+            return dict(state["apply_result"])
+        n = lambda k: sum(1 for a in actions if a["action"] == k)
+        return {"cell_off": n("cell_off"), "deprecate": n("deprecate"), "skipped": 0,
+                "manifest_errors": [], "audit_errors": []}
     monkeypatch.setattr(cli.gate, "apply_actions", apply)
 
     def followups(runner=None):
@@ -199,7 +224,7 @@ def test_one_strategy_raising_is_unverifiable_others_processed(env, capsys):
 
 def test_all_gating_runs_followups_and_reports(env, capsys):
     cli, calls, _ = env
-    assert cli.main(["--all", "--skip-selfproof"]) == 0
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
     assert calls["apply"] == [False] and calls["followups"] == 1
     line = _summary(capsys.readouterr().out)
     assert "gate=on" in line and "cells_off=1" in line
@@ -208,7 +233,7 @@ def test_all_gating_runs_followups_and_reports(env, capsys):
 def test_followup_failure_rc4(env, capsys):
     cli, calls, state = env
     state["followup_rc"] = (0, 1)
-    assert cli.main(["--all", "--skip-selfproof"]) == 4
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 4
     out = capsys.readouterr().out
     assert "FOLLOW-UP FAILED" in out
     assert any("strategy_weights rc=1" in l for l in calls["digest"][0][1])
@@ -217,14 +242,14 @@ def test_followup_failure_rc4(env, capsys):
 def test_no_followups_when_nothing_applied(env):
     cli, calls, state = env
     state["apply_result"] = {"cell_off": 0, "deprecate": 0, "skipped": 1}
-    assert cli.main(["--all", "--skip-selfproof"]) == 0
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
     assert calls["followups"] == 0
 
 
 def test_gate_env_off_applies_nothing(env, monkeypatch, capsys):
     cli, calls, _ = env
     monkeypatch.setenv("OPENCLAW_MC_GATE", "0")
-    assert cli.main(["--all", "--skip-selfproof"]) == 0
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
     assert calls["apply"] == [True] and calls["followups"] == 0
     assert "gate=off" in _summary(capsys.readouterr().out)
 
@@ -242,7 +267,7 @@ def test_compute_window_refuses_rc5(env, monkeypatch):
     cli, calls, _ = env
     monkeypatch.setattr(cli, "_now_utc",
                         lambda: datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc))
-    assert cli.main(["--all", "--skip-selfproof"]) == 5
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 5
     assert calls["compute"] == []
     assert cli.main(["--all", "--skip-selfproof", "--force-window", "--no-gate"]) == 0
 
@@ -532,3 +557,228 @@ def test_digest_survives_discord_clip_with_large_fleet():
     for s in deps:
         assert s in content
     assert "fail=150" in content and "cell_off=40" in content
+
+
+# ── final fix wave ──────────────────────────────────────────────────────────
+def _utc(h, m, d=7):
+    return datetime(2026, 12, d, h, m, tzinfo=timezone.utc)
+
+
+# F1 — degenerate fleet run
+def test_degenerate_fleet_run_rc7_no_store_no_gate(env, capsys):
+    cli, calls, state = env
+    state["p"] = 0.6                            # zero BH rejections
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 7
+    assert calls["store"] == [] and calls["apply"] == [] and calls["plan"] == []
+    assert calls["followups"] == 0
+    assert calls["persist"] == [(["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"], False, True)]
+    out = capsys.readouterr().out
+    assert "DEGENERATE: no rejections in a family of 10" in out
+    line = _summary(out)
+    assert "unverifiable=4" in line and "fail=0" in line
+    assert any("DEGENERATE: no rejections in a family of 10" in l for l in calls["digest"][0][1])
+
+
+def test_degenerate_empty_family_rc7(env, capsys):
+    cli, calls, state = env
+    for r in state["rows"]:
+        if r["status"] == "approved" and not r["sleeve"]:
+            r["status"] = "pending_approval"
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 7
+    assert calls["store"] == [] and calls["apply"] == []
+    assert "family of 0" in capsys.readouterr().out
+
+
+# F1 — mass-deprecation interlock
+DEP2 = [{"strategy_id": s, "regime": None, "action": "deprecate", "verdict_id": None,
+         "detail": {}} for s in ("S_ZZA", "S_ZZB")]
+
+
+def test_mass_deprecate_interlock_rc8_applies_nothing(env, capsys):
+    cli, calls, state = env
+    state["actions"] = DEP2
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 8
+    assert calls["apply"] == [] and calls["followups"] == 0
+    assert len(calls["store"]) == 1                              # critical p still stored
+    assert calls["persist"] == [(["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"], False, True)]
+    out = capsys.readouterr().out
+    assert "MASS-DEPRECATION INTERLOCK: 2 planned deprecations > 0.50 of 2" in out
+    assert "planned deprecations: S_ZZA, S_ZZB" in out
+    dl = calls["digest"][0][1]
+    assert any("planned deprecations: S_ZZA, S_ZZB" in l for l in dl)
+
+
+def test_mass_deprecate_override_applies(env):
+    cli, calls, state = env
+    state["actions"] = DEP2
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--allow-mass-deprecate"]) == 0
+    assert calls["apply"] == [False] and calls["followups"] == 1
+    assert calls["persist"] == [(["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"], False)]
+
+
+def test_mass_deprecate_at_share_applies(env):
+    cli, calls, state = env
+    state["actions"] = DEP2[:1]                                  # 1 of 2 = 0.50, not above
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert calls["apply"] == [False]
+
+
+def test_mass_deprecate_share_from_cfg(env):
+    cli, calls, state = env
+    state["actions"] = DEP2[:1]
+    state["cfg"]["max_deprecate_share"] = 0.25
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 8
+    assert calls["apply"] == []
+
+
+# F1 — --strategy refuses an unusable stored critical p
+@pytest.mark.parametrize("crit", [0.0, -0.01, float("nan")])
+def test_strategy_unusable_critical_refuses(env, crit, capsys):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = crit
+    assert cli.main(["--strategy", "S_ZZA"]) == 0
+    assert calls["compute"] == [] and calls["persist"] == [] and calls["apply"] == []
+    assert "no usable stored mc_bh_critical_p" in capsys.readouterr().out
+
+
+# F2 — compute window
+def test_window_bounds_with_lead():
+    cli = _load_cli()
+    assert not cli.in_compute_window(_utc(19, 24), lead_minutes=20)
+    assert cli.in_compute_window(_utc(19, 25), lead_minutes=20)
+    assert cli.in_compute_window(_utc(21, 29), lead_minutes=20)
+    assert not cli.in_compute_window(_utc(21, 30), lead_minutes=20)
+    assert not cli.in_compute_window(_utc(19, 30, d=5), lead_minutes=20)   # Saturday
+
+
+def test_window_stops_fleet_before_next_strategy_rc5(env, tmp_path, capsys):
+    cli, calls, state = env
+    # start, S_ZZA ok, S_ZZB at 19:26 (inside the 20-min lead)
+    state["clock"] = [_utc(10, 0), _utc(10, 0), _utc(19, 10), _utc(19, 26)]
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 5
+    assert calls["compute"] == ["S_ZZA"]
+    assert calls["persist"] == [] and calls["store"] == [] and calls["apply"] == []
+    ck = next(tmp_path.glob("mc_fleet_*.jsonl"))
+    assert [json.loads(l)["strategy_id"] for l in ck.read_text().splitlines()] == ["S_ZZA"]
+    assert "--resume" in capsys.readouterr().out
+
+
+def test_window_before_gate_persists_but_no_gate_rc5(env, capsys):
+    cli, calls, state = env
+    state["clock"] = [_utc(10, 0)] * 6 + [_utc(19, 50)]          # 7th read = before gate
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 5
+    assert calls["persist"] and len(calls["store"]) == 1
+    assert calls["apply"] == [] and calls["followups"] == 0
+    assert any("gate and follow-ups NOT run" in l for l in calls["digest"][0][1])
+
+
+def test_window_before_followups_rc5(env):
+    cli, calls, state = env
+    state["clock"] = [_utc(10, 0)] * 7 + [_utc(19, 50)]          # 8th read = before follow-ups
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 5
+    assert calls["apply"] == [False] and calls["followups"] == 0
+    assert any("activation_assigner + strategy_weights NOT run" in l
+               for l in calls["digest"][0][1])
+
+
+def test_force_window_bypasses_all_checks(env):
+    cli, calls, state = env
+    state["clock"] = [_utc(20, 0)]
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--force-window"]) == 0
+    assert calls["apply"] == [False] and calls["followups"] == 1
+
+
+def test_strategy_inside_window_exits_0_without_compute(env, capsys):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = 0.01
+    state["clock"] = [_utc(19, 30)]
+    assert cli.main(["--strategy", "S_ZZA"]) == 0
+    assert calls["compute"] == [] and calls["registered"] == []
+    out = capsys.readouterr().out
+    assert len([l for l in out.splitlines() if l.strip()]) == 1 and "compute window" in out
+    assert cli.main(["--strategy", "S_ZZA", "--force-window"]) == 0
+    assert calls["compute"] == ["S_ZZA"]
+
+
+# F7 — compute errors never overwrite current verdicts of the same run
+def test_error_result_keeps_previous_verdict(env, capsys):
+    cli, calls, state = env
+    state["raise_for"] = {"S_ZZB"}
+    state["current_runs"] = {"S_ZZB": {"rb"}}
+    assert cli.main(["--all", "--no-gate", "--skip-selfproof"]) == 0
+    assert "S_ZZB" in calls["current_runs"]
+    assert calls["persist"][0][0] == ["S_ZZA", "S_ZZC", "S_ZZSLV"]
+    out = capsys.readouterr().out
+    assert "S_ZZB [approved] run=rb verdict=error (kept previous verdict)" in out
+    assert "errors_kept=1" in _summary(out)
+
+
+def test_error_result_persisted_when_current_rows_are_other_run(env):
+    cli, calls, state = env
+    state["raise_for"] = {"S_ZZB"}
+    state["current_runs"] = {"S_ZZB": {"OLDRUN"}}
+    assert cli.main(["--all", "--no-gate", "--skip-selfproof"]) == 0
+    assert calls["persist"][0][0] == ["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"]
+
+
+def test_strategy_error_result_keeps_previous_verdict(env):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = 0.01
+    state["raise_for"] = {"S_ZZB"}
+    state["current_runs"] = {"S_ZZB": {"rb"}}
+    assert cli.main(["--strategy", "S_ZZB"]) == 0
+    assert calls["persist"] == [([], False)]
+
+
+# F8 — manifest-transition failures surfaced
+def test_manifest_errors_printed_summarised_and_lead_digest(env, capsys):
+    cli, calls, state = env
+    state["apply_result"] = {"cell_off": 0, "deprecate": 1, "skipped": 0,
+                             "manifest_errors": [{"strategy_id": "S_ZZA",
+                                                  "error": "LifecycleError: not in manifest"}],
+                             "audit_errors": []}
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    out = capsys.readouterr().out
+    assert "MANIFEST ERROR S_ZZA: LifecycleError: not in manifest" in out
+    assert "manifest_errors=1" in _summary(out)
+    assert calls["digest"][0][1][0] == "MANIFEST ERROR S_ZZA: LifecycleError: not in manifest"
+
+
+# F6 — stale results counted
+def test_stale_counted_in_summary_and_digest(env, capsys):
+    cli, calls, state = env
+    state["stale"] = ["S_ZZA", "S_ZZB"]
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert "stale=2" in _summary(capsys.readouterr().out)
+    assert any(l.startswith("stale=2") for l in calls["digest"][0][1])
+
+
+# F9 — --skip-selfproof implies no gate
+def test_skip_selfproof_implies_no_gate(env, capsys):
+    cli, calls, _ = env
+    assert cli.main(["--all", "--skip-selfproof"]) == 0
+    assert calls["apply"] == [True] and calls["followups"] == 0
+    assert calls["persist"] and calls["persist"][0][1] is False and len(calls["store"]) == 1
+    assert "gate=off" in _summary(capsys.readouterr().out)
+    assert "gate=off (selfproof skipped)" in calls["digest"][0][1]
+
+
+# F11 — unknown strategy id
+def test_strategy_unknown_id_rc2(env, capsys):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = 0.01
+    assert cli.main(["--strategy", "S_ZZNOPE"]) == 2
+    assert calls["registered"] == [["S_ZZNOPE"]]
+    assert calls["compute"] == [] and calls["persist"] == [] and calls["apply"] == []
+    assert "not in strategy_registry: S_ZZNOPE" in capsys.readouterr().out
+
+
+def test_mass_deprecate_interlock_dry_run_reports_writes_nothing(env, capsys):
+    cli, calls, state = env
+    state["actions"] = DEP2
+    assert cli.main(["--all", "--dry-run", "--skip-selfproof", "--gate-without-selfproof"]) == 8
+    assert calls["persist"] == [] and calls["store"] == [] and calls["apply"] == []
+    assert calls["digest"] == []
+    assert "MASS-DEPRECATION INTERLOCK" in capsys.readouterr().out

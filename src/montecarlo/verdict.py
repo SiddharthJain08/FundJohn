@@ -48,6 +48,7 @@ DEFAULTS = {
     "parity_tol": 0.10,
     "bh_critical_p": None,
     "block_floor": 5,
+    "max_deprecate_share": 0.50,
 }
 # cfg key -> (pipeline_config key, env override, caster)
 _CFG_SOURCES = {
@@ -56,6 +57,7 @@ _CFG_SOURCES = {
     "n_bootstrap": ("mc_bootstrap_n", "OPENCLAW_MC_BOOTSTRAP_N", int),
     "n_null": ("mc_null_n", "OPENCLAW_MC_NULL_N", int),
     "bh_critical_p": ("mc_bh_critical_p", "OPENCLAW_MC_BH_CRITICAL_P", float),
+    "max_deprecate_share": ("mc_max_deprecate_share", "OPENCLAW_MC_MAX_DEPRECATE_SHARE", float),
     "max_trades": (None, "OPENCLAW_MC_MAX_TRADES", int),
     "parity_tol": (None, "OPENCLAW_MC_PARITY_TOL", float),
 }
