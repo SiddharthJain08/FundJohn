@@ -507,3 +507,28 @@ def test_hook_uncapped_fallback_still_nice(monkeypatch, tmp_path):
     hook.spawn_on_primary_run("S_ZZA", "r", popen=lambda argv, **kw: seen.append(argv),
                               wrap=lambda cmd, memory_max=None: (list(cmd), None))
     assert seen[0][:3] == ["nice", "-n", "19"]
+
+
+def test_digest_survives_discord_clip_with_large_fleet():
+    cli = _load_cli()
+    from backtest.activation_assigner import _notify_content
+    results = []
+    for i in range(150):
+        r = fake_result(f"S_ZZ_LONG_STRATEGY_NAME_{i:03d}", f"r{i}")
+        r["verdict"] = "fail"
+        results.append(r)
+    deps = [f"S_ZZ_LONG_STRATEGY_NAME_{i:03d}" for i in (3, 77, 141)]
+    actions = [{"strategy_id": s, "regime": None, "action": "deprecate"} for s in deps]
+    actions += [{"strategy_id": f"S_ZZ_LONG_STRATEGY_NAME_{i:03d}", "regime": "CRISIS",
+                 "action": "cell_off"} for i in range(40)]
+    extra = ["activation_assigner rc=0 strategy_weights rc=1",
+             "FOLLOW-UP FAILED — eligibility/weights may be stale"]
+    sp = ["selfproof: ok=True null=0.000 clustered_null=0.000 planted=0.942 seeds=120 elapsed_s=1500",
+          "selfproof fixture: " + ", ".join(f"k{i}=v{i}" for i in range(20))]
+    lines = cli._digest_lines(results, actions, sp, extra)
+    content = _notify_content("[MC] " + "x" * 200, [], False, extra_lines=lines)
+    assert len(content) <= 1900
+    assert "FOLLOW-UP FAILED" in content and "strategy_weights rc=1" in content
+    for s in deps:
+        assert s in content
+    assert "fail=150" in content and "cell_off=40" in content

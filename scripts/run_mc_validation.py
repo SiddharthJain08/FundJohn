@@ -346,17 +346,34 @@ def _selfproof_lines(sp: dict) -> list:
             f"selfproof fixture: {facts}"]
 
 
+def _capped(names: list, cap: int) -> str:
+    return ", ".join(names[:cap]) + (f" … +{len(names) - cap} more" if len(names) > cap else "")
+
+
 def _digest_lines(results, actions, sp_lines, extra) -> list:
-    lines = list(sp_lines)
-    bad = [f"{r['strategy_id']}={r.get('verdict')}" for r in results
-           if r.get("verdict") not in ("pass", None)]
-    if bad:
-        lines.append("not pass: " + ", ".join(bad))
+    """Most important first: the Discord helper clips the post at 1900 chars,
+    so follow-up failures and deprecations lead; long name lists are capped."""
+    lines = list(extra)
+    deps = [a["strategy_id"] for a in actions if a.get("action") == "deprecate"]
+    offs = [f"{a['strategy_id']} {a.get('regime')}" for a in actions if a.get("action") == "cell_off"]
     if actions:
-        lines.append("actions: " + ", ".join(
-            f"{a['action']} {a['strategy_id']}{(' ' + a['regime']) if a.get('regime') else ''}"
-            for a in actions))
-    return lines + list(extra)
+        lines.append(f"actions: deprecate={len(deps)} cell_off={len(offs)}")
+    if deps:
+        lines.append("deprecated: " + ", ".join(deps))
+    n = {v: 0 for v in verdict.VERDICTS}
+    for r in results:
+        if r.get("verdict") in n:
+            n[r["verdict"]] += 1
+    if results:
+        lines.append("verdicts: " + " ".join(f"{k}={v}" for k, v in n.items()))
+    lines.extend(sp_lines[:1])
+    if offs:
+        lines.append("cells off: " + _capped(offs, 10))
+    fails = [r["strategy_id"] for r in results if r.get("verdict") == "fail"]
+    if fails:
+        lines.append("fail: " + _capped(fails, 15))
+    lines.extend(sp_lines[1:])
+    return lines
 
 
 # ── gate + follow-ups (shared by both modes) ────────────────────────────────
