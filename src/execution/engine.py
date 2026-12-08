@@ -838,7 +838,7 @@ def load_approved_strategies(cur):
     """)
     rows = [dict(r) for r in cur.fetchall()]
     logger.info(f"Found {len(rows)} approved strategies in DB")
-    return get_approved_strategies(rows)
+    return get_approved_strategies(rows, cur=cur)
 
 
 # ──────────────────────────────────────────────────────────

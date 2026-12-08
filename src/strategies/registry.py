@@ -640,14 +640,29 @@ def load_strategy_class(strategy_id: str):
         return None
 
 
-def get_approved_strategies(db_rows: List[dict]) -> List:
+def get_approved_strategies(db_rows: List[dict], cur=None) -> List:
     """
     Given a list of strategy_registry rows from Postgres (dicts), return
     instantiated strategy objects for those that are approved and have an
     implementation registered.
 
     db_rows expected fields: id, parameters (dict), status
+
+    cur (optional): when given, the tuned-parameter rows (mig 175,
+    strategies.tuned_params) are merged over the registry parameters with ONE
+    query; a lookup failure logs once and keeps the registry parameters.
     """
+    tuned = {}
+    if cur is not None:
+        ids = [r.get('id') for r in db_rows if r.get('status', '') == 'approved']
+        if ids:
+            try:
+                from strategies import tuned_params
+                tuned = tuned_params.load_many(cur, ids) or {}
+            except Exception as e:
+                logger.warning(f'tuned params lookup failed ({type(e).__name__}: {e}); '
+                               f'using registry/default parameters')
+                tuned = {}
     instances = []
     for row in db_rows:
         sid    = row.get('id')
@@ -660,6 +675,9 @@ def get_approved_strategies(db_rows: List[dict]) -> List:
             continue
 
         params = row.get('parameters') or {}
+        if tuned.get(sid):
+            params = {**params, **tuned[sid]}
+            logger.info(f"{sid}: tuned parameters applied {sorted(tuned[sid])}")
         try:
             instance = cls(parameters=params)
             # Override id with the DB row id so signals are written with the correct FK key

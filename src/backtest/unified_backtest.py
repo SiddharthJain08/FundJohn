@@ -1505,6 +1505,47 @@ def _configured_max_hold_days(strategy_id: str) -> int:
     return rpr.configured_max_hold_days(strategy_id, default=DEFAULT_MAX_HOLD_DAYS, log=_log)
 
 
+def _resolve_run_strategy_params(strategy_id: str, explicit, conn) -> tuple:
+    """(params, source) for run_backtest. An explicit dict never reads the DB.
+    Otherwise the tuned row is read on the caller's connection (SAVEPOINT-
+    guarded, see strategies.tuned_params) or, when conn is None, on a
+    short-lived connection closed before the simulation — never on an
+    idle-in-transaction connection held across it. Lookup failure ⇒ defaults."""
+    from strategies import tuned_params
+    if explicit is not None:
+        out = tuned_params.resolve_strategy_params(None, strategy_id, explicit)
+        try:
+            json.dumps(out[0])
+        except (TypeError, ValueError) as e:
+            raise ValueError(f'strategy_params not JSON-serialisable: {e}') from None
+        return out
+    if conn is not None:
+        cur = conn.cursor()
+        try:
+            return tuned_params.resolve_strategy_params(cur, strategy_id, None)
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+    uri = os.environ.get('POSTGRES_URI')
+    if not uri:
+        return {}, 'defaults'
+    try:
+        _c = psycopg2.connect(uri)
+    except Exception as e:
+        _log(f'{strategy_id}: tuned params lookup skipped ({type(e).__name__}: {e}); defaults')
+        return {}, 'defaults'
+    try:
+        _c.autocommit = True
+        return tuned_params.resolve_strategy_params(_c.cursor(), strategy_id, None)
+    finally:
+        try:
+            _c.close()
+        except Exception:
+            pass
+
+
 def _default_fill_model() -> str:
     """Standing fill-timing default for every backtest that doesn't pin one.
 
@@ -1836,7 +1877,8 @@ def run_backtest(strategy_id: str, *,
                  instrument_class: str = 'equity',
                  fill_model: Optional[str] = None,
                  universe_cap: Optional[str] = None,
-                 generate_tearsheet: bool = True) -> str:
+                 generate_tearsheet: bool = True,
+                 strategy_params: Optional[dict] = None) -> str:
     """Execute the unified backtest for one strategy. Returns the run_id (UUID).
 
     Side effect: writes one row to strategy_backtest_runs, up to 4 rows
@@ -1871,6 +1913,11 @@ def run_backtest(strategy_id: str, *,
     an operator sets the env to '1'). Operators generate any strategy's
     tearsheet on demand via `OPENCLAW_BT_TEARSHEET=1` or directly via
     `scripts/generate_tearsheet.py --strategy <sid>` / `--run-id <run_id>`.
+
+    strategy_params (mc Stage 3): None ⇒ the strategy's tuned row
+    (strategy_tuned_params, mig 175) merged over the coded defaults; a dict ⇒
+    exactly that dict ({} ⇒ coded defaults). With nothing resolved the class
+    is instantiated with no arguments and config_json is unchanged.
     """
     if max_hold_days is None:
         max_hold_days = _configured_max_hold_days(strategy_id)
@@ -1891,7 +1938,14 @@ def run_backtest(strategy_id: str, *,
     # the instance. Strategies that branch on regime['state'] *inside*
     # generate_signals still see the live regime; they just don't get to
     # early-exit on it.
-    instance = strategy_cls()
+    _strategy_params, _strategy_params_source = _resolve_run_strategy_params(
+        strategy_id, strategy_params, conn)
+    if _strategy_params:
+        _log(f'strategy_params ({_strategy_params_source}): '
+             f'{json.dumps(_strategy_params, sort_keys=True)}')
+        instance = strategy_cls(parameters=_strategy_params)
+    else:
+        instance = strategy_cls()
     instance.active_in_regimes = list(CANONICAL_REGIMES)
 
     # Universe ladder campaign W6 (2026-07-21): a manifest
@@ -2101,6 +2155,10 @@ def run_backtest(strategy_id: str, *,
                 # Fill-timing provenance (2026-07-29 same-day pivot):
                 # same_close = signal[t] fills at close[t]; close/open = legacy t+1.
                 'fill_model': fill_model,
+                # mc Stage 3: present only when non-default parameters ran.
+                **({'strategy_params': _strategy_params,
+                    'strategy_params_source': _strategy_params_source}
+                   if _strategy_params else {}),
             }),
             None,
             total_metrics['sortino'], total_metrics['calmar'], total_metrics['avg_pnl_pct'],
@@ -2361,7 +2419,23 @@ def main() -> int:
                          'way a NEW candidate\'s first backtest is bounded '
                          'before registration. Manifest metadata.backtest_'
                          'universe_cap still applies when this is unset.')
+    ap.add_argument('--strategy-params', default=None,
+                    help='JSON object of strategy parameters for this run '
+                         '(overrides the tuned row; {} = coded defaults). '
+                         'Not valid with --all-live.')
     args = ap.parse_args()
+
+    _sp_kw = {}
+    if args.strategy_params is not None:
+        if args.all_live:
+            ap.error('--strategy-params is not valid with --all-live')
+        try:
+            _sp = json.loads(args.strategy_params)
+        except ValueError as e:
+            ap.error(f'--strategy-params is not valid JSON: {e}')
+        if not isinstance(_sp, dict):
+            ap.error('--strategy-params must be a JSON object')
+        _sp_kw['strategy_params'] = _sp
 
     if args.all_live:
         sids = _all_live_strategies()
@@ -2391,7 +2465,8 @@ def main() -> int:
                          start_date=args.start_date, end_date=args.end_date,
                          max_hold_days=args.max_hold_days,
                          universe_cap=args.universe_cap,
-                         instrument_class=_resolve_instrument_class(args.strategy_id))
+                         instrument_class=_resolve_instrument_class(args.strategy_id),
+                         **_sp_kw)
             return 0
         except FileNotFoundError as e:
             _log(f'FAIL: {e}'); return 1
@@ -2406,7 +2481,8 @@ def main() -> int:
                          start_date=args.start_date, end_date=args.end_date,
                          max_hold_days=args.max_hold_days,
                          universe_cap=args.universe_cap,
-                         instrument_class=_resolve_instrument_class(sid, filepath=args.strategy_file))
+                         instrument_class=_resolve_instrument_class(sid, filepath=args.strategy_file),
+                         **_sp_kw)
             return 0
         except Exception as e:
             _log(f'FAIL: {type(e).__name__}: {e}')
