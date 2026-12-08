@@ -199,32 +199,72 @@ def _replay_real(ctx: _Ctx) -> list:
     return ctx.replay_at(keep, ctx.tid, ctx.sig_loc)
 
 
-# ── kernel parity ───────────────────────────────────────────────────────────
-def _kernel_parity(ctx: _Ctx, replayed: list):
-    """(share, mismatch_by_reason) over non-hook trades: a hit reproduces the
-    stored exit date AND reason; unreplayable non-hook trades are misses
-    (keyed by their stored reason)."""
-    non_hook = int((~ctx.hook).sum())
-    if non_hook == 0:
-        return None, {}
+# ── full-row pass: kernel parity + engine-exact real series ────────────────
+def _accumulate(replayed: list, acc: dict) -> None:
+    """Add a replayed chunk to per-date [sum, count] exactly as
+    aggregate_metrics → _portfolio_daily_returns books it: non-finite-pnl
+    trades and holding_days <= 0 skipped, non-finite marks dropped, marks on
+    their day (smear fallback for a mark-less trade). Sums are sequential in
+    trade order, so the per-date mean is bit-identical to the engine's
+    sum(list) / len(list)."""
+    from backtest.unified_backtest import _is_finite_pnl
+    for t in replayed:
+        if not _is_finite_pnl(t):
+            continue
+        hold = int(t.get("holding_days") or 0)
+        if hold <= 0:
+            continue
+        marks = t.get("daily_marks")
+        if marks:
+            pts = ((pd.Timestamp(d), float(r)) for d, r in marks)
+        else:
+            start = pd.Timestamp(t["entry_date"])
+            per = float(t["pnl_pct"]) / hold
+            pts = ((start + pd.Timedelta(days=i), per) for i in range(1, hold + 1))
+        for d, r in pts:
+            if not math.isfinite(r):
+                continue
+            c = acc.get(d)
+            if c is None:
+                acc[d] = [r, 1]
+            else:
+                c[0] += r
+                c[1] += 1
+
+
+def _full_row(ctx: _Ctx, chunk: int):
+    """Replay the whole row in chunks of `chunk` trades, never holding more
+    than one chunk's marks. Returns (kernel_match, mismatch_by_reason,
+    real_dates, real_returns, replayed-if-single-chunk-else-None).
+
+    kernel_match: share of non-hook trades whose replay reproduces the stored
+    exit date AND reason; unreplayable non-hook trades are misses (keyed by
+    their stored reason in mismatch_by_reason)."""
+    chunk = max(1, int(chunk))
     hit = np.zeros(ctx.n_total, dtype=bool)
-    for k, out in zip(ctx.idx, replayed):
-        t = ctx.trades[k]
-        hit[k] = (out["exit_reason"] == str(t.get("exit_reason"))
-                  and _ts(out["exit_date"]) == _ts(t.get("exit_date")))
+    acc: dict = {}
+    single = None
+    for a in range(0, ctx.n, chunk):
+        sl = slice(a, a + chunk)
+        keep = np.zeros(ctx.n, dtype=bool)
+        keep[sl] = True
+        rep = ctx.replay_at(keep, ctx.tid[sl], ctx.sig_loc[sl])
+        for k, out in zip(ctx.idx[sl], rep):
+            t = ctx.trades[k]
+            hit[k] = (out["exit_reason"] == str(t.get("exit_reason"))
+                      and _ts(out["exit_date"]) == _ts(t.get("exit_date")))
+        _accumulate(rep, acc)
+        single = rep if ctx.n <= chunk else None
+        del rep
+    non_hook = int((~ctx.hook).sum())
+    km = float(hit[~ctx.hook].sum()) / non_hook if non_hook else None
     miss: dict = {}
     for k in np.flatnonzero(~hit & ~ctx.hook):
         r = str(ctx.trades[k].get("exit_reason"))
         miss[r] = miss.get(r, 0) + 1
-    return float(hit[~ctx.hook].sum()) / non_hook, miss
-
-
-def _real_series(replayed: list):
-    """Engine-exact daily series of a replayed book (aggregate_metrics' trade
-    filter, then _portfolio_daily_returns)."""
-    from backtest.unified_backtest import _is_finite_pnl, _portfolio_daily_returns
-    rets, dates = _portfolio_daily_returns([t for t in replayed if _is_finite_pnl(t)])
-    return list(dates), np.asarray(rets, dtype=float)
+    dates = sorted(acc)
+    rets = np.array([acc[d][0] / acc[d][1] for d in dates], dtype=float)
+    return km, miss, dates, rets, single
 
 
 # ── clock (timing) ──────────────────────────────────────────────────────────
@@ -444,9 +484,7 @@ def run_nulls(row, store, regimes, run_config, *, n: int, max_trades: int,
     trades = list(row.trades or [])
     hook_frac = (sum(_is_hook(t) for t in trades) / len(trades)) if trades else 0.0
     full = _Ctx(trades, store, run_config)
-    full_rep = _replay_real(full)
-    km, miss = _kernel_parity(full, full_rep)
-    real_dates, real_returns = _real_series(full_rep)
+    km, miss, real_dates, real_returns, full_rep = _full_row(full, max_trades)
     out = {"p_luck": None, "p_joint": None, "p_timing": None, "p_selection": None,
            "n_nulls_run": 0, "dropped_frac": None, "subsampled": False,
            "kernel_match": km, "hook_frac": hook_frac, "mismatch_by_reason": miss,
@@ -454,11 +492,11 @@ def run_nulls(row, store, regimes, run_config, *, n: int, max_trades: int,
            "real_dates": real_dates, "real_returns": real_returns, "reason": None}
     if len(trades) > max_trades:
         out["subsampled"] = True
-        del full_rep
+        del full
         ctx = _Ctx(subsample(trades, max_trades, _subseed(seed, "subsample")),
                    store, run_config)
         rep = _replay_real(ctx)
-    else:
+    else:                                   # one chunk = the whole row
         ctx, rep = full, full_rep
     real_sh = _fin(ctx.sharpe(rep)) if rep else None
     del rep

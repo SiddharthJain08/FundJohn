@@ -345,3 +345,45 @@ def test_selection_redraw_holds_a_ticker_once_per_date():
         tid = pools.draw(rng, ctx.sig_u)
         assert (tid >= 0).all()
         assert len(set(zip(ctx.sig_u.tolist(), tid.tolist()))) == len(tid)
+
+
+def test_full_row_chunked_equals_single_pass():
+    bars = _market(91, [0.0005] * 6)
+    cfg, reg = _cfg(bars), _regimes()
+    rng = np.random.default_rng(13)
+    specs = [(f"ZZT{rng.integers(1, 7)}", int(rng.integers(0, N_BARS)), 1)
+             for _ in range(300)]
+    specs.append(("ZZT1", N_BARS - 1, 1))          # last bar ⇒ holding_days 0 stub
+    store, trades = _book(bars, specs, cfg, reg)
+    trades[5]["exit_reason"] = "roll"
+    ctx = nulls._Ctx(trades, store, cfg)
+    single = nulls._replay_real(ctx)
+    assert any(t["holding_days"] == 0 for t in single)
+    rets, dts = _portfolio_daily_returns(single)
+    for chunk in (37, 1000):
+        km, miss, d, r, rep = nulls._full_row(ctx, chunk)
+        assert d == list(dts) and np.array_equal(r, rets)       # bit-identical
+        assert km == pytest.approx(300 / 301) and miss == {"roll": 1}
+        assert (rep is None) == (chunk < ctx.n)
+
+
+def test_accumulate_mirrors_engine_filters():
+    d0 = pd.Timestamp("2024-01-02").date()
+    day = lambda i: (pd.Timestamp(d0) + pd.Timedelta(days=i)).date()
+    book = [
+        {"holding_days": 2, "pnl_pct": 0.01, "entry_date": d0,
+         "daily_marks": [(day(1), 0.004), (day(2), float("nan"))]},          # NaN mark
+        {"holding_days": 0, "pnl_pct": 0.0, "entry_date": d0, "daily_marks": []},
+        {"holding_days": 2, "pnl_pct": float("nan"), "entry_date": d0,       # NaN pnl
+         "daily_marks": [(day(1), 0.5), (day(2), 0.5)]},
+        {"holding_days": 3, "pnl_pct": 0.03, "entry_date": d0, "daily_marks": []},  # smear
+        {"holding_days": 1, "pnl_pct": 0.1, "entry_date": d0, "daily_marks": [(day(1), 0.1)]},
+    ]
+    from backtest.unified_backtest import _is_finite_pnl
+    rets, dts = _portfolio_daily_returns([t for t in book if _is_finite_pnl(t)])
+    acc = {}
+    nulls._accumulate(book[:2], acc)
+    nulls._accumulate(book[2:], acc)
+    d = sorted(acc)
+    assert d == list(dts)
+    assert np.array_equal(np.array([acc[k][0] / acc[k][1] for k in d]), rets)
