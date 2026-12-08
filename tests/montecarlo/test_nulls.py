@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from backtest import risk_free
-from backtest.unified_backtest import aggregate_metrics
+from backtest.unified_backtest import _portfolio_daily_returns, aggregate_metrics
 from montecarlo import nulls
 from montecarlo.kernel import BarStore, replay
 from montecarlo.series import Row
@@ -20,6 +20,9 @@ N_BARS = 504
 DATES = pd.bdate_range("2021-01-04", periods=N_BARS, name="date")
 REGS = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")
 SF, TF, HOLD = 0.08, 0.16, 5
+KEYS = {"p_luck", "p_joint", "p_timing", "p_selection", "n_nulls_run", "dropped_frac",
+        "subsampled", "kernel_match", "hook_frac", "mismatch_by_reason",
+        "real_sharpe_kernel", "null_mean", "null_sd", "real_dates", "real_returns", "reason"}
 
 
 @pytest.fixture(autouse=True)
@@ -114,42 +117,142 @@ def test_kernel_match_hook_skip_and_determinism():
     store, trades = _book(bars, specs, cfg, reg)
     a = _run(store, trades, reg, cfg, n=30, seed=7)
     b = _run(store, trades, reg, cfg, n=30, seed=7)
-    assert a == b
-    assert a["kernel_match"] == 1.0 and a["hook_frac"] == 0.0
-    assert a["n_nulls_run"] == 2 and a["real_sharpe_kernel"] is not None
+    assert set(a) == KEYS
+    assert {k: v for k, v in a.items() if k != "real_returns"} == \
+        {k: v for k, v in b.items() if k != "real_returns"}
+    assert np.array_equal(a["real_returns"], b["real_returns"])
+    assert a["kernel_match"] == 1.0 and a["hook_frac"] == 0.0 and a["mismatch_by_reason"] == {}
+    assert a["reason"] is None and a["p_luck"] == a["p_joint"]
+    assert 1 <= a["n_nulls_run"] <= 30 and a["real_sharpe_kernel"] is not None
     assert a["null_mean"] is not None and a["null_sd"] > 0
-    # a mismatching stored exit lowers the parity share
+    # a mismatching stored exit lowers the parity share and is itemised
     bad = [dict(t) for t in trades]
     bad[0]["exit_reason"] = "roll"
-    assert _run(store, bad, reg, cfg, n=5)["kernel_match"] == pytest.approx(119 / 120)
+    r = _run(store, bad, reg, cfg, n=5)
+    assert r["kernel_match"] == pytest.approx(119 / 120)
+    assert r["mismatch_by_reason"] == {"roll": 1}
     # > 1 % hook exits: nulls skipped, real side still reported
     hk = [dict(t) for t in trades]
     for t in hk[:3]:
         t["exit_reason"] = "strategy_exit:regime_exit"
     r = _run(store, hk, reg, cfg, n=5)
-    assert r["hook_frac"] == pytest.approx(3 / 120)
+    assert r["hook_frac"] == pytest.approx(3 / 120) and "hook" in r["reason"]
     assert r["p_luck"] is None and r["p_timing"] is None and r["n_nulls_run"] == 0
     assert r["kernel_match"] == 1.0 and r["real_sharpe_kernel"] is not None
+    assert len(r["real_dates"]) == len(r["real_returns"]) > 0
 
 
-# ── brief tests (a)–(g) ─────────────────────────────────────────────────────
-def test_a_uniform_random_entries_calibrated():
-    bars = _market(11, [0.0004] * 10)
+def test_real_series_engine_exact_and_full_set_when_subsampled():
+    bars = _market(71, [0.0005] * 6)
     cfg, reg = _cfg(bars), _regimes()
-    hits, ps = 0, []
-    for s in range(40):
-        rng = np.random.default_rng(1000 + s)
-        specs = [(f"ZZT{rng.integers(1, 11)}", int(rng.integers(0, N_BARS - 10)), 1)
-                 for _ in range(150)]
-        store, trades = _book(bars, specs, cfg, reg)
-        r = _run(store, trades, reg, cfg, n=100, seed=s)
-        ps.append(r["p_luck"])
-        hits += r["p_luck"] <= 0.10
-    print(f"\n(a) share p_luck<=0.10 = {hits / 40:.3f}; p_luck quartiles "
+    rng = np.random.default_rng(12)
+    specs = [(f"ZZT{rng.integers(1, 7)}", int(rng.integers(0, N_BARS - 10)), 1)
+             for _ in range(400)]
+    store, trades = _book(bars, specs, cfg, reg)
+    r = _run(store, trades, reg, cfg, n=10, max_trades=150, seed=5)
+    assert r["subsampled"] is True
+    full = replay(store, [s[0] for s in specs], [s[1] for s in specs], [1] * 400,
+                  [SF] * 400, [TF] * 400, [HOLD] * 400, run_config=cfg)
+    rets, dts = _portfolio_daily_returns(full)
+    assert r["real_dates"] == list(dts)
+    assert np.allclose(r["real_returns"], rets, rtol=0, atol=1e-15)
+    sub = nulls.subsample(trades, 150, nulls._subseed(5, "subsample"))
+    ctx = nulls._Ctx(sub, store, cfg)
+    assert r["real_sharpe_kernel"] == pytest.approx(ctx.sharpe(nulls._replay_real(ctx)))
+
+
+def test_sequential_stopping():
+    bars = _market(5, [0.0] * 6)
+    cfg, reg = _cfg(bars), _regimes()
+    rng = np.random.default_rng(9)
+    specs = [(f"ZZT{rng.integers(1, 7)}", int(rng.integers(0, N_BARS - 10)), 1)
+             for _ in range(80)]
+    store, trades = _book(bars, specs, cfg, reg)
+    ctx = nulls._Ctx(trades, store, cfg)
+    clock = nulls._Clock(ctx, reg, "ALL")
+    # real = -inf-ish: every null exceeds ⇒ stop after exactly h_stop books
+    p, sh, _ = nulls._sequential(ctx, -1e9, 500, 3, clock, None)
+    assert len(sh) == 30 and p == pytest.approx(1.0)
+    # real = +huge: never exceeded ⇒ cap reached, p = 1/(1+n)
+    p, sh, _ = nulls._sequential(ctx, 1e9, 40, 3, clock, None)
+    assert len(sh) == 40 and p == pytest.approx(1 / 41)
+    # stopping truncates the same draw sequence (deterministic order)
+    _, sh_cap, _ = nulls._sequential(ctx, 1e9, 30, 3, clock, None)
+    _, sh_stop, _ = nulls._sequential(ctx, -1e9, 500, 3, clock, None)
+    assert np.array_equal(sh_cap, sh_stop)
+
+
+def test_regime_clock_keeps_book_in_regime_and_short_clock_reason():
+    bars = _market(6, [0.0005] * 6)
+    cfg, reg = _cfg(bars), _regimes()
+    lv = np.flatnonzero(reg.to_numpy() == "LOW_VOL")
+    rng = np.random.default_rng(1)
+    specs = [(f"ZZT{rng.integers(1, 7)}", int(i), 1) for i in rng.choice(lv[:-5], 60)]
+    store, trades = _book(bars, specs, cfg, reg)
+    ctx = nulls._Ctx(trades, store, cfg)
+    clock = nulls._Clock(ctx, reg, "LOW_VOL")
+    assert clock.L == len(lv) and clock.reason is None and clock.n_off == 0
+    k = clock.draw(np.random.default_rng(0))
+    assert clock.h <= k <= clock.L - clock.h
+    moved = pd.DatetimeIndex(ctx.U[clock.shifted(k)])
+    assert (reg.reindex(moved) == "LOW_VOL").all()
+    # spacing in regime-time preserved: clock-position gaps shift rigidly
+    assert np.array_equal(np.sort((clock.cpos + k) % clock.L),
+                          np.sort(np.searchsorted(clock.pos, clock.shifted(k))))
+    # a 60-day window is < 4h for h = max(5, median hold) = 5 ⇒ 60 >= 20, fine;
+    # shrink the window to 15 days ⇒ too short
+    short = dict(cfg, start_date=str(DATES[0].date()), end_date=str(DATES[14].date()))
+    sp = [(f"ZZT{k}", int(i), 1) for k in range(1, 7) for i in (1, 3, 5)]
+    st2, tr2 = _book(bars, sp, cfg, reg)
+    r = _run(st2, tr2, reg, short, n=10)
+    assert r["p_luck"] is None and r["p_timing"] is None and "clock too short" in r["reason"]
+    assert r["p_selection"] is not None
+
+
+# ── calibration (R6 i–iii): p_luck = p_joint under no skill ─────────────────
+def _calib(make_specs, drifts, hold, seeds=40, n=100, fixed_market=None):
+    """One independent market path per book (a rule-based book such as
+    month-end has FIXED dates, so a no-skill calibration must vary the market;
+    fixed_market=seed reproduces the shared-path measurement)."""
+    ps = []
+    for s in range(seeds):
+        bars = _market(fixed_market if fixed_market is not None else 2000 + s, drifts)
+        cfg, reg = _cfg(bars, hold=hold), _regimes()
+        store, trades = _book(bars, make_specs(np.random.default_rng(1000 + s)), cfg, reg)
+        ps.append(_run(store, trades, reg, cfg, n=n, seed=s)["p_luck"])
+    ps = np.array(ps, dtype=float)
+    return float(np.mean(ps <= 0.10)), ps
+
+
+def _uniform_specs(rng):
+    return [(f"ZZT{rng.integers(1, 11)}", int(rng.integers(0, N_BARS - 10)), 1)
+            for _ in range(150)]
+
+
+def _clumped_specs(rng):
+    anchors = rng.choice(np.arange(0, N_BARS - 30), 12, replace=False)
+    return [(f"ZZT{rng.integers(1, 11)}", int(a + k), 1) for a in anchors for k in range(10)]
+
+
+def _month_end_specs(rng):
+    month_ends = np.flatnonzero(DATES.month[:-1] != DATES.month[1:])[:-1]
+    return [(f"ZZT{k}", int(i), 1) for i in month_ends
+            for k in rng.choice(np.arange(1, 11), 5, replace=False)]
+
+
+@pytest.mark.parametrize("name,make,drift,hold", [
+    ("uniform", _uniform_specs, 0.0004, HOLD),
+    ("clumped", _clumped_specs, 0.0015, 10),
+    ("month_end", _month_end_specs, 0.0015, 10),
+])
+def test_calibration_no_skill(name, make, drift, hold):
+    share, ps = _calib(make, [drift] * 10, hold)
+    print(f"\n({name}) share p_luck<=0.10 = {share:.3f} (n=40); quartiles "
           f"{np.percentile(ps, [25, 50, 75]).round(3).tolist()}")
-    assert hits / 40 <= 0.25
+    assert share <= 0.20
 
 
+# ── power ───────────────────────────────────────────────────────────────────
 def test_b_entries_before_largest_up_moves():
     bars = _market(21, [0.0] * 10, vol=0.02)
     cfg, reg = _cfg(bars, hold=1), _regimes()
@@ -161,7 +264,7 @@ def test_b_entries_before_largest_up_moves():
     store, trades = _book(bars, specs, cfg, reg, sf=0.5, tf=1.0)
     r = _run(store, trades, reg, cfg, n=200)
     assert r["kernel_match"] == 1.0
-    assert r["p_timing"] < 0.02
+    assert r["p_timing"] < 0.02 and r["p_luck"] < 0.05
 
 
 def test_c_one_drifting_ticker_selection():
@@ -174,27 +277,7 @@ def test_c_one_drifting_ticker_selection():
               for k in range(2, 11) for _ in range(2)]
     store, trades = _book(bars, specs, cfg, reg)
     r = _run(store, trades, reg, cfg, n=200)
-    assert r["p_selection"] < 0.05
-
-
-def _month_end_book(seed, bars, cfg, reg):
-    rng = np.random.default_rng(seed)
-    month_ends = np.flatnonzero(DATES.month[:-1] != DATES.month[1:])[:-1]
-    specs = [(f"ZZT{k}", int(i), 1) for i in month_ends
-             for k in rng.choice(np.arange(1, 11), 5, replace=False)]
-    return _book(bars, specs, cfg, reg)
-
-
-def test_d_month_end_cluster_in_rising_market_is_not_timing():
-    bars = _market(41, [0.0015] * 10)
-    cfg, reg = _cfg(bars, hold=10), _regimes()
-    ps = []
-    for s in range(10):
-        store, trades = _month_end_book(s, bars, cfg, reg)
-        ps.append(_run(store, trades, reg, cfg, n=100, seed=s)["p_timing"])
-    share = float(np.mean(np.array(ps) > 0.10))
-    print(f"\n(d) p_timing per seed {np.round(ps, 3).tolist()} share>0.10={share:.2f}")
-    assert share >= 0.7
+    assert r["p_selection"] < 0.05 and r["p_luck"] < 0.05
 
 
 def test_e_three_tickers_no_selection_null():
@@ -206,18 +289,24 @@ def test_e_three_tickers_no_selection_null():
     store, trades = _book(bars, specs, cfg, reg)
     assert nulls.selection_null(trades, store, cfg, n=10, seed=1) is None
     r = _run(store, trades, reg, cfg, n=50)
-    assert r["p_selection"] is None and r["n_nulls_run"] == 1
-    assert r["p_luck"] == r["p_timing"]
+    assert r["p_selection"] is None and r["p_luck"] is not None and r["n_nulls_run"] >= 1
+    # joint = timing only: same as the shift-only family on the joint seed
+    ctx = nulls._Ctx(trades, store, cfg)
+    p, sh, _ = nulls._sequential(ctx, r["real_sharpe_kernel"], 50, nulls._subseed(1, "joint"),
+                                 nulls._Clock(ctx, reg, "ALL"), None)
+    assert r["p_luck"] == p and r["n_nulls_run"] == len(sh)
 
 
 def test_f_ticker_missing_half_the_window():
-    bars = _market(61, [0.0005] * 6)
+    # 4 tickers ⇒ joint = shift only, so drops show in dropped_frac (with >= 5
+    # tickers the joint redraw only picks tickers with a bar ⇒ no drops)
+    bars = _market(61, [0.0005] * 4)
     bars["ZZT1"] = bars["ZZT1"].iloc[N_BARS // 2:]
     cfg, reg = _cfg(bars), _regimes()
     rng = np.random.default_rng(6)
     specs = [("ZZT1", int(i) - N_BARS // 2, 1)
              for i in rng.integers(N_BARS // 2, N_BARS - 10, 60)]
-    specs += [(f"ZZT{rng.integers(2, 7)}", int(rng.integers(0, N_BARS - 10)), 1)
+    specs += [(f"ZZT{rng.integers(2, 5)}", int(rng.integers(0, N_BARS - 10)), 1)
               for _ in range(60)]
     store, trades = _book(bars, specs, cfg, reg)
     sh = nulls.timing_null(trades, store, reg, cfg, n=20, seed=3)
@@ -244,15 +333,15 @@ def test_g_subsample_strata_and_seed_stable():
     assert nulls.subsample(trades[:100], 300, seed=9) == trades[:100]
 
 
-def test_subsampled_row_uses_replayed_subsample():
-    bars = _market(71, [0.0005] * 6)
+def test_selection_redraw_holds_a_ticker_once_per_date():
+    bars = _market(81, [0.0] * 6)
     cfg, reg = _cfg(bars), _regimes()
-    rng = np.random.default_rng(12)
-    specs = [(f"ZZT{rng.integers(1, 7)}", int(rng.integers(0, N_BARS - 10)), 1)
-             for _ in range(400)]
+    specs = [(f"ZZT{k}", int(i), 1) for i in range(5, N_BARS - 10, 20) for k in range(1, 6)]
     store, trades = _book(bars, specs, cfg, reg)
-    r = _run(store, trades, reg, cfg, n=10, max_trades=150, seed=5)
-    assert r["subsampled"] is True
-    sub = nulls.subsample(trades, 150, nulls._subseed(5, "subsample"))
-    ctx = nulls._Ctx(sub, store, cfg)
-    assert r["real_sharpe_kernel"] == pytest.approx(ctx.sharpe(nulls._replay_real(ctx)))
+    ctx = nulls._Ctx(trades, store, cfg)
+    pools = nulls._Pools(ctx, ctx.sig_u)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        tid = pools.draw(rng, ctx.sig_u)
+        assert (tid >= 0).all()
+        assert len(set(zip(ctx.sig_u.tolist(), tid.tolist()))) == len(tid)
