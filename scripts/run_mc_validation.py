@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Monte Carlo validation engine, Stage 1: CLI entry point.
+
+  run_mc_validation.py (--all | --strategy SID ...) [--no-gate] [--dry-run]
+                       [--skip-selfproof] [--selfproof-seeds N] [--limit N]
+                       [--resume] [--force-window]
+  run_mc_validation.py --resurrect SID --actor operator:<name>
+
+--all       self-proof preflight (rc=3 when not ok, nothing gated) → every
+            strategy with a primary run that is registry approved /
+            pending_approval or manifest candidate / staging, one at a time
+            (an exception marks that strategy `unverifiable`) → finalize_fleet
+            (BH family = registry-approved non-sleeve strategies) → persist +
+            pipeline_config.mc_bh_critical_p → table → plan → apply → (only
+            when the gate applied ≥ 1 action) activation_assigner --all +
+            strategy_weights --rebuild (trigger=mc_verdict; rc=4 on failure)
+            → digest to #botjohn-log.
+--strategy  no self-proof; finalize_single against the stored critical p. No
+            stored critical p ⇒ nothing to judge: exits 0 before computing
+            (--dry-run still computes and prints p-values).
+--dry-run   compute and print; writes NOTHING (no rows, no critical p, no
+            checkpoint, no gate, no activation, no digest).
+--no-gate   persist verdicts + critical p, plan and print actions, apply
+            nothing; digest marked gate=off. OPENCLAW_MC_GATE=0 is the same
+            for the gate.
+--resume    reuse checkpointed per-strategy results (logs/mc_fleet_<date>.jsonl,
+            newest file) whose run_id is still the strategy's primary run.
+--limit N   compute at most N strategies this invocation (checkpointed); when
+            strategies remain, stop before finalisation (rerun with --resume).
+
+Concurrency: a non-blocking flock on logs/.mc_validation.lock; --all exits
+rc=6 when it is held, --strategy exits 0 (the primary-run hook fires dozens
+of times during a fleet re-gate; no queueing). --all refuses to start
+19:45–21:30Z on weekdays (rc=5) unless --force-window.
+
+Exit codes: 0 ok · 1 error · 2 usage · 3 self-proof failed · 4 activation /
+weights follow-up failed · 5 compute window · 6 lock held (--all).
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import gc
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT / "src"), str(ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from montecarlo import gate, selfproof, verdict  # noqa: E402
+
+LOG_DIR = ROOT / "logs"
+LOCK_PATH = LOG_DIR / ".mc_validation.lock"
+CRITICAL_KEY = "mc_bh_critical_p"
+TRIGGER = "mc_verdict"
+REGIMES = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS", "ALL")
+FP_KEYS = ("n_null", "n_bootstrap", "max_trades", "parity_tol", "block_floor")
+TARGET_STATUSES = ("approved", "pending_approval")
+TARGET_STATES = ("candidate", "staging")
+RC_OK, RC_ERR, RC_USAGE, RC_SELFPROOF, RC_FOLLOWUP, RC_WINDOW, RC_LOCKED = 0, 1, 2, 3, 4, 5, 6
+
+_SQL_PRIMARY = """
+SELECT p.strategy_id, p.run_id, r.status,
+       lower(coalesce(r.parameters ->> 'benchmark_sleeve', 'false')) = 'true' AS sleeve
+  FROM (SELECT DISTINCT ON (strategy_id) strategy_id, run_id::text AS run_id
+          FROM strategy_backtest_runs
+         WHERE primary_window
+         ORDER BY strategy_id, run_at DESC) p
+  LEFT JOIN strategy_registry r ON r.id = p.strategy_id
+"""
+
+
+def _log(msg: str) -> None:
+    print(f"[mc_validation] {msg}", flush=True)
+
+
+# ── seams (monkeypatched in tests) ──────────────────────────────────────────
+def _connect():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+    except Exception:
+        pass
+    import psycopg2
+    return psycopg2.connect(os.environ["POSTGRES_URI"])
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _manifest_states() -> dict:
+    try:
+        m = json.loads(Path(gate._manifest_path()).read_text())
+        return {sid: str((e or {}).get("state") or "").lower()
+                for sid, e in (m.get("strategies") or {}).items()}
+    except Exception as e:
+        _log(f"manifest unreadable ({e}); candidates/staging not added")
+        return {}
+
+
+def _primary_rows(conn) -> list:
+    """[{'sid','run_id','status','sleeve'}] for every strategy with a primary run."""
+    cur = conn.cursor()
+    try:
+        cur.execute(_SQL_PRIMARY)
+        return [{"sid": s, "run_id": r, "status": st, "sleeve": bool(sl)}
+                for s, r, st, sl in cur.fetchall()]
+    finally:
+        cur.close()
+
+
+def _store_critical_p(conn, critical: float) -> None:
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """INSERT INTO pipeline_config (key, value, description, updated_at)
+               VALUES (%s, %s, %s, NOW())
+               ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()""",
+            (CRITICAL_KEY, repr(float(critical)),
+             "Monte Carlo BH critical p of the last fleet run (scripts/run_mc_validation.py "
+             "--all); single-strategy verdicts are judged against it."))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
+def _post_digest(summary: str, lines: list) -> None:
+    """#botjohn-log via activation_assigner's webhook helper (never raises)."""
+    try:
+        from backtest.activation_assigner import _notify_botjohn_log
+        _notify_botjohn_log(summary, [], False, extra_lines=list(lines))
+    except Exception as e:
+        _log(f"digest skipped ({e})")
+
+
+def _run_followups(runner=subprocess.run) -> tuple:
+    """activation_assigner --all then strategy_weights --rebuild, the daily
+    cycle's own argv (execution.activation_apply) with trigger=mc_verdict.
+    Weights are skipped when the assigner fails. -> (rc_assigner, rc_weights|None)."""
+    from execution import activation_apply as aa
+
+    def _retag(argv):
+        return [f"--trigger={TRIGGER}" if a.startswith("--trigger=") else a for a in argv]
+
+    env = dict(os.environ)
+    pp = [str(ROOT), str(ROOT / "src")] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    env["PYTHONPATH"] = os.pathsep.join(pp)
+    rc_a = aa._run(_retag(aa.ASSIGNER_ARGV), env, "activation_assigner", runner=runner)
+    if rc_a != 0:
+        _log("activation_assigner failed — weights rebuild SKIPPED")
+        return rc_a, None
+    w_env = dict(env, OPENCLAW_AUTO_DEMOTE="0")
+    rc_w = aa._run(_retag(aa.WEIGHTS_ARGV), w_env, "strategy_weights --rebuild", runner=runner)
+    return rc_a, rc_w
+
+
+# ── helpers ─────────────────────────────────────────────────────────────────
+def in_compute_window(now: datetime) -> bool:
+    """Weekdays 19:45–21:30Z (the live compute/execute window)."""
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return 19 * 60 + 45 <= hm < 21 * 60 + 30
+
+
+def acquire_lock(path: Path = None):
+    """Open file handle holding an exclusive non-blocking flock, or None."""
+    path = Path(path or LOCK_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        fh.close()
+        return None
+    return fh
+
+
+def select_targets(rows: list, manifest_states: dict) -> list:
+    """Ruling 4: primary run AND (registry approved/pending_approval OR
+    manifest candidate/staging). Sorted by strategy id."""
+    out = [r for r in rows if r.get("status") in TARGET_STATUSES
+           or manifest_states.get(r["sid"]) in TARGET_STATES]
+    return sorted(out, key=lambda r: r["sid"])
+
+
+def approved_ids_of(rows: list) -> set:
+    return {r["sid"] for r in rows if r.get("status") == "approved" and not r.get("sleeve")}
+
+
+def normalise(result: dict) -> dict:
+    """The checkpoint encoding (NaN → None, numpy → python, tuples → lists),
+    applied to every fresh result so fresh and resumed results are identical."""
+    return json.loads(json.dumps(verdict._jsonable(result)))
+
+
+def error_result(sid: str, run_id, exc: BaseException, cfg: dict) -> dict:
+    msg = f"{type(exc).__name__}: {exc}"[:500]
+    rows = {}
+    for rg in REGIMES:
+        st = verdict._row_stats(rg, "unverifiable", 0)
+        st["reasons"] = {"precedence": "compute_error", "error": msg}
+        rows[rg] = st
+    return {"strategy_id": sid, "run_id": run_id, "trade_set": None,
+            "instrument_class": None, "rows": rows,
+            "config": verdict._config_blob(cfg, None)}
+
+
+def cfg_fingerprint(cfg: dict) -> dict:
+    return verdict._jsonable({k: cfg.get(k) for k in FP_KEYS})
+
+
+def checkpoint_path(resume: bool, now: datetime) -> Path:
+    if resume:
+        existing = sorted(LOG_DIR.glob("mc_fleet_*.jsonl"))
+        if existing:
+            return existing[-1]
+    return LOG_DIR / f"mc_fleet_{now.date().isoformat()}.jsonl"
+
+
+def checkpoint_append(path: Path, result: dict, cfg: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:
+        fh.write(json.dumps({"strategy_id": result["strategy_id"],
+                             "run_id": result.get("run_id"),
+                             "fp": cfg_fingerprint(cfg),
+                             "result": result}) + "\n")
+
+
+def checkpoint_load(path: Path, cfg: dict) -> dict:
+    """{sid: result} — last entry per strategy, same cfg fingerprint only."""
+    out = {}
+    if not path or not Path(path).exists():
+        return out
+    fp = cfg_fingerprint(cfg)
+    with open(path) as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("fp") == fp and isinstance(e.get("result"), dict):
+                out[e["strategy_id"]] = e["result"]
+    return out
+
+
+def compute_one(conn, sid: str, run_id, cfg: dict, bench) -> dict:
+    try:
+        res = verdict.compute_strategy(conn, sid, cfg=cfg, bench_series_for=bench)
+    except Exception as e:  # noqa: BLE001 — a strategy error never aborts the fleet
+        _log(f"{sid}: compute failed ({type(e).__name__}: {e}) → unverifiable")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return error_result(sid, run_id, e, cfg), False
+    return normalise(res), True
+
+
+# ── output ──────────────────────────────────────────────────────────────────
+def _f(x, fmt):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return "—"
+    return format(v, fmt) if math.isfinite(v) else "—"
+
+
+def _why(st: dict) -> str:
+    rs = st.get("reasons") or {}
+    bits = []
+    if rs.get("error"):
+        bits.append(rs["error"])
+    elif rs.get("precedence") not in (None, "judged"):
+        bits.append(str(rs["precedence"]))
+    if rs.get("judge"):
+        bits.append("; ".join(map(str, rs["judge"])))
+    if rs.get("note"):
+        bits.append(str(rs["note"]))
+    return ("  (" + " | ".join(bits) + ")") if bits else ""
+
+
+def format_table(results: list, labels: dict, finalised: bool) -> str:
+    lines = []
+    for r in results:
+        sid = r["strategy_id"]
+        sv = r.get("verdict") if finalised else "n/a (no critical p)"
+        rid = str(r.get("run_id") or "—")[:8]
+        lines.append(f"{sid} [{labels.get(sid, '?')}] run={rid} verdict={sv}")
+        for rg in REGIMES:
+            st = (r.get("rows") or {}).get(rg)
+            if st is None:
+                continue
+            q = _f(st.get("q_luck"), ".4f") if finalised else "n/a"
+            v = st.get("verdict") if finalised else "n/a"
+            lines.append(
+                f"    {rg:<13} n={int(st.get('n_trades') or 0):>6} "
+                f"sharpe={_f(st.get('sharpe'), '>6.2f')} p_luck={_f(st.get('p_luck'), '.4f')} "
+                f"q_luck={q} p_pos={_f(st.get('p_pos'), '.3f')} "
+                f"p_beat={_f(st.get('p_beat_bench'), '.3f')} -> {v}{_why(st)}")
+    return "\n".join(lines)
+
+
+def format_actions(actions: list) -> str:
+    if not actions:
+        return "planned actions: none"
+    out = [f"planned actions: {len(actions)}"]
+    for a in actions:
+        out.append(f"    {a['action']:<9} {a['strategy_id']} {a.get('regime') or ''}".rstrip())
+    return "\n".join(out)
+
+
+def summary_line(results: list, *, counts: dict, gate_on: bool, critical, elapsed: float) -> str:
+    n = {v: 0 for v in verdict.VERDICTS}
+    for r in results:
+        if r.get("verdict") in n:
+            n[r["verdict"]] += 1
+    cp = "none" if critical is None else f"{float(critical):.6g}"
+    return (f"mc_validation: strategies={len(results)} pass={n['pass']} fail={n['fail']} "
+            f"insufficient={n['insufficient']} unverifiable={n['unverifiable']} "
+            f"unsupported={n['unsupported']} cells_off={int(counts.get('cell_off', 0))} "
+            f"deprecated={int(counts.get('deprecate', 0))} gate={'on' if gate_on else 'off'} "
+            f"critical_p={cp} elapsed_s={elapsed:.1f}")
+
+
+def _selfproof_lines(sp: dict) -> list:
+    fx = (sp.get("detail") or {}).get("fixture") or {}
+    facts = ", ".join(f"{k}={fx[k]}" for k in sorted(fx))
+    return [f"selfproof: ok={bool(sp.get('ok'))} null={_f(sp.get('null_pass_rate'), '.3f')} "
+            f"clustered_null={_f(sp.get('clustered_null_pass_rate'), '.3f')} "
+            f"planted={_f(sp.get('planted_pass_rate'), '.3f')} "
+            f"seeds={(sp.get('detail') or {}).get('seeds')} "
+            f"elapsed_s={(sp.get('detail') or {}).get('elapsed_s')}",
+            f"selfproof fixture: {facts}"]
+
+
+def _digest_lines(results, actions, sp_lines, extra) -> list:
+    lines = list(sp_lines)
+    bad = [f"{r['strategy_id']}={r.get('verdict')}" for r in results
+           if r.get("verdict") not in ("pass", None)]
+    if bad:
+        lines.append("not pass: " + ", ".join(bad))
+    if actions:
+        lines.append("actions: " + ", ".join(
+            f"{a['action']} {a['strategy_id']}{(' ' + a['regime']) if a.get('regime') else ''}"
+            for a in actions))
+    return lines + list(extra)
+
+
+# ── gate + follow-ups (shared by both modes) ────────────────────────────────
+def gate_step(conn, results: list, *, dry_run: bool, no_gate: bool) -> tuple:
+    actions = gate.plan_actions(conn, results)
+    print(format_actions(actions), flush=True)
+    really = not dry_run and not no_gate and gate.gate_enabled()
+    counts = gate.apply_actions(conn, actions, dry_run=not really)
+    return actions, counts, really
+
+
+# ── modes ───────────────────────────────────────────────────────────────────
+def run_all(args) -> int:
+    t0 = time.monotonic()
+    now = _now_utc()
+    if in_compute_window(now) and not args.force_window:
+        _log("refusing to start inside the weekday 19:45–21:30Z compute window "
+             "(use --force-window to override)")
+        return RC_WINDOW
+    lock = acquire_lock()
+    if lock is None:
+        _log(f"another MC validation holds {LOCK_PATH}; refusing (rc={RC_LOCKED})")
+        return RC_LOCKED
+    conn = _connect()
+    try:
+        cfg = verdict.load_cfg(conn)
+        sp_lines = ["selfproof: skipped (--skip-selfproof)"]
+        if not args.skip_selfproof:
+            sp = selfproof.run_selfproof(seeds=int(args.selfproof_seeds), cfg=cfg)
+            sp_lines = _selfproof_lines(sp)
+            for ln in sp_lines:
+                print(ln, flush=True)
+            if not sp.get("ok"):
+                _log("self-proof FAILED — no verdicts computed, nothing gated")
+                line = summary_line([], counts={}, gate_on=False, critical=None,
+                                    elapsed=time.monotonic() - t0)
+                print(line, flush=True)
+                if not args.dry_run:
+                    _post_digest("[MC] ABORTED — self-proof failed. " + line, sp_lines)
+                return RC_SELFPROOF
+        else:
+            print(sp_lines[0], flush=True)
+
+        rows = _primary_rows(conn)
+        targets = select_targets(rows, _manifest_states())
+        approved = approved_ids_of(rows)
+        labels = {r["sid"]: (r.get("status") or "unregistered") + (" sleeve" if r.get("sleeve") else "")
+                  for r in rows}
+        ck = checkpoint_path(args.resume, now)
+        cached = checkpoint_load(ck, cfg) if args.resume else {}
+        _log(f"targets={len(targets)} approved_family={len(approved)} "
+             f"checkpoint={ck}{' (resume: %d cached)' % len(cached) if args.resume else ''}")
+
+        bench = verdict.make_bench_series_for(conn)
+        results, computed = [], 0
+        for i, t in enumerate(targets):
+            sid = t["sid"]
+            hit = cached.get(sid)
+            if hit is not None and hit.get("run_id") == t["run_id"]:
+                results.append(hit)
+                continue
+            if args.limit is not None and computed >= int(args.limit):
+                left = len(targets) - i
+                _log(f"--limit {args.limit} reached: {left} strategies not computed; "
+                     f"no finalisation — rerun with --resume")
+                return RC_OK
+            ts = time.monotonic()
+            res, ok = compute_one(conn, sid, t["run_id"], cfg, bench)
+            if ok and not args.dry_run:
+                checkpoint_append(ck, res, cfg)
+            results.append(res)
+            computed += 1
+            _log(f"{sid}: computed in {time.monotonic() - ts:.1f}s ({i + 1}/{len(targets)})")
+            del res
+            gc.collect()
+
+        critical = verdict.finalize_fleet(results, approved_ids=approved, cfg=cfg)
+        if not args.dry_run:
+            verdict.persist(conn, results, dry_run=False)
+            _store_critical_p(conn, critical)
+        print(format_table(results, labels, finalised=True), flush=True)
+        actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
+                                            no_gate=args.no_gate)
+        rc, extra = RC_OK, []
+        if really and (counts.get("cell_off", 0) + counts.get("deprecate", 0)) > 0:
+            rc_a, rc_w = _run_followups()
+            extra.append(f"activation_assigner rc={rc_a} strategy_weights rc="
+                         f"{'skipped' if rc_w is None else rc_w}")
+            if rc_a != 0 or (rc_w or 0) != 0:
+                extra.append("FOLLOW-UP FAILED — eligibility/weights may be stale")
+                rc = RC_FOLLOWUP
+            for ln in extra:
+                print(ln, flush=True)
+        line = summary_line(results, counts=counts, gate_on=really, critical=critical,
+                            elapsed=time.monotonic() - t0)
+        print(line, flush=True)
+        if not args.dry_run:
+            _post_digest("[MC] " + line, _digest_lines(results, actions, sp_lines, extra))
+        return rc
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        lock.close()
+
+
+def run_strategies(args) -> int:
+    t0 = time.monotonic()
+    lock = acquire_lock()
+    if lock is None:
+        _log(f"another MC validation holds {LOCK_PATH}; exiting 0 (no queueing)")
+        return RC_OK
+    conn = _connect()
+    try:
+        cfg = verdict.load_cfg(conn)
+        critical = cfg.get("bh_critical_p")
+        if critical is None and not args.dry_run:
+            _log(f"no stored {CRITICAL_KEY} (no fleet run yet) — refusing to judge/gate "
+                 f"single strategies; run --all first")
+            print(summary_line([], counts={}, gate_on=False, critical=None,
+                               elapsed=time.monotonic() - t0), flush=True)
+            return RC_OK
+        rows = {r["sid"]: r for r in _primary_rows(conn)}
+        labels = {sid: (r.get("status") or "unregistered") + (" sleeve" if r.get("sleeve") else "")
+                  for sid, r in rows.items()}
+        bench = verdict.make_bench_series_for(conn)
+        results = []
+        for sid in dict.fromkeys(args.strategy):
+            res, _ = compute_one(conn, sid, (rows.get(sid) or {}).get("run_id"), cfg, bench)
+            results.append(res)
+            gc.collect()
+        counts, really, actions = {}, False, []
+        if critical is None:
+            _log(f"no stored {CRITICAL_KEY}: printing p-values only (dry run)")
+            print(format_table(results, labels, finalised=False), flush=True)
+        else:
+            for r in results:
+                verdict.finalize_single(r, float(critical), cfg)
+            if not args.dry_run:
+                verdict.persist(conn, results, dry_run=False)
+            print(format_table(results, labels, finalised=True), flush=True)
+            actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
+                                                no_gate=args.no_gate)
+        line = summary_line(results, counts=counts, gate_on=really, critical=critical,
+                            elapsed=time.monotonic() - t0)
+        print(line, flush=True)
+        if really and (counts.get("cell_off", 0) + counts.get("deprecate", 0)) > 0:
+            _post_digest("[MC single] " + line, _digest_lines(results, actions, [], []))
+        return RC_OK
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        lock.close()
+
+
+def run_resurrect(args) -> int:
+    actor = args.actor or ""
+    if not actor.startswith("operator:"):
+        _log("--resurrect requires --actor operator:<name>")
+        return RC_USAGE
+    if args.dry_run:
+        _log(f"dry-run: would resurrect {args.resurrect} as {actor}")
+        return RC_OK
+    conn = _connect()
+    try:
+        gate.resurrect(conn, args.resurrect, actor=actor)
+        _log(f"resurrected {args.resurrect} (manifest → candidate, registry → "
+             f"pending_approval, verdicts superseded) by {actor}")
+        return RC_OK
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Monte Carlo strategy validation (Stage 1)")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--all", action="store_true")
+    mode.add_argument("--strategy", action="append", metavar="SID")
+    mode.add_argument("--resurrect", metavar="SID")
+    ap.add_argument("--actor", default=None, help="operator:<name> (required by --resurrect)")
+    ap.add_argument("--no-gate", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--skip-selfproof", action="store_true")
+    ap.add_argument("--selfproof-seeds", type=int, default=120)
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--force-window", action="store_true")
+    return ap
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.resurrect:
+        return run_resurrect(args)
+    if args.all:
+        return run_all(args)
+    return run_strategies(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

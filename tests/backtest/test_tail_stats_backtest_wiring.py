@@ -101,7 +101,7 @@ def _regimes_series(regime='LOW_VOL', periods=40):
 
 
 def _run(trades, *, commit=False, env=None, subprocess_mock=None,
-         generate_tearsheet=True):
+         generate_tearsheet=True, mc_hook_mock=None):
     """Run unified_backtest.run_backtest with all IO mocked; returns
     (run_id, execute_values_calls, subprocess_mock).
 
@@ -153,6 +153,9 @@ def _run(trades, *, commit=False, env=None, subprocess_mock=None,
                                    side_effect=_capture_execute_values))
         stack.enter_context(patch('backtest.unified_backtest.subprocess.run', subprocess_mock))
         stack.enter_context(patch('backtest.backtest_panel.rebuild', create=True))
+        # MC primary-run hook (2026-12-08): never spawn a real child from tests.
+        stack.enter_context(patch('montecarlo.hook.spawn_on_primary_run',
+                                   mc_hook_mock if mc_hook_mock is not None else MagicMock()))
         run_id = ub.run_backtest('zzt_stub_tailstats', conn=mock_conn, commit=commit,
                                   generate_tearsheet=generate_tearsheet)
 
@@ -260,6 +263,30 @@ def test_tearsheet_subprocess_failure_is_swallowed(capsys):
     assert run_id  # run_backtest did not raise
     out = capsys.readouterr().out
     assert '[tearsheet] skipped' in out
+
+
+# ── MC primary-run hook (2026-12-08) ────────────────────────────────────────
+
+def test_mc_hook_fires_once_for_committed_primary_run():
+    trades = _synthetic_trades(n=25)
+    hook = MagicMock(return_value=True)
+    run_id, _, _ = _run(trades, commit=True, mc_hook_mock=hook)
+    hook.assert_called_once_with('zzt_stub_tailstats', run_id, primary=True)
+
+
+def test_mc_hook_not_fired_for_ephemeral_run():
+    trades = _synthetic_trades(n=25)
+    hook = MagicMock(return_value=True)
+    _run(trades, commit=False, mc_hook_mock=hook)
+    assert hook.call_count == 0
+
+
+def test_mc_hook_failure_never_fails_the_backtest(capsys):
+    trades = _synthetic_trades(n=25)
+    hook = MagicMock(side_effect=RuntimeError('spawn exploded'))
+    run_id, _, _ = _run(trades, commit=True, mc_hook_mock=hook)
+    assert run_id
+    assert 'mc hook skipped' in capsys.readouterr().out
 
 
 # ── fleet-scale cost fix: --all-live must never fire the subprocess ────────

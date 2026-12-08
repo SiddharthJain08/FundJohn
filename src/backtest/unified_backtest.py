@@ -2244,6 +2244,14 @@ def run_backtest(strategy_id: str, *,
             _rebuild_panel(strategy_id)
         except Exception as _e:
             print(f'[unified_backtest] panel rebuild skipped: {_e}')
+        # Monte Carlo verdict for the new primary run (every committed run is
+        # INSERTed primary_window=TRUE above). Detached, MemoryMax-capped,
+        # never awaited, never raises; kill switch OPENCLAW_MC_ON_PRIMARY_RUN=0.
+        try:
+            from montecarlo import hook as _mc_hook
+            _mc_hook.spawn_on_primary_run(strategy_id, run_id, primary=True)
+        except Exception as _e:
+            print(f'[unified_backtest] mc hook skipped: {_e}')
         # Best-effort per-run tearsheet (task P3+R3, 2026-08-24). A subprocess
         # with a hard timeout so a hung/slow render can never wedge the
         # backtest (2-core box).
