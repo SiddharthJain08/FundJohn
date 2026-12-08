@@ -547,3 +547,37 @@ true. Where §7 and this section differ, this section wins.
   objective is exposure-blind; scales compose again on every re-search
   (bounded by the clamps); max hold and per-regime search are not built; step
   5b's keep-test is still Sharpe-based.
+
+## 17. Stage 3 amendments (2026-12-08, before build)
+
+Grounding §8 against the code changed it. Where §8 and this section differ,
+this section wins.
+
+1. **Tuned parameters get their own store.** Only the live loader reads
+   registry `parameters`; every backtest instantiates with
+   `default_parameters()`, and the registry column is a mixed metadata bag that
+   one upsert replaces wholesale. A winner written there would trade live and
+   never be backtested. New table `strategy_tuned_params` (migration 175, with
+   an append-only change log); `run_backtest` and the live loader both merge it
+   over the defaults. No row = unchanged behaviour.
+2. **Queued, not in the staging lane.** 16 full backtests are ~3 h at the
+   fleet median (10.7 min) against a 90-min lane. The search runs from
+   `--param-search-backlog` (unit files documented, not installed).
+3. **Variants are isolated subprocesses** (one at a time, 4500M cap, 45-min
+   timeout) that backtest uncommitted, extract the daily series and roll back;
+   finished variants are cached so an interrupted search resumes.
+4. **Selection** = Stage 2's gates as built (PBO < 0.30, paired bootstrap
+   ≥ 0.90, White reality check p ≤ 0.05; no DSR). Plateau preference = the
+   variant's median out-of-sample rank averaged with its 2 nearest neighbours
+   in normalised parameter space. All variants share the base run's end date.
+5. **Apply** = the winner's own deferred-commit run must beat the defaults
+   variant of the same search by ≥ 0.10 Sharpe; the run and the tuned row
+   commit in one transaction; the new run's verdict is computed in-process.
+6. **Live strategies are not auto-changed.** The staging approver promotes
+   right after the first backtest, so a search may land on a live strategy:
+   the backlog applies only to non-approved strategies; an approved one is
+   recorded as `candidate` and applied by an explicit `--param-search SID`.
+7. **Stage 2 does not chain at research time** (it needs an approved strategy
+   with eligible cells and ≥ 300 trades); its own backlog picks the strategy up.
+8. **Own lock** (`logs/.mc_param_search.lock`) so primary-run verdict hooks
+   keep working during a multi-hour search.
