@@ -10150,6 +10150,8 @@ function _saRenderApplied(applied) {
     const changes = [
       _delta('stop',   a.stop_before,     a.stop_after,     fmt),
       _delta('target', a.target_before,   a.target_after,   fmt),
+      _delta('stop×',   a.stop_scale_before,   a.stop_scale_after,   (v) => (v == null ? '—' : Number(v).toFixed(2))),
+      _delta('target×', a.target_scale_before, a.target_scale_after, (v) => (v == null ? '—' : Number(v).toFixed(2))),
       _delta('size',   a.size_before,     a.size_after,     (v) => (v == null ? '—' : Number(v).toFixed(2))),
       _delta('hold',   a.hold_before,     a.hold_after,     (v) => (v == null ? '—' : v + 'd')),
       _delta('elig',   a.eligible_before, a.eligible_after, (v) => (v == null ? '—' : String(v))),

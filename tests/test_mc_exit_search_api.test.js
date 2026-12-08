@@ -27,3 +27,15 @@ test('loader maps rows, filters on stage/superseded, fails open', async () => {
   try { assert.deepStrictEqual(await loadExitSearches(async () => { throw new Error('x'); }), []); }
   finally { console.warn = w; }
 });
+test('recent-changes route + render carry the stop/target scale deltas', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const route = fs.readFileSync(path.join(__dirname, '../src/channels/api/routes_regime_proposals.js'), 'utf8');
+  for (const k of ['stop_scale_before', 'stop_scale_after', 'target_scale_before', 'target_scale_after']) {
+    assert.ok(route.includes(' AS ' + k), k);
+  }
+  assert.ok(/before_row->>'stop_scale'/.test(route) && /after_row ->>'target_scale'/.test(route));
+  const srv = fs.readFileSync(path.join(__dirname, '../src/channels/api/server.js'), 'utf8');
+  assert.ok(srv.includes("_delta('stop×',   a.stop_scale_before,   a.stop_scale_after"));
+  assert.ok(srv.includes("_delta('target×', a.target_scale_before, a.target_scale_after"));
+});
