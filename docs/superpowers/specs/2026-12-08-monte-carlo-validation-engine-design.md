@@ -461,3 +461,40 @@ degenerate run, 8 interlock.
 - Crypto primary runs older than the 2026-11-23 bar backfill, and any
   strategy with per-signal hold caps, come out `unverifiable` until
   re-backtested.
+
+## 15. Stage 2 amendments (2026-12-08, before build)
+
+Grounding §7 against the code showed four things it assumed that are not
+true. Where §7 and this section differ, this section wins.
+
+1. **Scale, not absolute.** `strategy_regime_params.stop_pct / target_pct`
+   and the backtest `param_override` are absolute fractions that REPLACE every
+   trade's geometry, so a confirming run would test a flat stop while the
+   replay tested "× k of the trade's own stop". Stage 2 adds
+   `stop_scale` / `target_scale` (migration 174): final distance = (absolute
+   override if set, else the strategy's own distance) × scale, NULL = × 1,
+   applied by the one override function the backtest and the live engine
+   share. NULL scales are byte-identical to today.
+2. **No "no target".** Live brackets always carry a take-profit leg and the
+   executor maps a non-finite target to a ±1 % bracket. The target axis is
+   {0.5, 1, 1.5, 2, 3, 4}.
+3. **No max-hold axis.** The live engine enforces max hold only for exit-hook
+   strategies; for the rest a max-hold change would alter backtests and
+   nothing else. Grid = 6 × 6 = 36 variants; DSR uses 36 trials.
+4. **One scale pair per strategy, over its live cells.** The search set is the
+   judged trades entered in currently eligible cells (≥ 300), and the chosen
+   pair is written to those cells. The per-regime search of §7 is deferred.
+5. **Open positions are not re-anchored.** `stop_reattach` re-applies each
+   submission's own stop distance daily, so a one-off broker replace would be
+   reverted; new geometry reaches new signals only. No broker calls.
+6. **Confirming run** reuses the coupling module's deferred-commit helpers;
+   because a deferred commit skips the primary-run hook, the exit search
+   computes the new run's verdict itself.
+7. **Kept as is:** `OPENCLAW_BACKTEST_COUPLED_RECS=1` (it gates every override
+   read, scales included); existing `size_scalar` values (the live sizer still
+   reads them — resetting them is an operator decision); step 5b's Sharpe
+   keep-test (a verdict on an uncommitted run needs Stage 3's in-memory path).
+8. **Saturday script:** steps 2 (critique — read only by step 3), 3, 4 and 4b
+   are removed and replaced by one `--exit-search-backlog` step; step 1 memos
+   stay (chat, research page and paper hunt read them) but stop writing
+   size/eligibility proposals unless `OPENCLAW_REVIEW_PROPOSALS=1`.
