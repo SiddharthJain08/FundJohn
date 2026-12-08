@@ -203,10 +203,40 @@ def test_geometry_round_trip(bars, monkeypatch, direction):
     _assert_same(got, exp)
 
 
-def test_geometry_absent_legs_and_max_hold_exit():
+def test_geometry_absent_legs_and_outcome_independent():
     t = {"direction": "long", "entry_price": 100.0, "signal_stop": None,
          "signal_target": 0.0, "exit_reason": "max_hold", "holding_days": 9}
     sf, tf, mh = geometry_of(t, 21)
     assert math.isnan(sf) and math.isnan(tf)
-    # a time-cap exit reveals the trade's own cap (per-signal hold_cap ≤ run max)
-    assert mh == 9
+    # geometry never reads the trade's outcome: the cap is the run default
+    assert mh == 21
+
+
+@pytest.mark.parametrize("fill_model", ["close", "open"])
+def test_legacy_t_plus_1_fill_models(bars, monkeypatch, fill_model):
+    """close: fill at close[t+1], walk from t+2; open: fill at open[t+1] and
+    the fill bar's own H/L are in the walk (include_entry_bar=True)."""
+    monkeypatch.setenv("OPENCLAW_BT_GAP_FILL", "open")
+    monkeypatch.setenv("OPENCLAW_BT_DOUBLE_TOUCH", "stop")
+    rng = np.random.default_rng(7)
+    n = 120
+    tk = [TICKERS[k] for k in rng.integers(0, 3, n)]
+    ei = rng.integers(0, N_BARS - 1, n)          # t+1 must exist (engine skips otherwise)
+    di = rng.choice([-1, 1], n)
+    sf = rng.uniform(0.005, 0.06, n)
+    tf = rng.uniform(0.005, 0.12, n)
+    hd = rng.integers(1, 30, n)
+    cfg = {**_cfg(), "fill_model": fill_model}
+    got = replay(BarStore(bars), tk, ei, di, sf, tf, hd, run_config=cfg)
+    col = "open" if fill_model == "open" else "close"
+    for k in range(n):
+        b = bars[tk[k]]
+        fi = int(ei[k]) + 1
+        entry = float(b[col].iloc[fi])
+        stop, tgt = _levels(entry, int(di[k]), float(sf[k]), float(tf[k]))
+        exp = simulate_trade(b, b.index[fi], int(di[k]), entry, stop, tgt, int(hd[k]),
+                             include_entry_bar=(fill_model == "open"),
+                             slippage_bps=BPS[tk[k]])
+        _assert_same(got[k], exp, f"case {k}")
+        assert got[k]["entry_price"] == entry
+        assert pd.Timestamp(got[k]["entry_date"]) == b.index[fi]

@@ -146,9 +146,8 @@ def geometry_of(trade: dict, max_hold_default: int) -> tuple:
     Stored `signal_stop`/`signal_target` are the levels simulate_trade walked
     (already re-anchored to the fill and override-adjusted), so the fractions
     are their distances from the stored `entry_price`. NaN = that leg absent.
-    max_hold: a 'max_hold' exit reveals the trade's own time cap (the open-book
-    per-signal hold_cap may sit below the run's max_hold_days); any other exit
-    gets `max_hold_default`."""
+    max_hold is always `max_hold_default` (the run's max_hold_days): geometry
+    is a pure function of the stored inputs, never of the trade's outcome."""
     d = _direction(trade.get("direction"))
     e = _level(trade.get("entry_price"))
     s = _level(trade.get("signal_stop"))
@@ -159,14 +158,7 @@ def geometry_of(trade: dict, max_hold_default: int) -> tuple:
             sf = (e - s) / e if d > 0 else (s - e) / e
         if t is not None:
             tf = (t - e) / e if d > 0 else (e - t) / e
-    mh = int(max_hold_default)
-    try:
-        hd = int(trade.get("holding_days") or 0)
-    except (TypeError, ValueError):
-        hd = 0
-    if trade.get("exit_reason") == "max_hold" and hd > 0:
-        mh = hd
-    return sf, tf, mh
+    return sf, tf, int(max_hold_default)
 
 
 # ── replay ──────────────────────────────────────────────────────────────────
