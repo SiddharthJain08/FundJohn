@@ -476,3 +476,48 @@ class TestBenchmarkSleeveAlwaysOn(unittest.TestCase):
                          threshold=1.0, min_trades=100)
         self.assertTrue(any('rule=qualifies(>0·classDD·trades)+bench_relative' in str(p)
                             for sql, p in cur2.executed if 'strategy_regime_param_changes' in sql))
+
+
+# ── MC verdict hard-off (Monte Carlo Stage 1, Task 8) ───────────────────────
+class TestMcFailedCells(unittest.TestCase):
+    """A cell whose current MC verdict is `fail` is forced ineligible whatever
+    the bench comparison says (and never switched back ON); an empty set
+    leaves the judgment untouched; benchmark sleeves stay always-on."""
+    ROWS = [_regime_row(r, 2.0, 300) for r in aa.CANONICAL_REGIMES]   # all clear the bench
+
+    def test_failed_cell_forced_off_and_audited(self):
+        prior_rows = [_prior_row(r, True) for r in aa.CANONICAL_REGIMES]
+        conn = FakeConn(responses=[{'run_id': 'r1'}, [], self.ROWS, prior_rows])
+        result = aa.apply_one(conn, 'ZZT1', dry_run=False, mc_failed={'HIGH_VOL'})
+        self.assertEqual(result['new'], {'LOW_VOL': True, 'TRANSITIONING': True,
+                                         'HIGH_VOL': False, 'CRISIS': True})
+        self.assertEqual(result['actions']['HIGH_VOL'], 'deactivated')
+        self.assertEqual(result['diag']['HIGH_VOL']['rule'], 'mc_verdict_fail')
+        reasons = [p for sql, p in conn.executed if 'strategy_regime_param_changes' in sql]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn('rule=mc_verdict_fail', str(reasons[0]))
+
+    def test_failed_cell_never_switched_back_on(self):
+        prior_rows = [_prior_row(r, False) for r in aa.CANONICAL_REGIMES]
+        conn = FakeConn(responses=[{'run_id': 'r1'}, [], self.ROWS, prior_rows])
+        result = aa.apply_one(conn, 'ZZT1', dry_run=True, mc_failed={'LOW_VOL', 'CRISIS'})
+        self.assertFalse(result['new']['LOW_VOL'])
+        self.assertFalse(result['new']['CRISIS'])
+        self.assertEqual(result['actions']['LOW_VOL'], 'unchanged')
+        self.assertEqual(result['actions']['TRANSITIONING'], 'activated')
+
+    def test_empty_set_is_unchanged(self):
+        prior_rows = [_prior_row(r, True) for r in aa.CANONICAL_REGIMES]
+        base = aa.apply_one(FakeConn(responses=[{'run_id': 'r1'}, [], self.ROWS, prior_rows]),
+                            'ZZT1', dry_run=True)
+        with_empty = aa.apply_one(FakeConn(responses=[{'run_id': 'r1'}, [], self.ROWS, prior_rows]),
+                                  'ZZT1', dry_run=True, mc_failed=set())
+        self.assertEqual(base, with_empty)
+        self.assertTrue(all(base['new'].values()))
+
+    def test_sleeve_stays_always_on(self):
+        prior_rows = [_prior_row(r, True) for r in aa.CANONICAL_REGIMES]
+        conn = FakeConn(responses=[{'run_id': 'r1'}, [], self.ROWS, prior_rows])
+        result = aa.apply_one(conn, 'S_beta_spy', dry_run=True, always_on=True,
+                              mc_failed={'HIGH_VOL'})
+        self.assertTrue(all(result['new'].values()))

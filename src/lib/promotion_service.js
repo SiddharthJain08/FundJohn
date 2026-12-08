@@ -62,6 +62,30 @@ async function _isBenchmarkSleeve(dbQuery, sid) {
     return !!(r && r.rows && r.rows.length > 0);
   } catch (_) { return false; }
 }
+// ── Monte Carlo Stage 1 gate ────────────────────────────────────────────────
+// Promotion requires the CURRENT strategy-level MC verdict != 'fail'. The
+// strategy-level rule mirrors montecarlo/verdict.py judge_strategy: any 'pass'
+// row => pass, else any 'fail' row => fail (insufficient / unverifiable /
+// unsupported / no rows promote as before). OPENCLAW_MC_GATE=0 = report-only
+// (check skipped). A query error fails OPEN (logged) so an un-migrated box
+// never stops promotions. Benchmark sleeves are exempt (looked up only when
+// the verdict is fail).
+function mcGateEnabled() { return process.env.OPENCLAW_MC_GATE !== '0'; }
+async function _mcVerdictFails(dbQuery, sid) {
+  if (!mcGateEnabled()) return false;
+  let rows;
+  try {
+    const r = await dbQuery(
+      `SELECT regime, verdict FROM strategy_mc_verdicts_current WHERE strategy_id = $1`, [sid]);
+    rows = (r && r.rows) || [];
+  } catch (e) {
+    console.warn(`[promotion] MC verdict lookup failed for ${sid} (${e.message}); promotion proceeds`);
+    return false;
+  }
+  const vals = rows.map(x => x.verdict);
+  if (vals.includes('pass') || !vals.includes('fail')) return false;
+  return !(await _isBenchmarkSleeve(dbQuery, sid));
+}
 // One config query for both keys. Returns { bench: {regime: number}, excess }
 // with EVERY canonical regime present. One console.warn per call lists every
 // regime that fell back to BENCH_FALLBACK.
@@ -265,6 +289,7 @@ async function computeQualifyingRegimes({ dbQuery, sid, instrumentClass }) {
   const run = await _latestPrimaryRun(dbQuery, sid);
   const out = { hasRun: run.hasRun, runId: run.runId, thresholds, qualifying: [], diag: {} };
   if (!run.hasRun) return out;
+  if (await _mcVerdictFails(dbQuery, sid)) { out.mc_verdict_fail = true; return out; }
   if (run.exitHook && !exitHookLiveEnabled()) { out.exit_hook_live_disabled = true; return out; }
   if (run.leanedOnIntraday && !intradayExitLiveEnabled()) { out.intraday_exit_live_disabled = true; return out; }
   if (await _holdCapMismatch(dbQuery, sid, run)) { out.exit_hook_hold_cap_mismatch = true; return out; }
@@ -298,6 +323,9 @@ async function evaluatePromotionGate({ dbQuery, sid, instrumentClass, force, eli
   // force=true still bypasses everything.
   if (!run.hasRun) {
     return { pass: false, failedGates: ['no_backtest'], sharpe, maxDd, thresholds, qualifyingRegimes: [] };
+  }
+  if (await _mcVerdictFails(dbQuery, sid)) {
+    return { pass: false, failedGates: ['mc_verdict_fail'], sharpe, maxDd, thresholds, qualifyingRegimes: [] };
   }
   if (run.exitHook && !exitHookLiveEnabled()) {
     return { pass: false, failedGates: ['exit_hook_live_disabled'], sharpe, maxDd, thresholds, qualifyingRegimes: [] };

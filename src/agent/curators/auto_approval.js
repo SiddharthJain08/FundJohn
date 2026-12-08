@@ -127,7 +127,8 @@ async function sweepCandidates({ log, dryRun, apiBase }) {
           promoted.push({ sid, qualifying: q.qualifying });
           log(`  WOULD PROMOTE ${sid} → live in [${q.qualifying.join(', ')}]`);
         } else {
-          blocked.push({ sid, failed_gates: q.exit_hook_live_disabled ? ['exit_hook_live_disabled']
+          blocked.push({ sid, failed_gates: q.mc_verdict_fail ? ['mc_verdict_fail']
+            : q.exit_hook_live_disabled ? ['exit_hook_live_disabled']
             : (q.exit_hook_hold_cap_mismatch ? ['exit_hook_hold_cap_mismatch']
             : (q.hasRun ? ['no_qualifying_regime'] : ['no_backtest'])) });
         }

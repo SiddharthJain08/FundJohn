@@ -135,6 +135,8 @@ CONFIG_KEY_BENCH_SHARPE_CRYPTO = 'strategy_activation_bench_sharpe_crypto'
 # nothing (spec §1: "sleeve id ... not hard-coded; fall back to the literal
 # only if the registry lookup fails").
 BENCH_SLEEVE_PARAM_KEY = 'benchmark_sleeve'
+# Audit rule for a cell forced OFF by a current Monte Carlo `fail` verdict.
+MC_FAIL_RULE = 'mc_verdict_fail'
 BENCH_SLEEVE_FALLBACK_ID = 'S_beta_spy'
 BENCH_SLEEVE_CLASS_KEY = 'instrument_class'   # registry parameters key; absent = equity
 # min_trades resolution order (most specific wins):
@@ -1107,12 +1109,33 @@ def _apply_regime(cur, strategy_id: str, regime_state: str, new_eligible: bool,
     return action
 
 
+def _mc_failed_cells(conn, strategy_id: str) -> set:
+    """montecarlo.gate.mc_failed_cells, fail-open (empty set) on any error --
+    including an import error -- so activation never stalls on the MC gate."""
+    try:
+        from montecarlo.gate import mc_failed_cells
+        return mc_failed_cells(conn, strategy_id)
+    except Exception as e:
+        _log(f'  mc verdict lookup failed for {strategy_id} ({e}); no MC hard-off')
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return set()
+
+
 def apply_one(conn, strategy_id: str, *,
              dry_run: bool = False, min_trades: Optional[int] = None,
              instrument_class: str = 'equity',
              always_on: bool = False, bench: Optional[dict] = None,
-             excess: float = 0.0) -> dict:
+             excess: float = 0.0, mc_failed: Optional[set] = None) -> dict:
     """Compute + (unless dry_run) write eligibility for one strategy.
+
+    mc_failed (Monte Carlo Stage 1 gate): regime cells whose CURRENT MC
+    verdict is `fail` (montecarlo.gate.mc_failed_cells, loaded by main()).
+    Those cells are forced ineligible whatever the bench comparison says --
+    so they are never switched back ON -- with audit rule 'mc_verdict_fail'.
+    Benchmark sleeves (always_on) are exempt. None/empty = no change.
 
     Returns: {status: 'ok'|'skipped_no_run', strategy_id, prior, new, diag,
     actions}. 'prior'/'new' are {regime_state: bool_or_None} (None = never
@@ -1160,6 +1183,14 @@ def apply_one(conn, strategy_id: str, *,
                                       prior_eligible, always_on, excess=excess)
     # rows was non-empty (checked above), so diag/eligible_by_regime are
     # never None here.
+    if mc_failed and not always_on:
+        for r in CANONICAL_REGIMES:
+            if r in mc_failed:
+                eligible_by_regime[r] = False
+                d = diag.setdefault(r, {})
+                d['eligible'] = False
+                d['band_applied'] = False
+                d['rule'] = MC_FAIL_RULE
 
     actions: dict[str, str] = {}
     if dry_run:
@@ -1189,6 +1220,7 @@ def apply_one(conn, strategy_id: str, *,
                     max_dd_pct=d.get('max_dd_pct'), instrument_class=instrument_class,
                     bench=eff_bench, excess=excess,
                     rule=('benchmark_sleeve_always_on' if always_on
+                          else MC_FAIL_RULE if d.get('rule') == MC_FAIL_RULE
                           else 'qualifies(>0·classDD·trades)+bench_relative+excess'))
             conn.commit()
         except Exception:
@@ -1542,7 +1574,9 @@ def main() -> int:
                           always_on=(sid in bench_ids),
                           bench=(crypto_vector if (crypto_vector is not None and _is_crypto)
                                  else bench_vector),
-                          excess=(resolved_excess_crypto if _is_crypto else resolved_excess))
+                          excess=(resolved_excess_crypto if _is_crypto else resolved_excess),
+                          mc_failed=(set() if sid in bench_ids
+                                     else _mc_failed_cells(conn, sid)))
         except Exception as e:
             _log(f'  ERROR {sid}: {e}')
             try:

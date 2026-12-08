@@ -20,6 +20,7 @@ function mk(sleeves, opts = {}) {
   const q = async (sql, params) => {
     calls.push(sql);
     if (/strategy_backtest_runs/.test(sql)) return { rows: [RUN] };
+    if (/strategy_mc_verdicts_current/.test(sql)) return { rows: [] };   // MC gate: no verdict rows
     if (/universe_shrink_metrics/.test(sql)) {
       if (opts.throwShrink) throw new Error('shrink down');
       return { rows: opts.shrink || [] };
