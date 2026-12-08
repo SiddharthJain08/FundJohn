@@ -100,6 +100,11 @@ def build_rows(trades: list, stored: dict, min_trades: int,
         cell = [t for t in trades if t.get("entry_regime") == reg]
         rows[reg] = _make_row(reg, cell, stored.get(reg), min_trades, parity_tol)
     rows[ALL] = _make_row(ALL, list(trades), stored.get(ALL), min_trades, parity_tol)
+    # No stored whole-window reference: the ALL row inherits a failure from any
+    # cell, otherwise it is judged on the cell checks alone (None).
+    if rows[ALL].stored_sharpe is None:
+        cells = [rows[r].parity_ok for r in CANONICAL_REGIMES]
+        rows[ALL].parity_ok = False if any(p is False for p in cells) else None
     return rows
 
 
@@ -174,6 +179,7 @@ def load_strategy_series(conn, strategy_id: str, *, parity_tol: float = None,
     par = cur.fetchone()
     use_chosen = chosen is not None and not (par is not None and par["parity_ok"] is False)
 
+    n_run_trades = len(trades)
     if use_chosen:
         tier = chosen["tier"]
         if tier != FULL_TIER:
@@ -187,6 +193,11 @@ def load_strategy_series(conn, strategy_id: str, *, parity_tol: float = None,
                         WHERE run_id=%s AND chosen""", (run_id,))
         stored = {("ALL" if r["regime_state"] == "TOTAL" else r["regime_state"]):
                   _as_float(r["sharpe"]) for r in cur.fetchall()}
+        # The stored TOTAL row is a regime-frequency blend (different
+        # methodology): never a parity reference. The run's whole-window
+        # total_sharpe is, but only when the judged set is the whole run.
+        stored[ALL] = (_as_float(run["total_sharpe"])
+                       if len(trades) == n_run_trades else None)
         trade_set = "chosen"
     else:
         cur.execute("""SELECT regime_state, sharpe FROM strategy_backtest_regimes

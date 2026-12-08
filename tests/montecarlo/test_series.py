@@ -83,3 +83,29 @@ def test_unsupported_config():
     assert series.unsupported_reason({"intraday_trades": 3})
     assert series.unsupported_reason({"methodology": "discovery", "intraday_trades": 0}) is None
     assert series.unsupported_reason(None) is None
+
+
+def test_all_without_stored_inherits_cell_failure():
+    tr = _two_regime()
+    st = _stored(tr)
+    del st["ALL"]
+    st["LOW_VOL"] += 0.5
+    rows = series.build_rows(tr, st, min_trades=5, parity_tol=0.10)
+    assert rows["ALL"].stored_sharpe is None
+    assert rows["ALL"].parity_ok is False
+
+
+def test_all_without_stored_and_clean_cells_is_none():
+    tr = _two_regime()
+    st = _stored(tr)
+    del st["ALL"]
+    rows = series.build_rows(tr, st, min_trades=5, parity_tol=0.10)
+    assert rows["ALL"].parity_ok is None
+
+
+def test_all_with_stored_compared_normally():
+    tr = _two_regime()
+    st = _stored(tr)
+    st["ALL"] += 0.5
+    rows = series.build_rows(tr, st, min_trades=5, parity_tol=0.10)
+    assert rows["ALL"].parity_ok is False
