@@ -345,6 +345,35 @@ def split_kept_errors(conn, results: list) -> tuple:
     return keep, kept
 
 
+def split_stale(conn, results: list) -> tuple:
+    """Residual F6: results whose run_id is no longer the strategy's current
+    primary run (gate._primary_run_id; a lookup error counts as stale) are
+    persisted enforced=False. -> (fresh, stale)."""
+    fresh, stale = [], []
+    for r in results:
+        try:
+            cur_rid = gate._primary_run_id(conn, r["strategy_id"])
+        except Exception as e:
+            _log(f"{r['strategy_id']}: primary-run lookup failed ({e}); treated as stale")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            cur_rid = None
+        ok = r.get("run_id") is not None and cur_rid is not None and str(r["run_id"]) == cur_rid
+        (fresh if ok else stale).append(r)
+    return fresh, stale
+
+
+def persist_enforced(conn, results: list, enforced: bool) -> None:
+    """Enforcement is per strategy: stale results are always non-enforced."""
+    fresh, stale = split_stale(conn, results) if enforced else (results, [])
+    verdict.persist(conn, fresh, dry_run=False, enforced=enforced)
+    if stale:
+        _log(f"stale results persisted NOT enforced: {', '.join(r['strategy_id'] for r in stale)}")
+        verdict.persist(conn, stale, dry_run=False, enforced=False)
+
+
 def deprecate_share(actions: list, results: list, approved: set) -> tuple:
     """(n_deprecate, denominator): the denominator is the approved non-sleeve
     strategies of this run whose strategy-level verdict is pass or fail."""
@@ -632,8 +661,7 @@ def run_all(args) -> int:
             return _finish(RC_WINDOW, {}, False, [], extra, len(stale), critical)
 
         if not args.dry_run:
-            verdict.persist(conn, to_persist, dry_run=False,
-                            enforced=(not no_gate and gate.gate_enabled()))
+            persist_enforced(conn, to_persist, not no_gate and gate.gate_enabled())
             _store_critical_p(conn, critical)
 
         stale = []
@@ -718,8 +746,7 @@ def run_strategies(args) -> int:
                 verdict.finalize_single(r, float(critical), cfg)
             if not args.dry_run:
                 to_persist, kept = split_kept_errors(conn, results)
-                verdict.persist(conn, to_persist, dry_run=False,
-                                enforced=(not args.no_gate and gate.gate_enabled()))
+                persist_enforced(conn, to_persist, not args.no_gate and gate.gate_enabled())
             print(format_table(results, labels, finalised=True), flush=True)
             actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
                                                 no_gate=args.no_gate, stale=stale)

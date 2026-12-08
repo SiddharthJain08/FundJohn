@@ -100,6 +100,14 @@ def env(monkeypatch, tmp_path):
         calls["current_runs"].append(sid)
         return set(state["current_runs"].get(sid, ()))
     monkeypatch.setattr(cli, "_current_verdict_run_ids", current_runs)
+
+    def primary_run(conn, sid):                 # residual F6: per-strategy enforcement
+        calls.setdefault("primary", []).append(sid)
+        if sid in state.get("primary_err", ()):
+            raise RuntimeError("lookup failed")
+        return state.get("primary", {}).get(
+            sid, next((r["run_id"] for r in state["rows"] if r["sid"] == sid), None))
+    monkeypatch.setattr(cli.gate, "_primary_run_id", primary_run)
     monkeypatch.setattr(cli, "_primary_rows", lambda conn: list(state["rows"]))
     monkeypatch.setattr(cli, "_manifest_states", lambda: dict(state["manifest"]))
     monkeypatch.setattr(cli.verdict, "load_cfg", lambda conn=None: dict(state["cfg"]))
@@ -122,6 +130,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.selfproof, "run_selfproof", selfproof)
     def persist(conn, results, *, dry_run, superseded=False, enforced=False):
         calls["enforced"].append(enforced)
+        calls.setdefault("persist_by", []).append(([r["strategy_id"] for r in results], enforced))
         calls["persist"].append(([r["strategy_id"] for r in results], dry_run)
                                 + ((True,) if superseded else ()))
         return []
@@ -839,3 +848,38 @@ def test_hook_unknown_strategy_exits_0(env, capsys):
     assert cli.main(["--strategy", "S_ZZNOPE", "--from-hook"]) == 0
     assert calls["compute"] == [] and calls["persist"] == []
     assert "primary-run hook" in capsys.readouterr().out
+
+
+
+# ── residual finding: enforcement is per strategy (stale ⇒ not enforced) ───
+def test_stale_strategy_rows_not_enforced_others_enforced(env, capsys):
+    cli, calls, state = env
+    state["primary"] = {"S_ZZB": "rb_NEW"}      # S_ZZB's primary run changed mid-fleet
+    state["stale"] = ["S_ZZB"]                  # what the real plan_actions reports
+    state["actions"] = [{"strategy_id": "S_ZZA", "regime": "CRISIS", "action": "cell_off",
+                         "verdict_id": None, "detail": {}}]
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert calls["persist_by"] == [(["S_ZZA", "S_ZZC", "S_ZZSLV"], True), (["S_ZZB"], False)]
+    assert "stale=1" in _summary(capsys.readouterr().out)
+    assert calls["apply"] == [False]
+
+
+def test_primary_lookup_error_is_stale(env):
+    cli, calls, state = env
+    state["primary_err"] = {"S_ZZC"}
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert calls["persist_by"] == [(["S_ZZA", "S_ZZB", "S_ZZSLV"], True), (["S_ZZC"], False)]
+
+
+def test_strategy_mode_stale_not_enforced(env):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = 0.01
+    state["primary"] = {"S_ZZA": "ra_NEW"}
+    assert cli.main(["--strategy", "S_ZZA"]) == 0
+    assert calls["persist_by"] == [([], True), (["S_ZZA"], False)]
+
+
+def test_no_staleness_lookup_when_not_enforcing(env):
+    cli, calls, _ = env
+    assert cli.main(["--all", "--no-gate", "--skip-selfproof"]) == 0
+    assert "primary" not in calls
