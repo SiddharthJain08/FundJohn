@@ -105,3 +105,72 @@ def politis_white_block(x: np.ndarray, floor: int = 5) -> int:
     if not np.isfinite(b):
         return int(floor)
     return int(max(floor, min(int(round(b)), n // 3)))
+
+
+def cscv_pbo(M: np.ndarray, rf: np.ndarray, *, n_blocks: int = 10) -> dict:
+    """Combinatorially symmetric CV: probability of backtest overfitting.
+
+    M (n_days, n_variants) daily returns (NaN = no position); rf (n_days,).
+    Each split takes n_blocks/2 blocks as in-sample, the rest out-of-sample.
+    """
+    from itertools import combinations
+
+    from montecarlo.bootstrap import MIN_DAYS, series_sharpe
+
+    M = np.asarray(M, dtype=float)
+    rf = np.asarray(rf, dtype=float)
+    n_var = M.shape[1]
+    blocks = np.array_split(np.arange(M.shape[0]), n_blocks)
+
+    def half_sharpe(idx: np.ndarray) -> np.ndarray:
+        sub = M[idx].T
+        s = series_sharpe(sub, np.broadcast_to(rf[idx], sub.shape))
+        s = np.where(np.isfinite(s), s, -np.inf)
+        s[np.isfinite(sub).sum(axis=1) < MIN_DAYS] = -np.inf
+        return s
+
+    ranks, best, logits = [], [], []
+    for comb in combinations(range(n_blocks), n_blocks // 2):
+        chosen = set(comb)
+        is_idx = np.concatenate([blocks[i] for i in comb])
+        oos_idx = np.concatenate([blocks[i] for i in range(n_blocks) if i not in chosen])
+        s_is = half_sharpe(is_idx)
+        if not np.any(np.isfinite(s_is)):
+            continue
+        s_oos = half_sharpe(oos_idx)
+        n_star = int(np.argmax(s_is))
+        # rank 1 = worst; -inf variants tie at the bottom (average rank)
+        from scipy.stats import rankdata
+        rel = rankdata(s_oos, method="average") / (n_var + 1)
+        ranks.append(rel)
+        best.append(n_star)
+        w = rel[n_star]
+        logits.append(math.log(w / (1.0 - w)))
+    n_splits = len(best)
+    oos_rank = np.array(ranks).reshape(n_splits, n_var)
+    is_best = np.array(best, dtype=int)
+    lg = np.array(logits, dtype=float)
+    pbo = float(np.mean(oos_rank[np.arange(n_splits), is_best] <= 0.5)) if n_splits else float("nan")
+    return {"pbo": pbo, "oos_rank": oos_rank, "is_best": is_best,
+            "n_splits": n_splits, "logits": lg}
+
+
+def plateau_scores(median_rank: np.ndarray, shape: tuple) -> np.ndarray:
+    """Mean of each cell's median rank and its existing 4-neighbours' (row-major grid)."""
+    g = np.asarray(median_rank, dtype=float).reshape(shape)
+    tot = g.copy()
+    cnt = np.ones(shape)
+    for ax in (0, 1):
+        for sh in (1, -1):
+            nb = np.full(shape, np.nan)
+            src = [slice(None), slice(None)]
+            dst = [slice(None), slice(None)]
+            if sh == 1:
+                src[ax], dst[ax] = slice(0, -1), slice(1, None)
+            else:
+                src[ax], dst[ax] = slice(1, None), slice(0, -1)
+            nb[tuple(dst)] = g[tuple(src)]
+            ok = np.isfinite(nb)
+            tot += np.where(ok, nb, 0.0)
+            cnt += ok
+    return (tot / cnt).ravel()

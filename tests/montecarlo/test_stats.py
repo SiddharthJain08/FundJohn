@@ -56,3 +56,44 @@ def test_politis_white_ar1_larger():
 
 def test_politis_white_short_series_floor():
     assert stats.politis_white_block(np.arange(5.0)) == 5
+
+
+def _noise(seed=0, days=1500, k=36):
+    return np.random.default_rng(seed).normal(0, 0.01, (days, k))
+
+
+def test_cscv_noise_pbo_near_half():
+    r = stats.cscv_pbo(_noise(), np.zeros(1500))
+    assert r["n_splits"] == 252
+    assert 0.30 <= r["pbo"] <= 0.70
+    assert r["oos_rank"].shape == (252, 36)
+    assert np.all((r["oos_rank"] > 0) & (r["oos_rank"] < 1))
+
+
+def test_cscv_real_edge_low_pbo():
+    M = _noise() * 0.5  # 50 bp daily noise so +8 bp/day is a real edge
+    M[:, 7] += 0.0008
+    r = stats.cscv_pbo(M, np.zeros(1500))
+    assert r["pbo"] < 0.10
+    assert int(np.argmax(np.median(r["oos_rank"], axis=0))) == 7
+
+
+def test_cscv_all_nan_column_never_best():
+    M = _noise()
+    M[:, 3] = np.nan
+    r = stats.cscv_pbo(M, np.zeros(1500))
+    assert not np.any(r["is_best"] == 3)
+
+
+def test_plateau_spike_below_broad_plateau():
+    mr = np.full((6, 6), 0.3)
+    mr[1, 1] = 0.95
+    mr[3:6, 3:6] = 0.85
+    s = stats.plateau_scores(mr.ravel(), (6, 6)).reshape(6, 6)
+    assert s[4, 4] > s[1, 1]
+
+
+def test_plateau_corner_mean():
+    mr = np.arange(36, dtype=float).reshape(6, 6)
+    s = stats.plateau_scores(mr.ravel(), (6, 6)).reshape(6, 6)
+    assert np.isclose(s[0, 0], (0 + 1 + 6) / 3)
