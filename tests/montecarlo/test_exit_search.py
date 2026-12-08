@@ -1,0 +1,182 @@
+"""Stage 2 exit search on in-memory synthetic markets (ZZS tickers, no DB).
+
+Books come from `montecarlo.selfproof` (uniform entries, `stored_trades` in
+the engine's trade form, so kernel_match == 1). Geometry/cost/hold are set
+through the module globals `stored_trades` / `run_config` read at call time.
+"""
+import numpy as np
+import pandas as pd
+import pytest
+
+from backtest import risk_free
+from montecarlo import exit_search as es, nulls, selfproof as sp
+from montecarlo.kernel import BarStore, replay
+
+SUB = 16                     # intrabar steps: OHLC from a simulated path
+
+
+@pytest.fixture(autouse=True)
+def _const_rf(monkeypatch):
+    monkeypatch.setenv("OPENCLAW_RF_SOURCE", "const")
+    risk_free.clear_cache()
+    yield
+    risk_free.clear_cache()
+
+
+@pytest.fixture
+def geom(monkeypatch):
+    """Tight bracket so the 36 variants actually differ (selfproof's 15 % /
+    30 % at a 10-day hold leaves most of the grid untouched)."""
+    monkeypatch.setattr(sp, "STOP_FRAC", 0.03)
+    monkeypatch.setattr(sp, "TARGET_FRAC", 0.05)
+
+
+def _path_bars(seed, mu, n_days=sp.N_DAYS, n_tickers=sp.N_TICKERS, drift=None, sig=0.015,
+               sig_f=0.008):
+    """OHLC from an intrabar random walk (open/high/low/close of SUB steps), so
+    a stop or target filled at its level is a fair exit — selfproof's bars put
+    only a 0.4 % wick around open/close, which makes tight stops a structural
+    (non-luck) edge. drift: optional (n_tickers, n_days) extra log drift."""
+    rng = np.random.default_rng(seed)
+    f = rng.normal(0.0, sig_f / np.sqrt(SUB), (n_days, SUB))
+    out = {}
+    for i in range(n_tickers):
+        d = mu + (drift[i] if drift is not None else 0.0)
+        steps = (np.asarray(d) / SUB + np.zeros(n_days))[:, None] + f \
+            + rng.normal(0.0, sig / np.sqrt(SUB), (n_days, SUB))
+        p = (50.0 * np.exp(np.cumsum(steps.ravel()))).reshape(n_days, SUB)
+        out[sp.TICKERS[i]] = pd.DataFrame({"open": p[:, 0], "high": p.max(1),
+                                           "low": p.min(1), "close": p[:, -1]},
+                                          index=sp.DATES[:n_days])
+    return out
+
+
+def _noise_book(seed, n=400):
+    """No-skill book: drift matched to the constant 5 % rf (zero expected
+    excess return), zero cost — no exit geometry is better in expectation."""
+    store = BarStore(_path_bars(1000 + seed, mu=0.00034))
+    reg, cfg = sp.regimes(), sp.run_config()
+    specs = sp.uniform_specs(np.random.default_rng(seed), reg, n)
+    return sp.stored_trades(store, specs, cfg, reg), store, cfg
+
+
+# ── (a) baseline column = the row's kernel series ──────────────────────────
+def test_baseline_column_reproduces_row_series(geom):
+    row, store, _, cfg, _ = sp.make_strategy("null", 0, n_trades=400)
+    vm = es.variant_matrix(row.trades, store, cfg)
+    assert vm["M"].shape == (len(vm["dates"]), 36) and vm["n_trades"] == 400
+    assert vm["variants"][vm["baseline_idx"]] == (1.0, 1.0)
+    assert vm["variants"][:2] == [(0.5, 0.5), (0.5, 1.0)]          # row-major
+    assert vm["kernel_match"] >= 0.99
+    km, _, dates, rets, _ = nulls._full_row(nulls._Ctx(row.trades, store, cfg), 20000)
+    col = vm["M"][:, vm["baseline_idx"]]
+    fin = np.isfinite(col)
+    want = np.array([np.datetime64(pd.Timestamp(d).date(), "D") for d in dates])
+    assert np.array_equal(vm["dates"][fin], want)
+    assert np.allclose(col[fin], rets, rtol=0, atol=1e-15)
+    assert km == vm["kernel_match"]
+    # the union calendar is wider than the baseline's (NaN, never 0, off-position)
+    assert (~fin).any() and not np.any(col[~fin] == 0)
+
+
+# ── (b) wider stops never add stop exits ───────────────────────────────────
+def test_doubling_stop_scale_never_adds_stop_exits(geom):
+    row, store, _, cfg, _ = sp.make_strategy("null", 1, n_trades=400)
+    ctx = nulls._Ctx(row.trades, store, cfg)
+
+    def n_stops(ks):
+        rep = replay(store, ctx.names[ctx.tid].tolist(), ctx.sig_loc, ctx.dir,
+                     ctx.sf * ks, ctx.tf, ctx.mh, run_config=cfg)
+        return sum(t["exit_reason"] == "stop" for t in rep)
+
+    counts = {ks: n_stops(ks) for ks in (0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 6.0)}
+    for ks in (0.5, 0.75, 1.0, 1.5, 3.0):
+        assert counts[2 * ks] <= counts[ks], (ks, counts)
+    assert counts[0.5] > counts[3.0]
+
+
+# ── (c) noise: no skill ⇒ never a candidate, PBO near 0.5 ──────────────────
+def test_noise_book_keeps_baseline(geom, monkeypatch):
+    monkeypatch.setattr(sp, "COST_BPS", 0.0)
+    pbos, decisions = [], []
+    for s in range(20):
+        trades, store, cfg = _noise_book(s)
+        r = es.search(trades, store, cfg, seed=s, n_bootstrap=300)
+        assert r["kernel_match"] == 1.0 and len(r["grid"]) == 36
+        pbos.append(r["pbo"])
+        decisions.append(r["decision"])
+    print(f"\nnoise pbo median {np.median(pbos):.3f} quartiles "
+          f"{np.percentile(pbos, [25, 75]).round(3).tolist()} decisions {set(decisions)}")
+    assert decisions.count("candidate") == 0
+    assert set(decisions) == {"keep_baseline"}
+    assert 0.30 <= float(np.median(pbos)) <= 0.70
+
+
+# ── (d) planted: give-back after +3 % ⇒ tighter target ─────────────────────
+def _planted(seed, n_tickers=8, n_days=400, gap=8, up=0.016):
+    """Each name runs up +2×1.6 % (≈ +3.2 %) over the two bars after every
+    signal, then gives it all back over the next two. Episodes are staggered
+    across names so every date mixes run-up and give-back trades."""
+    drift = np.zeros((n_tickers, n_days))
+    specs = []
+    for i in range(n_tickers):
+        for s in range(i % gap, n_days - sp.HOLD - 1, gap):
+            drift[i, s + 1:s + 3] += up
+            drift[i, s + 3:s + 5] -= up
+            specs.append((sp.TICKERS[i], s, 1))
+    bars = _path_bars(seed, mu=0.0, n_days=n_days, n_tickers=n_tickers, drift=drift,
+                      sig=0.004, sig_f=0.0)
+    store = BarStore(bars)
+    reg, cfg = sp.regimes().iloc[:n_days], sp.run_config()
+    return sp.stored_trades(store, specs, cfg, reg), store, cfg
+
+
+def test_planted_give_back_selects_tighter_target(monkeypatch):
+    monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
+    monkeypatch.setattr(sp, "TARGET_FRAC", 0.05)     # baseline target never reached
+    monkeypatch.setattr(sp, "HOLD", 5)
+    trades, store, cfg = _planted(7)
+    assert len(trades) >= es.MIN_TRADES
+    r = es.search(trades, store, cfg, seed=3, n_bootstrap=500)
+    print(f"\nplanted: {({k: v for k, v in r.items() if k != 'grid'})}")
+    assert r["decision"] == "candidate" and r["reasons"] == []
+    assert r["candidate"]["target_scale"] < 1.0
+    assert r["pbo"] < es.PBO_MAX and r["p_improve"] >= es.P_IMPROVE_MIN
+    assert r["dsr"] >= es.DSR_MIN
+    assert r["candidate_sharpe"] > r["baseline_sharpe"]
+
+
+# ── (e) too few trades ─────────────────────────────────────────────────────
+def test_insufficient_below_min_trades(geom):
+    row, store, _, cfg, _ = sp.make_strategy("null", 2, n_trades=200)
+    r = es.search(row.trades, store, cfg, seed=1, n_bootstrap=100)
+    assert r["decision"] == "insufficient" and r["n_trades"] == 200
+    assert r["grid"] == [] and r["candidate"] is None and r["pbo"] is None
+
+
+# ── (f) hook exits excluded ────────────────────────────────────────────────
+def test_hook_trades_excluded(geom):
+    row, store, _, cfg, _ = sp.make_strategy("null", 3, n_trades=400)
+    trades = [dict(t) for t in row.trades]
+    hooked = set(range(0, 400, 20))
+    for k in hooked:
+        trades[k]["exit_reason"] = "strategy_exit:regime_exit"
+    vm = es.variant_matrix(trades, store, cfg)
+    assert vm["n_trades"] == 400 - len(hooked) and vm["kernel_match"] == 1.0
+    ref = es.variant_matrix([t for k, t in enumerate(trades) if k not in hooked], store, cfg)
+    assert np.array_equal(vm["dates"], ref["dates"])
+    assert np.array_equal(vm["M"], ref["M"], equal_nan=True)
+    # 101 hooks ⇒ 299 bracket trades < MIN_TRADES
+    many = [dict(t, exit_reason="strategy_exit:x") if k < 101 else t
+            for k, t in enumerate(row.trades)]
+    assert es.search(many, store, cfg, seed=1, n_bootstrap=50)["decision"] == "insufficient"
+
+
+# ── unsupported: kernel cannot reproduce the stored exits ──────────────────
+def test_unsupported_when_kernel_mismatch(geom):
+    row, store, _, cfg, _ = sp.make_strategy("null", 4, n_trades=400)
+    bad = [dict(t, exit_reason="roll") if k % 50 == 0 else t
+           for k, t in enumerate(row.trades)]
+    r = es.search(bad, store, cfg, seed=1, n_bootstrap=50)
+    assert r["decision"] == "unsupported" and r["kernel_match"] == pytest.approx(392 / 400)
+    assert r["grid"] == []
