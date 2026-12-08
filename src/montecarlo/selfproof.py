@@ -46,17 +46,20 @@ N_TICKERS = 40
 REGIMES = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")
 REGIME_BLOCK = 63                 # trading days per regime block, cycling
 ROW_REGIME = "LOW_VOL"
-N_TRADES = 400
+N_TRADES = 400                    # null / clustered books
+PLANTED_TRADES = 800              # planted books (controller ruling, fix round 1)
 HOLD = 10                         # max_hold_days (time exit)
 STOP_FRAC, TARGET_FRAC = 0.15, 0.30
 COST_BPS = 5.0
-# Market (brief: "common drift + idiosyncratic noise"). The drift carries an
-# equity premium over the constant 5 % rf so long-only no-skill books earn
-# positive excess return (p_pos alone would pass some of them) and the luck
-# null has to do the rejecting (spec §9: guard against rewarding plain beta).
-# sig_factor > 0 adds a common daily shock (sensitivity only, not the proof).
+# Market: common drift + common daily factor shock + idiosyncratic noise.
+# The drift carries an equity premium over the constant 5 % rf so long-only
+# no-skill books earn positive excess return (p_pos alone would pass some of
+# them) and the luck null has to do the rejecting (spec §9: no reward for
+# plain beta). The factor shock gives names entered on one date a shared
+# move, so the clustered null actually tests clustering (fix round 1 ruling;
+# sig_factor 0 = the brief's original drift + idio market).
 MARKET = {"mu_common": 0.0004,    # log drift per day (~10 %/yr)
-          "sig_factor": 0.0,      # common factor daily vol
+          "sig_factor": 0.008,    # common factor daily vol
           "sig_idio": 0.015,      # idiosyncratic daily vol
           "edge": 0.0010}         # planted extra drift per held day (10 bp)
 KINDS = ("null", "clustered", "planted")
@@ -249,12 +252,13 @@ def _summary(rows: list, verdicts: list, cfg: dict) -> dict:
 
 
 def run_selfproof(*, seeds: int = 200, cfg: dict, n_trades: int = N_TRADES,
-                  market: dict = None) -> dict:
+                  planted_trades: int = PLANTED_TRADES, market: dict = None) -> dict:
     """-> {'null_pass_rate', 'clustered_null_pass_rate', 'planted_pass_rate',
     'ok', 'detail'}; ok iff null <= 0.15, clustered <= 0.15, planted >= 0.90,
     each with BH within its own batch. `cfg` overrides verdict.DEFAULTS
     (n_null, n_bootstrap, q_luck_max, p_pos_min, max_trades, block_floor);
-    `n_trades` / `market` override the synthetic fixture (tests, sensitivity)."""
+    `n_trades` (null / clustered books), `planted_trades` and `market` override
+    the synthetic fixture (tests, sensitivity)."""
     c = dict(verdict.DEFAULTS)
     c.update({k: v for k, v in (cfg or {}).items() if v is not None})
     mk = dict(MARKET, **(market or {}))
@@ -263,7 +267,8 @@ def run_selfproof(*, seeds: int = 200, cfg: dict, n_trades: int = N_TRADES,
     with _const_rf():
         for kind in KINDS:
             for s in range(int(seeds)):
-                rows[kind].append(evaluate(kind, s, c, n_trades=n_trades, market=mk))
+                nt = planted_trades if kind == "planted" else n_trades
+                rows[kind].append(evaluate(kind, s, c, n_trades=nt, market=mk))
     per = {k: judge_batch(rows[k], c) for k in KINDS}
     pooled = judge_batch([r for k in KINDS for r in rows[k]], c)
     mixed, off = {}, 0
@@ -280,7 +285,9 @@ def run_selfproof(*, seeds: int = 200, cfg: dict, n_trades: int = N_TRADES,
                        "p_pos_min": c["p_pos_min"]},
         "cfg": {k: c[k] for k in ("n_null", "n_bootstrap", "max_trades", "block_floor")},
         "fixture": dict(mk, days=N_DAYS, tickers=N_TICKERS, regime_block=REGIME_BLOCK,
-                        row_regime=ROW_REGIME, n_trades=int(n_trades), hold=HOLD),
+                        row_regime=ROW_REGIME, n_trades=int(n_trades),
+                        planted_trades=int(planted_trades), hold=HOLD,
+                        has_factor=mk["sig_factor"] > 0),
         "batches": {k: _summary(rows[k], per[k], c) for k in KINDS},
         "mixed_pass_rate": mixed,
         "rows": {k: [dict({f: r.get(f) for f in ("seed", "p_luck", "p_pos", "sharpe",

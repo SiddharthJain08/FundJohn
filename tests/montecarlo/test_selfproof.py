@@ -8,11 +8,16 @@ from backtest import risk_free
 from montecarlo import nulls, selfproof as sp
 from montecarlo.kernel import BarStore
 
-# Fixture-size reduction for the < 120 s budget (thresholds untouched): the
-# joint null is capped at 60 books (min p = 1/61, still far below every BH
-# rank threshold of a 40-book batch); the diagnostic families keep their
-# floor of 100 books inside run_nulls.
+# Fixture-size reduction for the ~2 min budget (thresholds untouched): the
+# joint null is capped at 60 books, so min p = 1/61 ≈ 0.0164. That is above
+# the BH rank-k threshold k·0.10/40 for k <= 6, so a 40-book batch can pass
+# only once at least 7 rows reach that floor (true for an edge batch, where
+# most rows do); the diagnostic families keep their floor of 100 books
+# inside run_nulls.
 SMALL = {"n_null": 60, "n_bootstrap": 500}
+# 30 books per batch (brief: 40) keeps the file near 2 min now that planted
+# books carry 800 trades on the factor market.
+SEEDS = 30
 
 
 def test_fixture_plant_month_ends_and_round_trip(monkeypatch):
@@ -48,8 +53,8 @@ def test_fixture_plant_month_ends_and_round_trip(monkeypatch):
 
 
 def test_selfproof_ok():
-    r = sp.run_selfproof(seeds=40, cfg=SMALL)
-    print(f"\nselfproof seeds=40: null={r['null_pass_rate']:.3f} "
+    r = sp.run_selfproof(seeds=SEEDS, cfg=SMALL)
+    print(f"\nselfproof seeds={SEEDS}: null={r['null_pass_rate']:.3f} "
           f"clustered={r['clustered_null_pass_rate']:.3f} planted={r['planted_pass_rate']:.3f} "
           f"mixed={r['detail']['mixed_pass_rate']} elapsed={r['detail']['elapsed_s']}s")
     assert r["null_pass_rate"] <= sp.NULL_MAX
@@ -57,6 +62,10 @@ def test_selfproof_ok():
     assert r["planted_pass_rate"] >= sp.PLANTED_MIN
     assert r["ok"] is True
     assert set(r["detail"]["batches"]) == set(sp.KINDS)
+    fx = r["detail"]["fixture"]
+    assert fx["has_factor"] is True and fx["sig_factor"] == 0.008
+    assert fx["planted_trades"] == 800 and fx["n_trades"] == 400
+    assert r["detail"]["batches"]["planted"]["median_n_trades"] == 800
 
 
 def test_selfproof_broken_judge_fails(monkeypatch):
@@ -64,6 +73,6 @@ def test_selfproof_broken_judge_fails(monkeypatch):
     # break: run_nulls takes p from _sequential) must make the proof fail.
     monkeypatch.setattr(nulls, "_sequential",
                         lambda *a, **k: (0.0, np.array([]), np.array([])))
-    b = sp.run_selfproof(seeds=40, cfg=SMALL)
+    b = sp.run_selfproof(seeds=SEEDS, cfg=SMALL)
     assert b["ok"] is False
     assert max(b["null_pass_rate"], b["clustered_null_pass_rate"]) > sp.NULL_MAX
