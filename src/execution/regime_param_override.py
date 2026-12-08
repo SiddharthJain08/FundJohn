@@ -13,7 +13,10 @@ Scale semantics (multiplicative, mc-stage2): stop_scale / target_scale multiply
 the leg's distance from entry — the absolute stop_pct/target_pct distance when
 set, else the signal's own distance. NULL/absent ⇒ ×1 (the leg is computed by
 the exact pre-scale expression). A non-finite or ≤ 0 scale is ignored with one
-log line; a leg whose own level is missing (≤ 0 / non-finite) is not scaled.
+log line; a leg whose own level is missing (≤ 0 / non-finite) is not scaled; a
+scale that would put the leg at a non-positive level (scaled distance ≥ 100 %
+on the downside leg) is ignored for that leg with one log line. Warnings are
+deduplicated per (key, value) per process.
 """
 from __future__ import annotations
 import logging
@@ -24,6 +27,15 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 GATE_ENV = 'OPENCLAW_BACKTEST_COUPLED_RECS'
+_WARNED: set = set()
+
+
+def _warn_once(key: str, raw, msg: str) -> None:
+    tag = (key, repr(raw), msg)
+    if tag in _WARNED:
+        return
+    _WARNED.add(tag)
+    logger.warning('regime_param_override: ignoring %s=%r (%s)', key, raw, msg)
 
 
 def gate_on() -> bool:
@@ -92,10 +104,18 @@ def _valid_scale(override: dict, key: str) -> Optional[float]:
     except (TypeError, ValueError):
         v = float('nan')
     if not math.isfinite(v) or v <= 0:
-        logger.warning('regime_param_override: ignoring %s=%r (must be finite and > 0)',
-                       key, raw)
+        _warn_once(key, raw, 'must be finite and > 0')
         return None
     return v
+
+
+def _positive_or_none(level: float, key: str, raw) -> Optional[float]:
+    """The scaled level, or None (scale ignored for this leg) when it is not
+    a finite positive price."""
+    if math.isfinite(level) and level > 0:
+        return level
+    _warn_once(key, raw, 'scaled distance >= 100% gives a non-positive level')
+    return None
 
 
 def apply_override(*, entry_price: float, direction: int,
@@ -111,20 +131,36 @@ def apply_override(*, entry_price: float, direction: int,
     ss = _valid_scale(override, 'stop_scale')
     ts = _valid_scale(override, 'target_scale')
     if sp is not None:
-        if ss is None:
+        scaled = None
+        if ss is not None:
+            scaled = _positive_or_none(
+                entry_price * (1 - sp * ss) if direction > 0 else entry_price * (1 + sp * ss),
+                'stop_scale', override.get('stop_scale'))
+        if scaled is None:
             s = entry_price * (1 - sp) if direction > 0 else entry_price * (1 + sp)
         else:
-            s = entry_price * (1 - sp * ss) if direction > 0 else entry_price * (1 + sp * ss)
+            s = scaled
     elif ss is not None and math.isfinite(s) and s > 0:
         # signed own distance: a wrong-side stop stays wrong-side
         dist = direction * (entry_price - s)
-        s = entry_price - direction * dist * ss
+        scaled = _positive_or_none(entry_price - direction * dist * ss,
+                                   'stop_scale', override.get('stop_scale'))
+        if scaled is not None:
+            s = scaled
     if tp is not None:
-        if ts is None:
+        scaled = None
+        if ts is not None:
+            scaled = _positive_or_none(
+                entry_price * (1 + tp * ts) if direction > 0 else entry_price * (1 - tp * ts),
+                'target_scale', override.get('target_scale'))
+        if scaled is None:
             t = entry_price * (1 + tp) if direction > 0 else entry_price * (1 - tp)
         else:
-            t = entry_price * (1 + tp * ts) if direction > 0 else entry_price * (1 - tp * ts)
+            t = scaled
     elif ts is not None and math.isfinite(t) and t > 0:
         dist = direction * (t - entry_price)
-        t = entry_price + direction * dist * ts
+        scaled = _positive_or_none(entry_price + direction * dist * ts,
+                                   'target_scale', override.get('target_scale'))
+        if scaled is not None:
+            t = scaled
     return s, t

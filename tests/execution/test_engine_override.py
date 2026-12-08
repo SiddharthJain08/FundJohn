@@ -60,3 +60,21 @@ def test_flat_direction_skips_override(monkeypatch):
     sig = _Sig(direction='FLAT', entry_price=100.0, stop_loss=97.0, target_1=106.0)
     eng._apply_regime_overrides_to_signals('S_demo', [sig], 'LOW_VOL')
     assert sig.stop_loss == 97.0 and sig.target_1 == 106.0  # untouched
+
+
+def test_null_scales_and_pcts_row_leaves_signal_untouched(monkeypatch):
+    """F7b: a persisted row with every override column NULL ⇒ no override
+    (resolver stubbed; no DB)."""
+    monkeypatch.setenv('OPENCLAW_BACKTEST_COUPLED_RECS', '1')
+    import importlib, execution.engine as eng
+    importlib.reload(eng)
+    from execution import regime_param_resolver as rpr
+    monkeypatch.setattr(rpr, 'get_row', lambda sid, regime: {
+        'stop_pct': None, 'target_pct': None, 'stop_scale': None, 'target_scale': None,
+        'size_scalar': None, 'max_hold_days': None, 'eligible': True})
+    for d in ('LONG', 'SHORT'):
+        sig = _Sig(direction=d, entry_price=100.0, stop_loss=97.0 if d == 'LONG' else 103.0,
+                   target_1=106.0 if d == 'LONG' else 94.0)
+        before = (sig.stop_loss, sig.target_1)
+        eng._apply_regime_overrides_to_signals('S_demo', [sig], 'LOW_VOL')
+        assert (sig.stop_loss, sig.target_1) == before

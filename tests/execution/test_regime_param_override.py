@@ -2,6 +2,13 @@ import os
 import pytest
 from execution import regime_param_override as rpo
 
+
+@pytest.fixture(autouse=True)
+def _fresh_warn_dedupe():
+    rpo._WARNED.clear()
+    yield
+    rpo._WARNED.clear()
+
 def test_direction_sign_mapping():
     from execution import regime_param_override as rpo
     assert rpo.direction_sign('LONG') == 1
@@ -50,7 +57,9 @@ def test_resolve_override_injected_map_used(monkeypatch):
     assert rpo.resolve_override('S_x', 'HIGH_VOL', injected=inj) is None
 
 
-@pytest.mark.skipif(not os.environ.get('POSTGRES_URI'), reason='needs DB + prices')
+@pytest.mark.skipif(not os.environ.get('POSTGRES_URI')
+                    or os.environ.get('OPENCLAW_RUN_REAL_BACKTEST_TESTS') != '1',
+                    reason='runs real backtests: needs DB + prices and OPENCLAW_RUN_REAL_BACKTEST_TESTS=1')
 def test_injected_override_changes_backtest(monkeypatch):
     monkeypatch.setenv('OPENCLAW_BACKTEST_COUPLED_RECS', '1')
     from backtest import unified_backtest as ub
@@ -192,3 +201,69 @@ def test_resolve_override_gate_off_ignores_scales(monkeypatch):
     monkeypatch.delenv('OPENCLAW_BACKTEST_COUPLED_RECS', raising=False)
     inj = {'LOW_VOL': {'stop_scale': 1.5}}
     assert rpo.resolve_override('S_x', 'LOW_VOL', injected=inj) is None
+
+
+# ── F8: a scale giving a non-positive level is ignored for that leg ────────
+@pytest.mark.parametrize('override,want', [
+    ({'stop_scale': 30.0}, (96.0, 104.0)),                       # own 4 % ×30 = 120 %
+    ({'stop_scale': 25.0}, (96.0, 104.0)),                       # exactly 100 % ⇒ level 0
+    ({'stop_pct': 0.05, 'stop_scale': 25.0}, (95.0, 104.0)),     # back to the absolute
+    ({'stop_scale': 2.0, 'target_scale': 3.0}, (92.0, 112.0)),   # sane scales still apply
+])
+def test_long_scale_to_non_positive_level_ignored(override, want, caplog):
+    import logging
+    caplog.set_level(logging.WARNING, logger=rpo.__name__)
+    out = rpo.apply_override(entry_price=100.0, direction=1, stop_loss=96.0,
+                             target_1=104.0, override=override)
+    assert out == pytest.approx(want)
+    assert all(v > 0 for v in out)
+
+
+def test_short_target_scale_to_non_positive_level_ignored(caplog):
+    import logging
+    caplog.set_level(logging.WARNING, logger=rpo.__name__)
+    s, t = rpo.apply_override(entry_price=100.0, direction=-1, stop_loss=104.0,
+                              target_1=60.0, override={'target_scale': 3.0, 'stop_scale': 2.0})
+    assert (s, t) == pytest.approx((108.0, 60.0))     # target 40 % ×3 ⇒ −20: ignored
+    recs = [r for r in caplog.records if r.name == rpo.__name__]
+    assert len(recs) == 1 and 'target_scale' in recs[0].getMessage()
+    s, t = rpo.apply_override(entry_price=100.0, direction=-1, stop_loss=104.0, target_1=90.0,
+                              override={'target_pct': 0.4, 'target_scale': 3.0})
+    assert t == pytest.approx(60.0)                   # absolute kept
+
+
+def test_bad_scale_warning_deduplicated_per_key_value(caplog):
+    import logging
+    caplog.set_level(logging.WARNING, logger=rpo.__name__)
+    for _ in range(5):
+        rpo.apply_override(entry_price=100.0, direction=1, stop_loss=96.0, target_1=104.0,
+                           override={'stop_scale': -1.0})
+    rpo.apply_override(entry_price=100.0, direction=1, stop_loss=96.0, target_1=104.0,
+                       override={'stop_scale': -2.0})
+    rpo.apply_override(entry_price=100.0, direction=1, stop_loss=96.0, target_1=104.0,
+                       override={'target_scale': -1.0})
+    recs = [r.getMessage() for r in caplog.records if r.name == rpo.__name__]
+    assert len(recs) == 3
+
+
+# ── F7a: scaled levels have exactly k × the stored geometry ────────────────
+@pytest.mark.parametrize('direction,entry,stop,target', [
+    (1, 100.0, 96.0, 106.0), (1, 37.25, 35.1, 41.0),
+    (-1, 100.0, 104.0, 94.0), (-1, 12.5, 13.4, 11.2)])
+@pytest.mark.parametrize('k', [0.5, 0.75, 1.0, 1.5, 2.0, 3.0])
+def test_scale_parity_with_kernel_geometry(direction, entry, stop, target, k):
+    from montecarlo.kernel import geometry_of
+    name = 'long' if direction > 0 else 'short'
+    base = {'direction': name, 'entry_price': entry, 'signal_stop': stop,
+            'signal_target': target}
+    s, t = rpo.apply_override(entry_price=entry, direction=direction, stop_loss=stop,
+                              target_1=target, override={'stop_scale': k, 'target_scale': k})
+    sf0, tf0, _ = geometry_of(base, 10)
+    sf, tf, _ = geometry_of(dict(base, signal_stop=s, signal_target=t), 10)
+    assert sf == pytest.approx(sf0 * k, abs=1e-12)
+    assert tf == pytest.approx(tf0 * k, abs=1e-12)
+    # independent legs
+    s2, t2 = rpo.apply_override(entry_price=entry, direction=direction, stop_loss=stop,
+                                target_1=target, override={'stop_scale': k})
+    assert t2 == target
+    assert geometry_of(dict(base, signal_stop=s2), 10)[0] == pytest.approx(sf0 * k, abs=1e-12)
