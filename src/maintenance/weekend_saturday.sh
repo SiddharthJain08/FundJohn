@@ -29,7 +29,8 @@ step "2/6 mc exit-search backlog (Stage 2 — replaces critique / position-recs 
 # when systemd-run is unavailable. Non-fatal: rc is logged and the weekend
 # continues. Skipped under --dry-run.
 if [ -z "$DRY" ]; then
-  if command -v systemd-run >/dev/null 2>&1; then
+  # A transient scope needs root (the unit runs as claudebot): probe, else plain.
+  if [ "$(id -u)" = 0 ] && systemd-run --scope --quiet -p MemoryMax=64M /bin/true >/dev/null 2>&1; then
     systemd-run --scope --quiet -p MemoryMax=4500M \
       nice -n 19 python3 scripts/run_mc_validation.py --exit-search-backlog --no-apply 2>&1 | tee -a "$LOG"
   else
