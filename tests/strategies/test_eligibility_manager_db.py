@@ -154,3 +154,18 @@ def test_set_params_tolerates_pre174_row_shape(monkeypatch):
     _sql, up = _upsert(conn)
     assert up['stop_scale'] is None and up['target_scale'] is None
     assert up['size_scalar'] == 0.6 and up['max_hold_days'] == 10
+
+
+def test_list_rows_includes_scale_columns(monkeypatch):
+    class Cur(FakeCursor):
+        def fetchall(self):
+            return [('s1', 'LOW_VOL', True, None, None, None, None, 1.5, None)]
+    conn = FakeConn()
+    conn.cur = Cur()
+    monkeypatch.setattr(em, '_connect', lambda: conn)
+    rows = em.list_rows()
+    assert rows == [{'strategy_id': 's1', 'regime_state': 'LOW_VOL', 'eligible': True,
+                     'size_scalar': None, 'stop_pct': None, 'target_pct': None,
+                     'max_hold_days': None, 'stop_scale': 1.5, 'target_scale': None}]
+    sql = conn.cur.executed[0][0]
+    assert 'stop_scale' in sql and 'target_scale' in sql

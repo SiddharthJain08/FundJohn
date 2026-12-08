@@ -214,12 +214,14 @@ def list_rows() -> list[dict]:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT strategy_id, regime_state, eligible,
-                       size_scalar, stop_pct, target_pct, max_hold_days
+                       size_scalar, stop_pct, target_pct, max_hold_days,
+                       stop_scale, target_scale
                   FROM strategy_regime_params
                  ORDER BY strategy_id, regime_state
             """)
             cols = ('strategy_id', 'regime_state', 'eligible',
-                    'size_scalar', 'stop_pct', 'target_pct', 'max_hold_days')
+                    'size_scalar', 'stop_pct', 'target_pct', 'max_hold_days',
+                    'stop_scale', 'target_scale')
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
@@ -410,7 +412,8 @@ def main():
             print(f"{r['strategy_id']:<40} {r['regime_state']:<14} "
                   f"eligible={r['eligible']!s:<5} "
                   f"size={r['size_scalar']} stop={r['stop_pct']} "
-                  f"target={r['target_pct']} maxhold={r['max_hold_days']}")
+                  f"target={r['target_pct']} maxhold={r['max_hold_days']} "
+                  f"stop_x={r['stop_scale']} target_x={r['target_scale']}")
         return 0
     if args.audit:
         for r in recent_param_audit(limit=args.limit):

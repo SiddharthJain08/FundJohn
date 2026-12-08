@@ -85,6 +85,20 @@ def test_cscv_all_nan_column_never_best():
     assert not np.any(r["is_best"] == 3)
 
 
+def test_cscv_skips_split_with_unrankable_oos_half():
+    M = _noise()
+    M[750:, :] = np.nan            # blocks 5..9 empty: OOS-all-(-inf) split must not count
+    r = stats.cscv_pbo(M, np.zeros(1500))
+    assert r["n_splits"] == 250    # IS = 5..9 (old rule) and IS = 0..4 (new rule) skipped
+    assert r["oos_rank"].shape == (250, 36)
+
+
+def test_cscv_rankdata_imported_once():
+    import inspect
+    assert "import" not in inspect.getsource(stats.cscv_pbo).split("for comb in", 1)[1]
+    assert stats.rankdata is not None
+
+
 def test_plateau_spike_below_broad_plateau():
     mr = np.full((6, 6), 0.3)
     mr[1, 1] = 0.95

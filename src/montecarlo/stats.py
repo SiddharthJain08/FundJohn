@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from scipy.stats import norm
+from scipy.stats import norm, rankdata
 
 TRADING_DAYS = 252.0
 _EULER_GAMMA = 0.5772156649015329
@@ -138,9 +138,10 @@ def cscv_pbo(M: np.ndarray, rf: np.ndarray, *, n_blocks: int = 10) -> dict:
         if not np.any(np.isfinite(s_is)):
             continue
         s_oos = half_sharpe(oos_idx)
+        if not np.any(np.isfinite(s_oos)):
+            continue          # nothing rankable out of sample: no evidence either way
         n_star = int(np.argmax(s_is))
         # rank 1 = worst; -inf variants tie at the bottom (average rank)
-        from scipy.stats import rankdata
         rel = rankdata(s_oos, method="average") / (n_var + 1)
         ranks.append(rel)
         best.append(n_star)
