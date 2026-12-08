@@ -8,10 +8,20 @@ gate is OFF, resolve_override() always returns None and brackets are untouched
 Override semantics: ABSOLUTE-REPLACE. stop_pct / target_pct are flat distances
 from entry (fractions). Long: stop=entry*(1-stop_pct), target=entry*(1+target_pct);
 mirrored for short.
+
+Scale semantics (multiplicative, mc-stage2): stop_scale / target_scale multiply
+the leg's distance from entry — the absolute stop_pct/target_pct distance when
+set, else the signal's own distance. NULL/absent ⇒ ×1 (the leg is computed by
+the exact pre-scale expression). A non-finite or ≤ 0 scale is ignored with one
+log line; a leg whose own level is missing (≤ 0 / non-finite) is not scaled.
 """
 from __future__ import annotations
+import logging
+import math
 import os
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 GATE_ENV = 'OPENCLAW_BACKTEST_COUPLED_RECS'
 
@@ -43,9 +53,10 @@ def direction_sign(direction) -> int:
 
 def resolve_override(strategy_id: str, regime_state: str, *,
                      injected: Optional[dict] = None) -> Optional[dict]:
-    """Return {'stop_pct': x?, 'target_pct': y?} or None.
+    """Return {'stop_pct'?, 'target_pct'?, 'stop_scale'?, 'target_scale'?} or None.
     - gate OFF → None.
-    - injected map ({regime: {stop_pct, target_pct}}) → use it, ignore DB.
+    - injected map ({regime: {stop_pct, target_pct, stop_scale, target_scale}})
+      → use it, ignore DB; a regime absent from the map gets NO override.
     - injected None → read persisted strategy_regime_params via regime_param_resolver.
     """
     if not gate_on():
@@ -56,14 +67,35 @@ def resolve_override(strategy_id: str, regime_state: str, *,
     from execution import regime_param_resolver as rpr
     stop = rpr.stop_pct_override(strategy_id, regime_state)
     target = rpr.target_pct_override(strategy_id, regime_state)
-    if stop is None and target is None:
-        return None
+    stop_scale = rpr.stop_scale_override(strategy_id, regime_state)
+    target_scale = rpr.target_scale_override(strategy_id, regime_state)
     out = {}
     if stop is not None:
         out['stop_pct'] = stop
     if target is not None:
         out['target_pct'] = target
-    return out
+    if stop_scale is not None:
+        out['stop_scale'] = stop_scale
+    if target_scale is not None:
+        out['target_scale'] = target_scale
+    return out or None
+
+
+def _valid_scale(override: dict, key: str) -> Optional[float]:
+    """The override's finite, > 0 scale for `key`; None when absent. A bad
+    value is ignored with one warning (never a NaN level downstream)."""
+    raw = override.get(key)
+    if raw is None:
+        return None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        v = float('nan')
+    if not math.isfinite(v) or v <= 0:
+        logger.warning('regime_param_override: ignoring %s=%r (must be finite and > 0)',
+                       key, raw)
+        return None
+    return v
 
 
 def apply_override(*, entry_price: float, direction: int,
@@ -76,8 +108,23 @@ def apply_override(*, entry_price: float, direction: int,
     s, t = stop_loss, target_1
     sp = override.get('stop_pct')
     tp = override.get('target_pct')
+    ss = _valid_scale(override, 'stop_scale')
+    ts = _valid_scale(override, 'target_scale')
     if sp is not None:
-        s = entry_price * (1 - sp) if direction > 0 else entry_price * (1 + sp)
+        if ss is None:
+            s = entry_price * (1 - sp) if direction > 0 else entry_price * (1 + sp)
+        else:
+            s = entry_price * (1 - sp * ss) if direction > 0 else entry_price * (1 + sp * ss)
+    elif ss is not None and math.isfinite(s) and s > 0:
+        # signed own distance: a wrong-side stop stays wrong-side
+        dist = direction * (entry_price - s)
+        s = entry_price - direction * dist * ss
     if tp is not None:
-        t = entry_price * (1 + tp) if direction > 0 else entry_price * (1 - tp)
+        if ts is None:
+            t = entry_price * (1 + tp) if direction > 0 else entry_price * (1 - tp)
+        else:
+            t = entry_price * (1 + tp * ts) if direction > 0 else entry_price * (1 - tp * ts)
+    elif ts is not None and math.isfinite(t) and t > 0:
+        dist = direction * (t - entry_price)
+        t = entry_price + direction * dist * ts
     return s, t

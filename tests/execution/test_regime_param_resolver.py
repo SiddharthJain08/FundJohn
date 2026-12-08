@@ -135,3 +135,45 @@ def test_size_scalars_for_regime_coerces_bad_values_to_one():
     rows = [('a', float('nan')), ('b', -0.5), ('c', float('inf')), ('d', 1.25)]
     out = rpr.size_scalars_for_regime('LOW_VOL', _fetch=lambda regime: rows)
     assert out == {'d': 1.25}   # nan/inf/negative dropped → caller defaults them to 1.0
+
+
+# ── Task 3 (mc-stage2): stop_scale / target_scale getters ─────────────────
+
+def test_scale_overrides_read_columns(monkeypatch):
+    row = ('s1', 'LOW_VOL', True, None, None, None, None, 1.5, 0.75)
+    monkeypatch.setattr(rpr, '_connect', lambda: FakeConn(rows=[row]))
+    rpr._cache.clear()
+    assert rpr.stop_scale_override('s1', 'LOW_VOL') == 1.5
+    assert rpr.target_scale_override('s1', 'LOW_VOL') == 0.75
+
+
+def test_scale_overrides_none_for_null(monkeypatch):
+    row = ('s1', 'LOW_VOL', True, None, 0.05, None, None, None, None)
+    monkeypatch.setattr(rpr, '_connect', lambda: FakeConn(rows=[row]))
+    rpr._cache.clear()
+    assert rpr.stop_scale_override('s1', 'LOW_VOL') is None
+    assert rpr.target_scale_override('s1', 'LOW_VOL') is None
+
+
+def test_scale_overrides_tolerate_rows_without_columns(monkeypatch):
+    row = ('s1', 'LOW_VOL', True, None, 0.05, None, None)   # pre-174 shape
+    monkeypatch.setattr(rpr, '_connect', lambda: FakeConn(rows=[row]))
+    rpr._cache.clear()
+    assert rpr.stop_pct_override('s1', 'LOW_VOL') == 0.05
+    assert rpr.stop_scale_override('s1', 'LOW_VOL') is None
+    assert rpr.target_scale_override('s1', 'LOW_VOL') is None
+
+
+def test_scale_overrides_none_when_row_missing(monkeypatch):
+    monkeypatch.setattr(rpr, '_connect', lambda: FakeConn(rows=[]))
+    rpr._cache.clear()
+    assert rpr.stop_scale_override('s1', 'LOW_VOL') is None
+
+
+def test_fetch_row_selects_scale_columns(monkeypatch):
+    conn = FakeConn(rows=[])
+    monkeypatch.setattr(rpr, '_connect', lambda: conn)
+    rpr._cache.clear()
+    rpr.get_row('s1', 'LOW_VOL')
+    sql = conn.cur.executed[0][0]
+    assert 'stop_scale' in sql and 'target_scale' in sql

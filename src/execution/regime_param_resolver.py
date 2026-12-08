@@ -34,7 +34,8 @@ PHASE1_REGIME_SCALARS: dict[str, float] = {
 
 CACHE_TTL_SECONDS = 30.0
 _COLUMNS = ('strategy_id', 'regime_state', 'eligible',
-            'size_scalar', 'stop_pct', 'target_pct', 'max_hold_days')
+            'size_scalar', 'stop_pct', 'target_pct', 'max_hold_days',
+            'stop_scale', 'target_scale')
 
 
 class _Cache:
@@ -86,7 +87,8 @@ def _fetch_row(strategy_id: str, regime_state: str) -> Optional[dict]:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT strategy_id, regime_state, eligible,
-                       size_scalar, stop_pct, target_pct, max_hold_days
+                       size_scalar, stop_pct, target_pct, max_hold_days,
+                       stop_scale, target_scale
                   FROM strategy_regime_params
                  WHERE strategy_id = %s AND regime_state = %s
             """, (strategy_id, regime_state))
@@ -140,6 +142,22 @@ def target_pct_override(strategy_id: str, regime_state: str) -> Optional[float]:
     if row is None or row['target_pct'] is None:
         return None
     return float(row['target_pct'])
+
+
+def stop_scale_override(strategy_id: str, regime_state: str) -> Optional[float]:
+    """Raw stop_scale (validation lives in regime_param_override); None when
+    the row is missing, the column is NULL or absent (pre-174 row shape)."""
+    row = get_row(strategy_id, regime_state)
+    if row is None or row.get('stop_scale') is None:
+        return None
+    return float(row['stop_scale'])
+
+
+def target_scale_override(strategy_id: str, regime_state: str) -> Optional[float]:
+    row = get_row(strategy_id, regime_state)
+    if row is None or row.get('target_scale') is None:
+        return None
+    return float(row['target_scale'])
 
 
 def max_hold_days_override(strategy_id: str, regime_state: str) -> Optional[int]:

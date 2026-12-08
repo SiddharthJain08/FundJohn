@@ -72,13 +72,24 @@ def _invalidate_cache(strategy_id: str, regime_state: str) -> None:
         logger.debug('cache invalidate skipped: %s', exc)
 
 
+_ROW_KEYS = ('strategy_id', 'regime_state', 'eligible',
+             'size_scalar', 'stop_pct', 'target_pct', 'max_hold_days',
+             'stop_scale', 'target_scale')
+
+
+def _row_dict(row) -> dict:
+    """Row tuple → dict; a pre-174 7-column row gets NULL scales."""
+    d = dict(zip(_ROW_KEYS, row))
+    d.setdefault('stop_scale', None)
+    d.setdefault('target_scale', None)
+    return d
+
+
 def _row_to_json(row) -> Optional[str]:
     if row is None:
         return None
-    keys = ('strategy_id', 'regime_state', 'eligible',
-            'size_scalar', 'stop_pct', 'target_pct', 'max_hold_days')
-    d = dict(zip(keys, row))
-    for k in ('size_scalar', 'stop_pct', 'target_pct'):
+    d = _row_dict(row)
+    for k in ('size_scalar', 'stop_pct', 'target_pct', 'stop_scale', 'target_scale'):
         if d[k] is not None:
             d[k] = float(d[k])
     return json.dumps(d)
@@ -92,6 +103,8 @@ def set_params(*,
                stop_pct: Optional[float] = None,
                target_pct: Optional[float] = None,
                max_hold_days: Optional[int] = None,
+               stop_scale: Optional[float] = None,
+               target_scale: Optional[float] = None,
                actor: str,
                reason: str = '',
                source: str = 'cli',
@@ -107,16 +120,19 @@ def set_params(*,
         raise ValueError(f'invalid regime {regime_state!r}; must be one of {CANONICAL_REGIMES}')
 
     if all(v is None for v in (eligible, size_scalar, stop_pct,
-                                target_pct, max_hold_days)):
+                                target_pct, max_hold_days,
+                                stop_scale, target_scale)):
         raise ValueError('at least one of eligible/size_scalar/stop_pct/'
-                         'target_pct/max_hold_days must be specified '
+                         'target_pct/max_hold_days/stop_scale/target_scale '
+                         'must be specified '
                          "(use NULL_SENTINEL '__NULL__' to reset a column to NULL)")
 
     with _connect() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT strategy_id, regime_state, eligible,
-                       size_scalar, stop_pct, target_pct, max_hold_days
+                       size_scalar, stop_pct, target_pct, max_hold_days,
+                       stop_scale, target_scale
                   FROM strategy_regime_params
                  WHERE strategy_id = %s AND regime_state = %s
                  FOR UPDATE
@@ -131,6 +147,8 @@ def set_params(*,
                 merged_stop_pct      = _resolve_value(stop_pct, None)
                 merged_target_pct    = _resolve_value(target_pct, None)
                 merged_max_hold_days = _resolve_value(max_hold_days, None)
+                merged_stop_scale    = _resolve_value(stop_scale, None)
+                merged_target_scale  = _resolve_value(target_scale, None)
             else:
                 # before = (sid, regime, eligible, size, stop, target, max_hold)
                 merged_eligible      = before[2] if eligible is None else eligible
@@ -138,10 +156,14 @@ def set_params(*,
                 merged_stop_pct      = _resolve_value(stop_pct,       before[4])
                 merged_target_pct    = _resolve_value(target_pct,     before[5])
                 merged_max_hold_days = _resolve_value(max_hold_days,  before[6])
+                prior = _row_dict(before)
+                merged_stop_scale    = _resolve_value(stop_scale,   prior['stop_scale'])
+                merged_target_scale  = _resolve_value(target_scale, prior['target_scale'])
 
             after_row = (strategy_id, regime_state, merged_eligible,
                          merged_size_scalar, merged_stop_pct,
-                         merged_target_pct, merged_max_hold_days)
+                         merged_target_pct, merged_max_hold_days,
+                         merged_stop_scale, merged_target_scale)
 
             cur.execute("""
                 INSERT INTO strategy_regime_param_changes
@@ -157,19 +179,23 @@ def set_params(*,
             cur.execute("""
                 INSERT INTO strategy_regime_params
                     (strategy_id, regime_state, eligible,
-                     size_scalar, stop_pct, target_pct, max_hold_days, set_by)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                     size_scalar, stop_pct, target_pct, max_hold_days, set_by,
+                     stop_scale, target_scale)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (strategy_id, regime_state) DO UPDATE
                    SET eligible      = EXCLUDED.eligible,
                        size_scalar   = EXCLUDED.size_scalar,
                        stop_pct      = EXCLUDED.stop_pct,
                        target_pct    = EXCLUDED.target_pct,
                        max_hold_days = EXCLUDED.max_hold_days,
+                       stop_scale    = EXCLUDED.stop_scale,
+                       target_scale  = EXCLUDED.target_scale,
                        set_at        = NOW(),
                        set_by        = EXCLUDED.set_by
             """, (strategy_id, regime_state, merged_eligible,
                   merged_size_scalar, merged_stop_pct, merged_target_pct,
-                  merged_max_hold_days, actor))
+                  merged_max_hold_days, actor,
+                  merged_stop_scale, merged_target_scale))
         conn.commit()
 
     _invalidate_cache(strategy_id, regime_state)
@@ -177,12 +203,8 @@ def set_params(*,
     return {
         'strategy_id':  strategy_id,
         'regime_state': regime_state,
-        'before':       None if before is None else dict(zip(
-            ('strategy_id', 'regime_state', 'eligible', 'size_scalar',
-             'stop_pct', 'target_pct', 'max_hold_days'), before)),
-        'after':        dict(zip(
-            ('strategy_id', 'regime_state', 'eligible', 'size_scalar',
-             'stop_pct', 'target_pct', 'max_hold_days'), after_row)),
+        'before':       None if before is None else _row_dict(before),
+        'after':        _row_dict(after_row),
         'audited_at':   datetime.now(timezone.utc).isoformat(),
     }
 
