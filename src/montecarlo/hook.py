@@ -38,7 +38,7 @@ def hook_enabled() -> bool:
 
 def build_argv(strategy_id: str, wrap=None) -> list:
     base = ["nice", "-n", "19", sys.executable or "python3", str(SCRIPT),
-            "--strategy", str(strategy_id)]
+            "--strategy", str(strategy_id), "--from-hook"]
     if wrap is None:
         from lib.capped_spawn import wrap_capped as wrap
     argv, _cap = wrap(base, memory_max=MEMORY_MAX)

@@ -526,12 +526,16 @@ _INSERT = """INSERT INTO strategy_mc_verdicts
     RETURNING id"""
 
 
-def persist(conn, results: list, *, dry_run: bool, superseded: bool = False) -> list:
+def persist(conn, results: list, *, dry_run: bool, superseded: bool = False,
+            enforced: bool = False) -> list:
     """Append one row per (strategy, regime); never supersedes or deletes
     existing rows. dry_run executes nothing and returns []. superseded=True
     writes the rows as evidence only (not current: activation / promotion /
     the gate never read them). A row's `row_config` is merged over the
-    result-level config."""
+    result-level config. Every row's config is stamped `enforced`: True only
+    when the run really applies the gate; enforcing readers (activation
+    hard-off, promotion checks) honour enforced rows only, display readers
+    read every current row."""
     if dry_run:
         return []
     import psycopg2.extras
@@ -551,7 +555,8 @@ def persist(conn, results: list, *, dry_run: bool, superseded: bool = False) -> 
                     st["verdict"],
                     psycopg2.extras.Json(_jsonable(st.get("reasons") or {})),
                     psycopg2.extras.Json(_jsonable(
-                        dict(r.get("config") or {}, **(st.get("row_config") or {})))),
+                        dict(r.get("config") or {}, **(st.get("row_config") or {}),
+                             enforced=bool(enforced)))),
                     bool(superseded)))
                 ids.append(int(cur.fetchone()[0]))
         conn.commit()

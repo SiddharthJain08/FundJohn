@@ -328,8 +328,8 @@ def test_persist_merges_row_config():
     r["rows"]["R0"]["row_config"] = {"off_clock_frac": 0.02}
     V.persist(conn, [r], dry_run=False)
     cfgs = [c[0][1][-2].adapted for c in cur.execute.call_args_list]
-    assert cfgs[0] == {"n_null": 1000, "off_clock_frac": 0.02}
-    assert cfgs[1] == {"n_null": 1000}
+    assert cfgs[0] == {"n_null": 1000, "off_clock_frac": 0.02, "enforced": False}
+    assert cfgs[1] == {"n_null": 1000, "enforced": False}
     assert [c[0][1][-1] for c in cur.execute.call_args_list] == [False, False]
 
 
@@ -382,3 +382,15 @@ def test_compute_strategy_records_off_clock_in_row_config(monkeypatch):
     a = r["rows"]["ALL"]
     assert a["row_config"] == {"off_clock_frac": 0.2}
     assert a["status"] == "unverifiable" and a["reasons"]["precedence"] == "regime_relabelled"
+
+
+def test_persist_stamps_enforced():
+    conn = mock.MagicMock()
+    cur = conn.cursor.return_value
+    cur.fetchone.side_effect = [(1,), (2,)]
+    r = _res("A", [0.01]); r["run_id"] = "r1"; r["config"] = {"n_null": 1}
+    V.finalize_single(r, 0.05, CFG)
+    V.persist(conn, [r], dry_run=False, enforced=True)
+    assert cur.execute.call_args[0][1][-2].adapted["enforced"] is True
+    V.persist(conn, [r], dry_run=False)
+    assert cur.execute.call_args[0][1][-2].adapted["enforced"] is False

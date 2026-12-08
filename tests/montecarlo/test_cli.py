@@ -70,7 +70,7 @@ def env(monkeypatch, tmp_path):
     cli = _load_cli()
     calls = {"compute": [], "persist": [], "store": [], "apply": [], "plan": [],
              "followups": 0, "digest": [], "selfproof": [], "single": [],
-             "registered": [], "current_runs": []}
+             "registered": [], "current_runs": [], "enforced": []}
     rows = [
         {"sid": "S_ZZA", "run_id": "ra", "status": "approved", "sleeve": False},
         {"sid": "S_ZZB", "run_id": "rb", "status": "approved", "sleeve": False},
@@ -120,7 +120,8 @@ def env(monkeypatch, tmp_path):
                 "ok": state["selfproof_ok"],
                 "detail": {"seeds": seeds, "elapsed_s": 1.0, "fixture": {"days": 1500}}}
     monkeypatch.setattr(cli.selfproof, "run_selfproof", selfproof)
-    def persist(conn, results, *, dry_run, superseded=False):
+    def persist(conn, results, *, dry_run, superseded=False, enforced=False):
+        calls["enforced"].append(enforced)
         calls["persist"].append(([r["strategy_id"] for r in results], dry_run)
                                 + ((True,) if superseded else ()))
         return []
@@ -493,7 +494,8 @@ def test_hook_spawns_detached_capped(monkeypatch, tmp_path):
     assert argv[:6] == ["systemd-run", "--scope", "--collect", "--quiet", "-p", "MemoryMax=2G"]
     i = argv.index("--")
     assert argv[i + 1:i + 4] == ["nice", "-n", "19"]
-    assert argv[-2:] == ["--strategy", "S_ZZA"] and argv[-3].endswith("run_mc_validation.py")
+    assert argv[-3:] == ["--strategy", "S_ZZA", "--from-hook"]
+    assert argv[-4].endswith("run_mc_validation.py")
     assert kw["stdin"] is subprocess.DEVNULL and kw["stderr"] is subprocess.STDOUT
     assert kw["stdout"] not in (None, subprocess.PIPE)
     assert kw["start_new_session"] is True and kw["close_fds"] is True
@@ -600,7 +602,9 @@ def test_mass_deprecate_interlock_rc8_applies_nothing(env, capsys):
     assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 8
     assert calls["apply"] == [] and calls["followups"] == 0
     assert len(calls["store"]) == 1                              # critical p still stored
-    assert calls["persist"] == [(["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"], False, True)]
+    # follow-up ruling: CURRENT rows, enforced=false (not superseded)
+    assert calls["persist"] == [(["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"], False)]
+    assert calls["enforced"] == [False]
     out = capsys.readouterr().out
     assert "MASS-DEPRECATION INTERLOCK: 2 planned deprecations > 0.50 of 2" in out
     assert "planned deprecations: S_ZZA, S_ZZB" in out
@@ -782,3 +786,56 @@ def test_mass_deprecate_interlock_dry_run_reports_writes_nothing(env, capsys):
     assert calls["persist"] == [] and calls["store"] == [] and calls["apply"] == []
     assert calls["digest"] == []
     assert "MASS-DEPRECATION INTERLOCK" in capsys.readouterr().out
+
+
+
+# ── follow-up ruling: rows of a run that did not gate are NOT enforced ─────
+def test_no_gate_rows_current_not_enforced(env):
+    cli, calls, _ = env
+    assert cli.main(["--all", "--no-gate", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert calls["persist"] == [(["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"], False)]
+    assert calls["enforced"] == [False]
+
+
+def test_gated_run_rows_enforced(env):
+    cli, calls, _ = env
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert calls["enforced"] == [True] and calls["apply"] == [False]
+
+
+def test_skip_selfproof_and_gate_env_off_not_enforced(env, monkeypatch):
+    cli, calls, _ = env
+    assert cli.main(["--all", "--skip-selfproof"]) == 0
+    monkeypatch.setenv("OPENCLAW_MC_GATE", "0")
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert calls["enforced"] == [False, False]
+
+
+def test_window_before_gate_rows_not_enforced(env):
+    cli, calls, state = env
+    state["clock"] = [_utc(10, 0)] * 6 + [_utc(19, 50)]
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 5
+    assert calls["enforced"] == [False] and calls["apply"] == []
+
+
+def test_degenerate_rows_superseded_not_enforced(env):
+    cli, calls, state = env
+    state["p"] = 0.6
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 7
+    assert calls["persist"][0][-1] is True and calls["enforced"] == [False]
+
+
+def test_strategy_enforced_only_when_gating(env):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = 0.01
+    assert cli.main(["--strategy", "S_ZZA"]) == 0
+    assert cli.main(["--strategy", "S_ZZA", "--no-gate"]) == 0
+    assert calls["enforced"] == [True, False]
+
+
+def test_hook_unknown_strategy_exits_0(env, capsys):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = 0.01
+    assert cli.main(["--strategy", "S_ZZNOPE", "--from-hook"]) == 0
+    assert calls["compute"] == [] and calls["persist"] == []
+    assert "primary-run hook" in capsys.readouterr().out

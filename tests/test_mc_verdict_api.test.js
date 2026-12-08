@@ -45,3 +45,13 @@ test('loaders group rows per strategy and fail open', async () => {
   } finally { console.warn = w; }
   assert.strictEqual(warns.length, 1, 'logs once');
 });
+
+test('payload carries enforced (ALL row, else any row) and reads every current row', async () => {
+  assert.strictEqual(buildMcPayload([{ regime: 'ALL', verdict: 'fail', config: { enforced: false } },
+    { regime: 'LOW_VOL', verdict: 'fail', config: { enforced: true } }]).enforced, false);
+  assert.strictEqual(buildMcPayload([{ regime: 'LOW_VOL', verdict: 'fail', enforced: true }]).enforced, true);
+  assert.strictEqual(buildMcPayload([{ regime: 'LOW_VOL', verdict: 'fail' }]).enforced, false);
+  let sql = '';
+  await loadMcVerdicts(async (s) => { sql = s; return { rows: [] }; });
+  assert.ok(/enforced/.test(sql) && !/WHERE/.test(sql));
+});

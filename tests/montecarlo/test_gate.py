@@ -72,6 +72,8 @@ class FakeCursor:
         s = " ".join(sql.split())
         self._rows, self.rowcount = [], 0
         cur = [v for v in db.verdicts if not v["superseded"]]
+        if "(config ->> 'enforced') = 'true'" in s:
+            cur = [v for v in cur if v.get("enforced", True)]
         if s.startswith("SELECT id, regime, verdict FROM strategy_mc_verdicts_current"):
             sid = params[0]
             self._rows = [(v["id"], v["regime"], v["verdict"]) for v in cur
@@ -486,3 +488,28 @@ def test_audit_failure_after_registry_counts_as_deprecate(manifest_calls):
     assert out["audit_errors"] == [
         {"strategy_id": "ZZT2", "error": "RuntimeError: audit insert failed"}]
     assert manifest_calls and manifest_calls[0][0] == "ZZT2"
+
+
+# ── follow-up ruling: only enforced rows are enforced ───────────────────────
+def test_non_enforced_fail_rows_not_hard_off():
+    db = _db_for("ZZT1", PASS_TWO_FAIL)
+    for v in db.verdicts:
+        v["enforced"] = False                     # e.g. a --no-gate run's rows
+    assert gate.mc_failed_cells(db, "ZZT1") == set()
+    sql = [e[1] for e in db.log if e[0] == "sql"][-1]
+    assert "enforced" in sql
+    assert gate.strategy_verdict(db, "ZZT1") == "pass"                  # display reads all
+    db2 = _db_for("ZZT2", ALL_FAIL)
+    for v in db2.verdicts:
+        v["enforced"] = False
+    assert gate.strategy_verdict(db2, "ZZT2") == "fail"
+    assert gate.strategy_verdict(db2, "ZZT2", enforced_only=True) is None
+
+
+def test_enforced_fail_rows_honoured():
+    db = _db_for("ZZT1", PASS_TWO_FAIL)
+    for v in db.verdicts:
+        v["enforced"] = True
+    assert gate.mc_failed_cells(db, "ZZT1") == {"TRANSITIONING", "HIGH_VOL"}
+    db2 = _db_for("ZZT2", ALL_FAIL)
+    assert gate.strategy_verdict(db2, "ZZT2", enforced_only=True) == "fail"

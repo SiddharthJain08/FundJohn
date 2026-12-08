@@ -14,7 +14,8 @@
   * benchmark sleeves (registry parameters.benchmark_sleeve=true): exempt
 
 Strategy-level verdict = montecarlo.verdict.judge_strategy over the current
-row verdicts. OPENCLAW_MC_GATE=0 = report-only: plans are still produced but
+row verdicts. Enforcement reads only rows stamped config.enforced=true (written
+by a run that really applied the gate); other current rows are display-only. OPENCLAW_MC_GATE=0 = report-only: plans are still produced but
 apply_actions writes nothing (audit included) and mc_failed_cells is empty.
 Nothing here deletes rows; deprecation is a status flag and resurrection is
 operator-only.
@@ -33,10 +34,13 @@ CELL_REGIMES = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")
 
 _SQL_CURRENT_ROWS = ("SELECT id, regime, verdict FROM strategy_mc_verdicts_current "
                      "WHERE strategy_id = %s")
+_ENFORCED = "(config ->> 'enforced') = 'true'"
 _SQL_FAILED_CELLS = ("SELECT regime FROM strategy_mc_verdicts_current "
-                     "WHERE strategy_id = %s AND verdict = 'fail' AND regime <> 'ALL'")
+                     "WHERE strategy_id = %s AND verdict = 'fail' AND regime <> 'ALL' "
+                     f"AND {_ENFORCED}")
 _SQL_ROW_VERDICTS = ("SELECT regime, verdict FROM strategy_mc_verdicts_current "
                      "WHERE strategy_id = %s")
+_SQL_ROW_VERDICTS_ENFORCED = _SQL_ROW_VERDICTS + f" AND {_ENFORCED}"
 _SQL_REGISTRY = ("SELECT status, (parameters ->> 'benchmark_sleeve') FROM strategy_registry "
                  "WHERE id = %s")
 _SQL_PRIMARY_RUN = ("SELECT run_id::text FROM strategy_backtest_runs "
@@ -79,7 +83,9 @@ def _fetchall(conn, sql: str, params: tuple) -> list:
 
 
 def mc_failed_cells(conn, strategy_id: str) -> set:
-    """Regime cells whose CURRENT verdict is `fail` (never 'ALL'). Empty when
+    """Regime cells whose CURRENT, ENFORCED verdict is `fail` (never 'ALL';
+    rows of a run that did not gate carry config.enforced=false and are
+    display-only). Empty when
     the gate is off. Fails open (empty set, logged) on a query error so an
     un-migrated box never stalls activation."""
     if not gate_enabled():
@@ -92,10 +98,13 @@ def mc_failed_cells(conn, strategy_id: str) -> set:
         return set()
 
 
-def strategy_verdict(conn, strategy_id: str) -> Optional[str]:
+def strategy_verdict(conn, strategy_id: str, *, enforced_only: bool = False) -> Optional[str]:
     """judge_strategy over the strategy's current rows; None = no rows.
-    Query errors propagate (callers decide whether to fail open)."""
-    rows = _fetchall(conn, _SQL_ROW_VERDICTS, (strategy_id,))
+    enforced_only=True (use it for enforcement) reads only rows with
+    config.enforced=true. Query errors propagate (callers decide whether to
+    fail open)."""
+    rows = _fetchall(conn, _SQL_ROW_VERDICTS_ENFORCED if enforced_only else _SQL_ROW_VERDICTS,
+                     (strategy_id,))
     if not rows:
         return None
     from montecarlo.verdict import judge_strategy

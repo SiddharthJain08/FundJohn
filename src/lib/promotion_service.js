@@ -80,7 +80,9 @@ function mcJudgeStrategy(vals) {
   return 'insufficient';
 }
 function mcGateEnabled() { return process.env.OPENCLAW_MC_GATE !== '0'; }
-// One read of the current rows -> { strategyFail, failCells:Set }. Gate off,
+// One read of the current ENFORCED rows (config.enforced=true: written by a
+// run that really applied the gate; other rows are display-only)
+// -> { strategyFail, failCells:Set }. Gate off,
 // query error (fail OPEN) or a benchmark sleeve => nothing blocks. failCells =
 // current `fail` regime CELLS (never 'ALL'); they are excluded from the
 // qualifying set on promotion (activation would force them OFF anyway).
@@ -90,7 +92,8 @@ async function _mcVerdictState(dbQuery, sid) {
   let rows;
   try {
     const r = await dbQuery(
-      `SELECT regime, verdict FROM strategy_mc_verdicts_current WHERE strategy_id = $1`, [sid]);
+      `SELECT regime, verdict FROM strategy_mc_verdicts_current
+        WHERE strategy_id = $1 AND (config ->> 'enforced') = 'true'`, [sid]);
     rows = (r && r.rows) || [];
   } catch (e) {
     console.warn(`[promotion] MC verdict lookup failed for ${sid} (${e.message}); promotion proceeds`);

@@ -22,12 +22,20 @@
             rc=7. Mass-deprecation interlock: planned deprecations above
             pipeline_config.mc_max_deprecate_share (default 0.50) of the
             approved non-sleeve strategies judged pass/fail in this run ⇒
-            nothing applied, verdicts kept as superseded evidence, critical p
-            stored, rc=8 — unless --allow-mass-deprecate.
+            nothing applied, verdicts persisted current but NOT enforced,
+            critical p stored, rc=8 — unless --allow-mass-deprecate.
 --strategy  no self-proof; finalize_single against the stored critical p. No
             usable stored critical p (missing / non-numeric / ≤ 0) ⇒ nothing
             to judge: exits 0 before computing (--dry-run still computes and
-            prints p-values). An id not in strategy_registry ⇒ rc=2.
+            prints p-values). An id not in strategy_registry ⇒ rc=2 (exit 0
+            with one line when spawned by the primary-run hook, --from-hook).
+
+Enforcement: every persisted row's config carries `enforced`. True only when
+the run really applies the gate (--all reaching apply with the gate on, or a
+gating --strategy run); --no-gate, OPENCLAW_MC_GATE=0, skip-selfproof without
+override, the window stop before the gate and the rc=8 interlock persist
+CURRENT rows with enforced=false (visible on the dashboard; activation and
+promotion ignore them).
 --dry-run   compute and print; writes NOTHING (no rows, no critical p, no
             checkpoint, no gate, no activation, no digest).
 --no-gate   persist verdicts + critical p, plan and print actions, apply
@@ -597,12 +605,12 @@ def run_all(args) -> int:
                 and not no_gate and gate.gate_enabled()):
             deps = [a["strategy_id"] for a in planned if a.get("action") == "deprecate"]
             msg = (f"MASS-DEPRECATION INTERLOCK: {n_dep} planned deprecations > "
-                   f"{share_max:.2f} of {den} judged approved strategies — NOTHING applied "
-                   f"(rerun with --allow-mass-deprecate to apply)")
+                   f"{share_max:.2f} of {den} judged approved strategies — NOTHING applied, "
+                   f"verdicts persisted NOT enforced (rerun with --allow-mass-deprecate to apply)")
             _log(msg)
             print(format_actions(planned), flush=True)
             if not args.dry_run:
-                verdict.persist(conn, to_persist, dry_run=False, superseded=True)
+                verdict.persist(conn, to_persist, dry_run=False, enforced=False)
                 _store_critical_p(conn, critical)
             extra = [msg, "planned deprecations: " + ", ".join(deps)] + gate_note
             for ln in extra[1:]:
@@ -610,18 +618,23 @@ def run_all(args) -> int:
             return _finish(RC_MASS_DEPRECATE, {}, False, [], extra, len(stale), critical,
                            tag="[MC] INTERLOCK — ")
 
-        if not args.dry_run:
-            verdict.persist(conn, to_persist, dry_run=False)
-            _store_critical_p(conn, critical)
-
-        # F2 — re-check the window before the gate
+        # F2 — re-check the window before the gate (decided before persisting:
+        # rows of a run that does not gate are written enforced=false)
         if _window_hit(args):
-            msg = ("compute window reached before the gate: verdicts + critical p persisted, "
-                   "gate and follow-ups NOT run — rerun with --resume to apply the gate")
+            msg = ("compute window reached before the gate: verdicts (NOT enforced) + critical p "
+                   "persisted, gate and follow-ups NOT run — rerun with --resume to apply the gate")
             _log(msg)
+            if not args.dry_run:
+                verdict.persist(conn, to_persist, dry_run=False, enforced=False)
+                _store_critical_p(conn, critical)
             print(format_actions(planned), flush=True)
             extra = [msg, f"planned (NOT applied): {len(planned)} actions"] + gate_note
             return _finish(RC_WINDOW, {}, False, [], extra, len(stale), critical)
+
+        if not args.dry_run:
+            verdict.persist(conn, to_persist, dry_run=False,
+                            enforced=(not no_gate and gate.gate_enabled()))
+            _store_critical_p(conn, critical)
 
         stale = []
         actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
@@ -671,6 +684,10 @@ def run_strategies(args) -> int:
         known = _registered_ids(conn, sids)
         unknown = [s for s in sids if s not in known]
         if unknown:
+            if args.from_hook:
+                _log(f"not in strategy_registry: {', '.join(unknown)} (primary-run hook) — "
+                     f"nothing computed; exiting 0")
+                return RC_OK
             _log(f"not in strategy_registry: {', '.join(unknown)} — nothing computed (rc=2)")
             return RC_USAGE
         cfg = verdict.load_cfg(conn)
@@ -701,7 +718,8 @@ def run_strategies(args) -> int:
                 verdict.finalize_single(r, float(critical), cfg)
             if not args.dry_run:
                 to_persist, kept = split_kept_errors(conn, results)
-                verdict.persist(conn, to_persist, dry_run=False)
+                verdict.persist(conn, to_persist, dry_run=False,
+                                enforced=(not args.no_gate and gate.gate_enabled()))
             print(format_table(results, labels, finalised=True), flush=True)
             actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
                                                 no_gate=args.no_gate, stale=stale)
@@ -757,6 +775,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force-window", action="store_true")
     ap.add_argument("--gate-without-selfproof", action="store_true",
                     help="with --skip-selfproof: gate anyway")
+    ap.add_argument("--from-hook", action="store_true",
+                    help="set by the primary-run hook (unknown id ⇒ exit 0, not rc=2)")
     ap.add_argument("--allow-mass-deprecate", action="store_true",
                     help="apply even when planned deprecations exceed mc_max_deprecate_share")
     return ap

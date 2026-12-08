@@ -10,6 +10,8 @@ function _warnOnce(msg) {
   _warned = true;
   console.warn(`[mc_verdict_api] ${msg}; strategies answer with mc: null`);
 }
+const _true = (x) => x === true || x === 'true';
+const _enforced = (r) => _true(r.enforced) || !!(r.config && _true(r.config.enforced));
 const _num = (x) => (x == null || !Number.isFinite(Number(x)) ? null : Number(x));
 
 // rows: strategy_mc_verdicts_current rows for ONE strategy.
@@ -26,6 +28,8 @@ function buildMcPayload(rows) {
     ci05: all ? _num(all.ci05) : null,
     ci95: all ? _num(all.ci95) : null,
     computed_at: all && all.computed_at ? all.computed_at : null,
+    // rows of a run that did not gate are visible but not enforced
+    enforced: all ? _enforced(all) : rows.some(_enforced),
     cells,
   };
 }
@@ -34,7 +38,8 @@ function buildMcPayload(rows) {
 async function loadMcVerdicts(dbQuery) {
   try {
     const r = await dbQuery(
-      `SELECT strategy_id, regime, verdict, q_luck, p_pos, ci05, ci95, computed_at
+      `SELECT strategy_id, regime, verdict, q_luck, p_pos, ci05, ci95, computed_at,
+              (config ->> 'enforced') = 'true' AS enforced
          FROM strategy_mc_verdicts_current`);
     const by = {};
     for (const row of (r && r.rows) || []) (by[row.strategy_id] = by[row.strategy_id] || []).push(row);

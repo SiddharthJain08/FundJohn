@@ -19,6 +19,8 @@ function mk({ verdicts = [], sleeve = false } = {}) {
     calls.push(sql);
     if (/strategy_mc_verdicts_current/.test(sql)) {
       if (verdicts === 'throw') throw new Error('relation "strategy_mc_verdicts_current" does not exist');
+      // enforcing readers filter on config.enforced (rows default enforced)
+      if (/config ->> 'enforced'\) = 'true'/.test(sql)) return { rows: verdicts.filter(v => v.enforced !== false) };
       return { rows: verdicts };
     }
     if (/strategy_backtest_runs/.test(sql)) return { rows: [RUN] };
@@ -161,5 +163,22 @@ test('failing cells: gate off, query error and sleeves keep today\'s behaviour',
 test('the ALL row is never a cell', async () => {
   const v = V({ LOW_VOL: 'pass', ALL: 'fail' });
   const { c } = await both(mk2({ verdicts: v }));
+  assert.deepEqual(c.qualifying, ['LOW_VOL', 'HIGH_VOL']);
+});
+
+
+// ── follow-up ruling: promotion honours ENFORCED rows only ─────────────────
+const NE = (rows) => rows.map(r => ({ ...r, enforced: false }));
+test('non-enforced strategy-level fail rows do not block promotion', async () => {
+  const q = mk({ verdicts: NE(FAIL) });
+  const { g, c } = await both(q);
+  assert.equal(g.pass, true);
+  assert.deepEqual(c.qualifying, ['LOW_VOL']);
+  assert.ok(q.calls.some(s => /strategy_mc_verdicts_current/.test(s) && /enforced/.test(s)));
+});
+
+test('non-enforced failing cells are not excluded', async () => {
+  const { g, c } = await both(mk2({ verdicts: NE(PASS_FAILCELL) }));
+  assert.deepEqual(g.qualifyingRegimes, ['LOW_VOL', 'HIGH_VOL']);
   assert.deepEqual(c.qualifying, ['LOW_VOL', 'HIGH_VOL']);
 });
