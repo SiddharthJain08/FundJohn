@@ -426,6 +426,15 @@ fall off today's regime clock), `no_critical_p`.
   lead), before the gate and the follow-ups, and by single-strategy runs
   (which exit 0). `--resume` continues from the JSONL checkpoint.
 - Gate is ON when `OPENCLAW_MC_GATE` is unset (operator ruling §2).
+- Operator ruling 2026-12-08: the gate runs CELLS-ONLY by default
+  (`pipeline_config.mc_gate_mode`, overridden per run by `--gate-mode`;
+  missing / unreadable / unknown value ⇒ `cells_only`): a strategy that would
+  be deprecated keeps its registry status and gets `cell_off` on each failing
+  regime cell (never `ALL`), audit detail `gate_mode: cells_only`; the rc = 8
+  interlock therefore never trips. Applies to `--all`, `--strategy` and the
+  primary-run hook child; not part of the checkpoint fingerprint.
+- `mc_gate_mode = full` (or `--gate-mode full`) restores deprecation exactly
+  as described in the first bullet.
 
 **Self-proof (§9).** Synthetic market with a common daily factor shock
 (σ 0.008); batches: no-skill, clustered no-skill (long-only, month-end

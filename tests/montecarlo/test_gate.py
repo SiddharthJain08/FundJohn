@@ -117,6 +117,11 @@ class FakeCursor:
                 if v["strategy_id"] == params[0] and not v["superseded"]:
                     v["superseded"] = True
                     self.rowcount += 1
+        elif s.startswith("SELECT value FROM pipeline_config WHERE key"):
+            if getattr(db, "cfg_fail", False):
+                raise RuntimeError("pipeline_config unreadable")
+            v = (getattr(db, "pipeline_config", None) or {}).get(params[0])
+            self._rows = [(v,)] if v is not None else []
         elif s.startswith("INSERT INTO strategy_mc_gate_actions"):
             if getattr(db, "audit_fail", False):
                 raise RuntimeError("audit insert failed")
@@ -202,7 +207,7 @@ def test_fail_strategy_approved_deprecated_registry_first(monkeypatch):
         db.log.append(("manifest", sid, tuple(states), actor))
         calls.append(sid)
     monkeypatch.setattr(gate, "_manifest_transition", fake)
-    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)])
+    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)], mode="full")
     assert [(a["action"], a["regime"]) for a in acts] == [("deprecate", None)]
     all_id = next(v["id"] for v in db.verdicts if v["regime"] == "ALL")
     assert acts[0]["verdict_id"] == all_id
@@ -234,7 +239,7 @@ def test_manifest_error_keeps_registry_and_continues(monkeypatch):
         if sid == "ZZT2":
             raise RuntimeError("strategy ZZT2 not in manifest")
     monkeypatch.setattr(gate, "_manifest_transition", fake)
-    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL), _result("ZZT3", ALL_FAIL)])
+    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL), _result("ZZT3", ALL_FAIL)], mode="full")
     out = gate.apply_actions(db, acts, dry_run=False)
     assert out["deprecate"] == 2 and seen == ["ZZT2", "ZZT3"]
     assert out["manifest_errors"] == [
@@ -290,13 +295,13 @@ def test_second_apply_zero_writes(manifest_calls):
                 verdicts=_rows_to_verdicts("ZZT1", PASS_TWO_FAIL)
                 + _rows_to_verdicts("ZZT2", ALL_FAIL, start=50))
     results = [_result("ZZT1", PASS_TWO_FAIL), _result("ZZT2", ALL_FAIL)]
-    acts = gate.plan_actions(db, results)
+    acts = gate.plan_actions(db, results, mode="full")
     out1 = gate.apply_actions(db, acts, dry_run=False)
     assert out1 == {"cell_off": 2, "deprecate": 1, "skipped": 0,
                     "manifest_errors": [], "audit_errors": []}
     n_writes, n_audit, n_man = len(db.writes), len(db.audit), len(manifest_calls)
     # replanning on the new state yields nothing
-    assert gate.plan_actions(db, results) == []
+    assert gate.plan_actions(db, results, mode="full") == []
     # replaying the stale action list writes nothing either
     out2 = gate.apply_actions(db, acts, dry_run=False)
     assert out2 == {"cell_off": 0, "deprecate": 0, "skipped": 3,
@@ -316,7 +321,7 @@ def test_gate_off_zero_writes(monkeypatch, manifest_calls):
                 params={("ZZT1", rg): True for rg in ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")},
                 verdicts=_rows_to_verdicts("ZZT1", PASS_TWO_FAIL)
                 + _rows_to_verdicts("ZZT2", ALL_FAIL, start=50))
-    acts = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL), _result("ZZT2", ALL_FAIL)])
+    acts = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL), _result("ZZT2", ALL_FAIL)], mode="full")
     assert len(acts) == 3            # report-only still plans
     out = gate.apply_actions(db, acts, dry_run=False)
     assert out == {"cell_off": 2, "deprecate": 1, "skipped": 0,
@@ -328,7 +333,7 @@ def test_gate_off_zero_writes(monkeypatch, manifest_calls):
 
 def test_dry_run_zero_writes(manifest_calls):
     db = _db_for("ZZT2", ALL_FAIL)
-    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)])
+    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)], mode="full")
     out = gate.apply_actions(db, acts, dry_run=True)
     assert out == {"cell_off": 0, "deprecate": 1, "skipped": 0,
                    "manifest_errors": [], "audit_errors": []}
@@ -447,7 +452,7 @@ def test_fail_with_unverifiable_row_cell_off_not_deprecate(blocker, manifest_cal
 def test_clean_fail_still_deprecates(manifest_calls):
     rows = {"LOW_VOL": "fail", "TRANSITIONING": "insufficient", "ALL": "fail"}
     db = _db_for("ZZT8", rows)
-    acts = gate.plan_actions(db, [_result("ZZT8", rows)])
+    acts = gate.plan_actions(db, [_result("ZZT8", rows)], mode="full")
     assert [a["action"] for a in acts] == ["deprecate"]
 
 
@@ -460,12 +465,12 @@ def test_stale_run_no_action(manifest_calls):
                 primaries={"ZZT1": "NEWER", "ZZT2": None})
     stale = []
     acts = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL, run_id="r_ZZT1"),
-                                  _result("ZZT2", ALL_FAIL, run_id="r_ZZT2")], stale=stale)
+                                  _result("ZZT2", ALL_FAIL, run_id="r_ZZT2")], stale=stale, mode="full")
     assert acts == [] and stale == ["ZZT1", "ZZT2"]
     db.primaries = {"ZZT1": "r_ZZT1", "ZZT2": "r_ZZT2"}
     stale2 = []
     acts = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL, run_id="r_ZZT1"),
-                                  _result("ZZT2", ALL_FAIL, run_id="r_ZZT2")], stale=stale2)
+                                  _result("ZZT2", ALL_FAIL, run_id="r_ZZT2")], stale=stale2, mode="full")
     assert len(acts) == 3 and stale2 == []
 
 
@@ -480,7 +485,7 @@ def test_result_without_run_id_is_stale(manifest_calls):
 # F8: audit failure after the registry commit is a deprecation, not a skip.
 def test_audit_failure_after_registry_counts_as_deprecate(manifest_calls):
     db = _db_for("ZZT2", ALL_FAIL)
-    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)])
+    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)], mode="full")
     db.audit_fail = True
     out = gate.apply_actions(db, acts, dry_run=False)
     assert out["deprecate"] == 1 and out["skipped"] == 0
@@ -513,3 +518,87 @@ def test_enforced_fail_rows_honoured():
     assert gate.mc_failed_cells(db, "ZZT1") == {"TRANSITIONING", "HIGH_VOL"}
     db2 = _db_for("ZZT2", ALL_FAIL)
     assert gate.strategy_verdict(db2, "ZZT2", enforced_only=True) == "fail"
+
+
+# ── gate mode (operator ruling 2026-12-08: cells-only by default) ───────────
+def test_cells_only_strategy_fail_two_cells_off_no_deprecate(manifest_calls):
+    db = _db_for("ZZT2", ALL_FAIL)
+    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)], mode="cells_only")
+    assert [(a["action"], a["regime"]) for a in acts] == [("cell_off", "LOW_VOL"),
+                                                          ("cell_off", "HIGH_VOL")]
+    assert all(a["detail"]["gate_mode"] == "cells_only" for a in acts)
+    assert all(a["detail"]["strategy_verdict"] == "fail" for a in acts)
+    assert [a["verdict_id"] for a in acts] == [1, 3]
+    out = gate.apply_actions(db, acts, dry_run=False)
+    assert out["deprecate"] == 0 and out["cell_off"] == 2
+    assert db.registry["ZZT2"]["status"] == "approved" and manifest_calls == []
+    assert db.params[("ZZT2", "LOW_VOL")] is False and db.params[("ZZT2", "HIGH_VOL")] is False
+    assert db.params[("ZZT2", "TRANSITIONING")] is True
+
+
+def test_plan_actions_default_mode_is_cells_only(manifest_calls):
+    db = _db_for("ZZT2", ALL_FAIL)
+    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)])
+    assert [a["action"] for a in acts] == ["cell_off", "cell_off"]
+
+
+def test_cells_only_fail_with_only_all_row_failing_no_action(manifest_calls):
+    rows = {"LOW_VOL": "insufficient", "TRANSITIONING": "insufficient",
+            "HIGH_VOL": "insufficient", "CRISIS": "insufficient", "ALL": "fail"}
+    db = _db_for("ZZT2", rows)
+    assert gate.plan_actions(db, [_result("ZZT2", rows)], mode="cells_only") == []
+    assert [a["action"] for a in gate.plan_actions(db, [_result("ZZT2", rows)],
+                                                   mode="full")] == ["deprecate"]
+
+
+@pytest.mark.parametrize("blocker", ["unverifiable", "unsupported"])
+def test_cells_only_with_blocker_keeps_blocked_by_detail(blocker, manifest_calls):
+    rows = dict(ALL_FAIL, CRISIS=blocker)
+    db = _db_for("ZZT8", rows)
+    acts = gate.plan_actions(db, [_result("ZZT8", rows)], mode="cells_only")
+    assert [a["action"] for a in acts] == ["cell_off", "cell_off"]
+    assert all(a["detail"]["deprecate_blocked_by"] == {"CRISIS": blocker}
+               and a["detail"]["gate_mode"] == "cells_only" for a in acts)
+
+
+def test_cells_only_pass_strategy_unchanged(manifest_calls):
+    db = _db_for("ZZT1", PASS_TWO_FAIL)
+    a1 = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL)], mode="cells_only")
+    a2 = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL)], mode="full")
+    assert a1 == a2 and [a["action"] for a in a1] == ["cell_off", "cell_off"]
+
+
+@pytest.mark.parametrize("status", ["pending_approval", "candidate", "deprecated"])
+def test_cells_only_non_approved_sleeve_stale_unchanged(status, manifest_calls):
+    assert gate.plan_actions(_db_for("ZZT4", ALL_FAIL, status=status),
+                             [_result("ZZT4", ALL_FAIL)], mode="cells_only") == []
+    assert gate.plan_actions(_db_for("S_beta_spy", ALL_FAIL, sleeve=True),
+                             [_result("S_beta_spy", ALL_FAIL)], mode="cells_only") == []
+    db = _db_for("ZZT2", ALL_FAIL)
+    db.primaries = {"ZZT2": "r_new"}
+    stale = []
+    assert gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)], stale=stale,
+                             mode="cells_only") == [] and stale == ["ZZT2"]
+
+
+def test_plan_actions_rejects_unknown_mode(manifest_calls):
+    with pytest.raises(ValueError):
+        gate.plan_actions(_db_for("ZZT2", ALL_FAIL), [], mode="deprecate_all")
+
+
+@pytest.mark.parametrize("stored,expected", [
+    (None, "cells_only"), ("full", "full"), (" full\n", "full"), (" FULL ", "cells_only"),
+    ("cells_only", "cells_only"), ("", "cells_only"), ("ful", "cells_only"),
+    ("true", "cells_only"), ('"full"', "cells_only")])
+def test_load_gate_mode(stored, expected):
+    db = FakeDB()
+    db.pipeline_config = {} if stored is None else {"mc_gate_mode": stored}
+    assert gate.load_gate_mode(db) == expected
+    assert not db.writes
+
+
+def test_load_gate_mode_unreadable_is_cells_only():
+    db = FakeDB()
+    db.cfg_fail = True
+    assert gate.load_gate_mode(db) == "cells_only"
+    assert ("rollback",) in db.log

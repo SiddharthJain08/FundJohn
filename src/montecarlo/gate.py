@@ -13,6 +13,12 @@
     blocked separately in src/lib/promotion_service.js)
   * benchmark sleeves (registry parameters.benchmark_sleeve=true): exempt
 
+Gate mode (operator ruling 2026-12-08): `cells_only` (DEFAULT) never
+deprecates — wherever `full` would deprecate, the strategy's failing CELLS
+(never the ALL row) get cell_off instead, detail.gate_mode='cells_only'.
+`full` = the behaviour above. load_gate_mode() is the single reader of
+pipeline_config.mc_gate_mode; callers pass the mode into plan_actions(mode=).
+
 Strategy-level verdict = montecarlo.verdict.judge_strategy over the current
 row verdicts. Enforcement reads only rows stamped config.enforced=true (written
 by a run that really applied the gate); other current rows are display-only. OPENCLAW_MC_GATE=0 = report-only: plans are still produced but
@@ -47,6 +53,10 @@ _SQL_PRIMARY_RUN = ("SELECT run_id::text FROM strategy_backtest_runs "
                     "WHERE strategy_id = %s AND primary_window ORDER BY run_at DESC LIMIT 1")
 DEPRECATE_BLOCKERS = ("unverifiable", "unsupported")
 _SQL_CELLS = "SELECT regime_state, eligible FROM strategy_regime_params WHERE strategy_id = %s"
+GATE_MODES = ("cells_only", "full")
+DEFAULT_GATE_MODE = "cells_only"
+GATE_MODE_KEY = "mc_gate_mode"
+_SQL_GATE_MODE = "SELECT value FROM pipeline_config WHERE key=%s"
 _SQL_AUDIT = ("INSERT INTO strategy_mc_gate_actions "
               "(strategy_id, regime, action, verdict_id, detail, dry_run) "
               "VALUES (%s, %s, %s, %s, %s, %s)")
@@ -70,6 +80,26 @@ def _json(obj):
 
 def gate_enabled() -> bool:
     return os.environ.get("OPENCLAW_MC_GATE") != "0"
+
+
+def normalise_gate_mode(value) -> str:
+    """Exactly 'full' / 'cells_only' (surrounding whitespace ignored) are
+    honoured; anything else — None, '', other case, quotes, unknown words —
+    -> 'cells_only' (less destructive)."""
+    v = str(value).strip() if value is not None else ""
+    return v if v in GATE_MODES else DEFAULT_GATE_MODE
+
+
+def load_gate_mode(conn) -> str:
+    """pipeline_config.mc_gate_mode -> 'cells_only' | 'full'. Missing row,
+    unreadable table or any other value -> 'cells_only'."""
+    try:
+        rows = _fetchall(conn, _SQL_GATE_MODE, (GATE_MODE_KEY,))
+    except Exception as e:
+        _log(f"{GATE_MODE_KEY} unreadable ({e}); gate_mode={DEFAULT_GATE_MODE}")
+        _rollback(conn)
+        return DEFAULT_GATE_MODE
+    return normalise_gate_mode(rows[0][0] if rows else None)
 
 
 # ── reads ───────────────────────────────────────────────────────────────────
@@ -125,7 +155,8 @@ def _primary_run_id(conn, sid: str) -> Optional[str]:
     return str(rows[0][0]) if rows and rows[0][0] is not None else None
 
 
-def plan_actions(conn, results: list, stale: Optional[list] = None) -> list:
+def plan_actions(conn, results: list, stale: Optional[list] = None, *,
+                 mode: str = DEFAULT_GATE_MODE) -> list:
     """[{'strategy_id','regime','action','verdict_id','detail'}].
 
     results: compute_strategy dicts after finalize_* (result['verdict'] =
@@ -133,7 +164,12 @@ def plan_actions(conn, results: list, stale: Optional[list] = None) -> list:
     verdict_id is the id of the current persisted row with the same verdict
     (None when the result was not persisted, e.g. a dry run).
     stale: optional list; strategies whose result run_id is not (or no
-    longer) the current primary run are appended and get no action."""
+    longer) the current primary run are appended and get no action.
+    mode: 'cells_only' (default) never emits deprecate — a strategy that
+    would be deprecated gets cell_off on its failing cells instead; 'full'
+    deprecates. Any other value raises ValueError."""
+    if mode not in GATE_MODES:
+        raise ValueError(f"unknown gate mode {mode!r} (expected one of {GATE_MODES})")
     actions = []
     for res in results:
         sid = res["strategy_id"]
@@ -158,7 +194,7 @@ def plan_actions(conn, results: list, stale: Optional[list] = None) -> list:
             return hit[0] if hit and hit[1] == row_v.get(rg) else None
 
         blockers = sorted(rg for rg, v in row_v.items() if v in DEPRECATE_BLOCKERS)
-        if sv == "fail" and not blockers:
+        if sv == "fail" and not blockers and mode == "full":
             src = "ALL" if row_v.get("ALL") == "fail" else next(
                 (rg for rg in sorted(row_v) if row_v[rg] == "fail"), None)
             actions.append({
@@ -177,7 +213,10 @@ def plan_actions(conn, results: list, stale: Optional[list] = None) -> list:
             reasons = ((res["rows"].get(rg) or {}).get("reasons") or {}).get("judge")
             detail = {"strategy_verdict": sv, "cell_verdict": "fail", "judge": reasons}
             if sv == "fail":
-                detail["deprecate_blocked_by"] = {b: row_v[b] for b in blockers}
+                if blockers:
+                    detail["deprecate_blocked_by"] = {b: row_v[b] for b in blockers}
+                if mode == "cells_only":
+                    detail["gate_mode"] = "cells_only"
             actions.append({
                 "strategy_id": sid, "regime": rg, "action": "cell_off",
                 "verdict_id": _vid(rg), "detail": detail})

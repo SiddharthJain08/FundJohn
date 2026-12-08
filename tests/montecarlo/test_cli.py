@@ -24,7 +24,7 @@ REGIMES = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS", "ALL")
 SUMMARY_RE = re.compile(
     r"^mc_validation: strategies=\d+ pass=\d+ fail=\d+ insufficient=\d+ unverifiable=\d+ "
     r"unsupported=\d+ cells_off=\d+ deprecated=\d+ manifest_errors=\d+ stale=\d+ "
-    r"errors_kept=\d+ gate=(on|off) critical_p=\S+ "
+    r"errors_kept=\d+ gate=(on|off) gate_mode=(cells_only|full) critical_p=\S+ "
     r"elapsed_s=\d+\.\d$", re.M)
 
 
@@ -81,7 +81,7 @@ def env(monkeypatch, tmp_path):
     state = {"selfproof_ok": True, "raise_for": set(), "apply_result": None,
              "followup_rc": (0, 0), "cfg": dict(verdict.DEFAULTS), "rows": rows,
              "manifest": {"S_ZZDEP": "deprecated"}, "actions": None, "stale": [],
-             "current_runs": {}, "clock": [datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)]}
+             "current_runs": {}, "pipeline_config": {}, "clock": [datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)]}
 
     monkeypatch.delenv("OPENCLAW_MC_GATE", raising=False)
     monkeypatch.setattr(cli, "LOG_DIR", tmp_path)
@@ -137,8 +137,15 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.verdict, "persist", persist)
     monkeypatch.setattr(cli, "_store_critical_p", lambda conn, p: calls["store"].append(p))
 
-    def plan(conn, results, stale=None):
+    def gate_fetchall(conn, sql, params):     # only the gate-mode read reaches gate._fetchall
+        assert sql == cli.gate._SQL_GATE_MODE and params == ("mc_gate_mode",), sql
+        v = state["pipeline_config"].get(params[0])
+        return [(v,)] if v is not None else []
+    monkeypatch.setattr(cli.gate, "_fetchall", gate_fetchall)
+
+    def plan(conn, results, stale=None, *, mode):
         calls["plan"].append([r["strategy_id"] for r in results])
+        calls.setdefault("plan_mode", []).append(mode)
         if stale is not None:
             stale.extend(state["stale"])
         if state["actions"] is not None:
@@ -608,7 +615,9 @@ DEP2 = [{"strategy_id": s, "regime": None, "action": "deprecate", "verdict_id": 
 def test_mass_deprecate_interlock_rc8_applies_nothing(env, capsys):
     cli, calls, state = env
     state["actions"] = DEP2
-    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 8
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--gate-mode", "full"]) == 8
+    assert set(calls["plan_mode"]) == {"full"}
     assert calls["apply"] == [] and calls["followups"] == 0
     assert len(calls["store"]) == 1                              # critical p still stored
     # follow-up ruling: CURRENT rows, enforced=false (not superseded)
@@ -625,7 +634,7 @@ def test_mass_deprecate_override_applies(env):
     cli, calls, state = env
     state["actions"] = DEP2
     assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
-                     "--allow-mass-deprecate"]) == 0
+                     "--allow-mass-deprecate", "--gate-mode", "full"]) == 0
     assert calls["apply"] == [False] and calls["followups"] == 1
     assert calls["persist"] == [(["S_ZZA", "S_ZZB", "S_ZZC", "S_ZZSLV"], False)]
 
@@ -633,7 +642,8 @@ def test_mass_deprecate_override_applies(env):
 def test_mass_deprecate_at_share_applies(env):
     cli, calls, state = env
     state["actions"] = DEP2[:1]                                  # 1 of 2 = 0.50, not above
-    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--gate-mode", "full"]) == 0
     assert calls["apply"] == [False]
 
 
@@ -641,7 +651,8 @@ def test_mass_deprecate_share_from_cfg(env):
     cli, calls, state = env
     state["actions"] = DEP2[:1]
     state["cfg"]["max_deprecate_share"] = 0.25
-    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 8
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--gate-mode", "full"]) == 8
     assert calls["apply"] == []
 
 
@@ -752,7 +763,8 @@ def test_manifest_errors_printed_summarised_and_lead_digest(env, capsys):
                              "manifest_errors": [{"strategy_id": "S_ZZA",
                                                   "error": "LifecycleError: not in manifest"}],
                              "audit_errors": []}
-    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--gate-mode", "full"]) == 0
     out = capsys.readouterr().out
     assert "MANIFEST ERROR S_ZZA: LifecycleError: not in manifest" in out
     assert "manifest_errors=1" in _summary(out)
@@ -791,7 +803,8 @@ def test_strategy_unknown_id_rc2(env, capsys):
 def test_mass_deprecate_interlock_dry_run_reports_writes_nothing(env, capsys):
     cli, calls, state = env
     state["actions"] = DEP2
-    assert cli.main(["--all", "--dry-run", "--skip-selfproof", "--gate-without-selfproof"]) == 8
+    assert cli.main(["--all", "--dry-run", "--skip-selfproof", "--gate-without-selfproof",
+                     "--gate-mode", "full"]) == 8
     assert calls["persist"] == [] and calls["store"] == [] and calls["apply"] == []
     assert calls["digest"] == []
     assert "MASS-DEPRECATION INTERLOCK" in capsys.readouterr().out
@@ -883,3 +896,104 @@ def test_no_staleness_lookup_when_not_enforcing(env):
     cli, calls, _ = env
     assert cli.main(["--all", "--no-gate", "--skip-selfproof"]) == 0
     assert "primary" not in calls
+
+
+# ── gate mode (operator ruling 2026-12-08: cells-only by default) ───────────
+def test_gate_mode_default_cells_only_when_config_row_absent(env, capsys):
+    cli, calls, state = env
+    assert state["pipeline_config"] == {}
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert calls["plan_mode"] and set(calls["plan_mode"]) == {"cells_only"}
+    out = capsys.readouterr().out
+    assert "gate_mode=cells_only" in _summary(out)
+    assert "gate_mode=cells_only" in calls["digest"][0][0]
+    assert any(l.startswith("gate_mode=cells_only (no deprecation") for l in calls["digest"][0][1])
+
+
+def test_gate_mode_from_config_row_full(env, capsys):
+    cli, calls, state = env
+    state["pipeline_config"] = {"mc_gate_mode": "full"}
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert set(calls["plan_mode"]) == {"full"}
+    assert "gate_mode=full" in _summary(capsys.readouterr().out)
+    assert any(l.startswith("gate_mode=full") for l in calls["digest"][0][1])
+
+
+@pytest.mark.parametrize("row", ["", "deprecate", "FULLY", "1"])
+def test_gate_mode_unknown_config_value_is_cells_only(env, row):
+    cli, calls, state = env
+    state["pipeline_config"] = {"mc_gate_mode": row}
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert set(calls["plan_mode"]) == {"cells_only"}
+
+
+def test_gate_mode_unreadable_config_is_cells_only(env, monkeypatch):
+    cli, calls, state = env
+    def boom(conn, sql, params):
+        raise RuntimeError("pipeline_config unreadable")
+    monkeypatch.setattr(cli.gate, "_fetchall", boom)
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof"]) == 0
+    assert set(calls["plan_mode"]) == {"cells_only"}
+
+
+def test_gate_mode_flag_overrides_config(env, capsys):
+    cli, calls, state = env
+    state["pipeline_config"] = {"mc_gate_mode": "cells_only"}
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--gate-mode", "full"]) == 0
+    assert set(calls["plan_mode"]) == {"full"}
+    state["pipeline_config"] = {"mc_gate_mode": "full"}
+    calls["plan_mode"].clear()
+    assert cli.main(["--all", "--skip-selfproof", "--gate-without-selfproof",
+                     "--gate-mode", "cells_only"]) == 0
+    assert set(calls["plan_mode"]) == {"cells_only"}
+
+
+def test_gate_mode_flag_rejects_unknown_value(env):
+    cli, _, _ = env
+    with pytest.raises(SystemExit):
+        cli.main(["--all", "--gate-mode", "deprecate"])
+
+
+@pytest.mark.parametrize("argv,row,expected", [
+    ([], None, "cells_only"), ([], "full", "full"),
+    (["--gate-mode", "full"], None, "full"), (["--gate-mode", "cells_only"], "full", "cells_only")])
+def test_strategy_path_honours_gate_mode(env, capsys, argv, row, expected):
+    cli, calls, state = env
+    state["cfg"]["bh_critical_p"] = 0.01
+    if row is not None:
+        state["pipeline_config"] = {"mc_gate_mode": row}
+    assert cli.main(["--strategy", "S_ZZB", "--from-hook"] + argv) == 0
+    assert calls["plan_mode"] == [expected]
+    assert f"gate_mode={expected}" in _summary(capsys.readouterr().out)
+
+
+def test_strategy_refusal_summary_states_gate_mode(env, capsys):
+    cli, calls, state = env
+    assert cli.main(["--strategy", "S_ZZA"]) == 0          # no stored critical p
+    assert "gate_mode=cells_only" in _summary(capsys.readouterr().out)
+
+
+def test_gate_mode_not_in_fingerprint():
+    cli = _load_cli()
+    assert cli.FP_KEYS == ("n_null", "n_bootstrap", "max_trades", "parity_tol", "block_floor")
+    cfg = dict(verdict.DEFAULTS)
+    fp = cli.cfg_fingerprint(cfg)
+    for extra in ({"mc_gate_mode": "full"}, {"gate_mode": "full"},
+                  {"mc_gate_mode": "cells_only", "gate_mode": "cells_only"}):
+        assert cli.cfg_fingerprint(dict(cfg, **extra)) == fp
+
+
+def test_resume_across_gate_modes_reuses_checkpoint(env, tmp_path):
+    """A checkpoint written before the mode existed / under another mode stays
+    resumable: the mode is not in the fingerprint or the match rule."""
+    cli, calls, state = env
+    ck = tmp_path / "mc_fleet_2026-12-08.jsonl"
+    ck.write_text(json.dumps({"strategy_id": "S_ZZA", "run_id": "ra",
+                              "fp": {k: state["cfg"].get(k) for k in cli.FP_KEYS},
+                              "result": cli.normalise(fake_result("S_ZZA", "ra"))}) + "\n")
+    for mode in ("full", "cells_only"):
+        calls["compute"].clear()
+        assert cli.main(["--all", "--no-gate", "--skip-selfproof", "--resume",
+                         "--gate-mode", mode]) == 0
+        assert "S_ZZA" not in calls["compute"]

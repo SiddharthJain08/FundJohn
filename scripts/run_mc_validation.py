@@ -5,6 +5,7 @@
                        [--skip-selfproof [--gate-without-selfproof]]
                        [--selfproof-seeds N] [--limit N] [--resume]
                        [--force-window] [--allow-mass-deprecate]
+                       [--gate-mode {cells_only,full}]
   run_mc_validation.py --resurrect SID --actor operator:<name>
 
 --all       self-proof preflight (rc=3 when not ok, nothing gated) → every
@@ -58,6 +59,14 @@ before every strategy with a 20-minute lead and stops (rc=5, --resume
 continues); it re-checks (no lead) before the gate and before the follow-ups
 (rc=5, verdicts persisted, the rest not run). --strategy (incl. the hook
 child) exits 0 without computing inside the window (20-minute lead).
+
+Gate mode (operator ruling 2026-12-08): pipeline_config.mc_gate_mode, or
+--gate-mode for one run (the flag wins). `cells_only` (DEFAULT — also for a
+missing / unreadable / unknown value): failing strategies are NOT deprecated,
+their failing regime cells are switched off instead (the rc=8 interlock can
+then never trip). `full`: failing strategies are deprecated as before. The
+mode applies to --all and --strategy (so to the primary-run hook child); it
+is not part of the checkpoint fingerprint (--resume works across modes).
 
 Exit codes: 0 ok · 1 error · 2 usage / unknown strategy · 3 self-proof failed ·
 4 activation / weights follow-up failed · 5 compute window · 6 lock held
@@ -439,7 +448,7 @@ def format_actions(actions: list) -> str:
 
 
 def summary_line(results: list, *, counts: dict, gate_on: bool, critical, elapsed: float,
-                 stale: int = 0, kept: int = 0) -> str:
+                 gate_mode: str, stale: int = 0, kept: int = 0) -> str:
     n = {v: 0 for v in verdict.VERDICTS}
     for r in results:
         if r.get("verdict") in n:
@@ -451,7 +460,7 @@ def summary_line(results: list, *, counts: dict, gate_on: bool, critical, elapse
             f"deprecated={int(counts.get('deprecate', 0))} "
             f"manifest_errors={len(counts.get('manifest_errors') or [])} "
             f"stale={int(stale)} errors_kept={int(kept)} gate={'on' if gate_on else 'off'} "
-            f"critical_p={cp} elapsed_s={elapsed:.1f}")
+            f"gate_mode={gate_mode} critical_p={cp} elapsed_s={elapsed:.1f}")
 
 
 def _selfproof_lines(sp: dict) -> list:
@@ -469,7 +478,13 @@ def _capped(names: list, cap: int) -> str:
     return ", ".join(names[:cap]) + (f" … +{len(names) - cap} more" if len(names) > cap else "")
 
 
-def _digest_lines(results, actions, sp_lines, extra, counts=None) -> list:
+def _gate_mode_line(gate_mode: str) -> str:
+    if gate_mode == "full":
+        return "gate_mode=full (failing strategies are deprecated)"
+    return "gate_mode=cells_only (no deprecation: failing strategies lose their failing cells only)"
+
+
+def _digest_lines(results, actions, sp_lines, extra, counts=None, gate_mode=None) -> list:
     """Most important first: the Discord helper clips the post at 1900 chars,
     so manifest errors, follow-up failures and deprecations lead; long name
     lists are capped."""
@@ -479,6 +494,8 @@ def _digest_lines(results, actions, sp_lines, extra, counts=None) -> list:
     lines += [f"AUDIT ERROR {e['strategy_id']}: {e['error']}"
               for e in counts.get("audit_errors") or []]
     lines += list(extra)
+    if gate_mode:
+        lines.append(_gate_mode_line(gate_mode))
     deps = [a["strategy_id"] for a in actions if a.get("action") == "deprecate"]
     offs = [f"{a['strategy_id']} {a.get('regime')}" for a in actions if a.get("action") == "cell_off"]
     if actions:
@@ -502,10 +519,22 @@ def _digest_lines(results, actions, sp_lines, extra, counts=None) -> list:
 
 
 # ── gate + follow-ups (shared by both modes) ────────────────────────────────
-def gate_step(conn, results: list, *, dry_run: bool, no_gate: bool,
+def resolve_gate_mode(conn, args) -> str:
+    """--gate-mode wins; else pipeline_config.mc_gate_mode (gate.load_gate_mode,
+    cells_only when missing / unreadable / unknown). Not in cfg, so never in
+    cfg_fingerprint or the persisted verdict config."""
+    if getattr(args, "gate_mode", None):
+        mode, src = gate.normalise_gate_mode(args.gate_mode), "--gate-mode"
+    else:
+        mode, src = gate.load_gate_mode(conn), f"pipeline_config.{gate.GATE_MODE_KEY}"
+    _log(f"gate_mode={mode} (from {src})")
+    return mode
+
+
+def gate_step(conn, results: list, *, dry_run: bool, no_gate: bool, gate_mode: str,
               stale: list = None, actions: list = None) -> tuple:
     if actions is None:
-        actions = gate.plan_actions(conn, results, stale=stale)
+        actions = gate.plan_actions(conn, results, stale=stale, mode=gate_mode)
     print(format_actions(actions), flush=True)
     really = not dry_run and not no_gate and gate.gate_enabled()
     counts = gate.apply_actions(conn, actions, dry_run=not really)
@@ -539,6 +568,7 @@ def run_all(args) -> int:
     conn = _connect()
     try:
         cfg = verdict.load_cfg(conn)
+        gate_mode = resolve_gate_mode(conn, args)
         sp_lines = ["selfproof: skipped (--skip-selfproof)"]
         if not args.skip_selfproof:
             sp = selfproof.run_selfproof(seeds=int(args.selfproof_seeds), cfg=cfg)
@@ -548,7 +578,7 @@ def run_all(args) -> int:
             if not sp.get("ok"):
                 _log("self-proof FAILED — no verdicts computed, nothing gated")
                 line = summary_line([], counts={}, gate_on=False, critical=None,
-                                    elapsed=time.monotonic() - t0)
+                                    elapsed=time.monotonic() - t0, gate_mode=gate_mode)
                 print(line, flush=True)
                 if not args.dry_run:
                     _post_digest("[MC] ABORTED — self-proof failed. " + line, sp_lines)
@@ -607,11 +637,12 @@ def run_all(args) -> int:
 
         def _finish(rc, counts, really, actions, extra, stale_n, crit_shown, tag="[MC] "):
             line = summary_line(results, counts=counts, gate_on=really, critical=crit_shown,
-                                elapsed=time.monotonic() - t0, stale=stale_n, kept=len(kept))
+                                elapsed=time.monotonic() - t0, gate_mode=gate_mode,
+                                stale=stale_n, kept=len(kept))
             print(line, flush=True)
             if not args.dry_run:
                 _post_digest(tag + line, _digest_lines(results, actions, sp_lines,
-                                                       extra, counts))
+                                                       extra, counts, gate_mode=gate_mode))
             return rc
 
         # F1 — degenerate fleet run: nothing stored as current, nothing gated
@@ -627,7 +658,7 @@ def run_all(args) -> int:
 
         # F1 — mass-deprecation interlock (planned on the un-persisted results)
         stale: list = []
-        planned = gate.plan_actions(conn, results, stale=stale)
+        planned = gate.plan_actions(conn, results, stale=stale, mode=gate_mode)
         n_dep, den = deprecate_share(planned, results, approved)
         share_max = float(cfg.get("max_deprecate_share", 0.50))
         if (n_dep and n_dep > share_max * den and not args.allow_mass_deprecate
@@ -666,7 +697,7 @@ def run_all(args) -> int:
 
         stale = []
         actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
-                                            no_gate=no_gate, stale=stale)
+                                            no_gate=no_gate, gate_mode=gate_mode, stale=stale)
         rc, extra = RC_OK, list(gate_note)
         if stale:
             extra.append(f"stale={len(stale)}: " + _capped(stale, 10))
@@ -719,13 +750,14 @@ def run_strategies(args) -> int:
             _log(f"not in strategy_registry: {', '.join(unknown)} — nothing computed (rc=2)")
             return RC_USAGE
         cfg = verdict.load_cfg(conn)
+        gate_mode = resolve_gate_mode(conn, args)
         critical = cfg.get("bh_critical_p")
         usable = verdict.usable_critical_p(critical)
         if not usable and not args.dry_run:
             _log(f"no usable stored {CRITICAL_KEY} ({critical!r}: missing / non-numeric / <= 0) "
                  f"— refusing to judge/gate single strategies; run --all first")
             print(summary_line([], counts={}, gate_on=False, critical=None,
-                               elapsed=time.monotonic() - t0), flush=True)
+                               elapsed=time.monotonic() - t0, gate_mode=gate_mode), flush=True)
             return RC_OK
         rows = {r["sid"]: r for r in _primary_rows(conn)}
         labels = {sid: (r.get("status") or "unregistered") + (" sleeve" if r.get("sleeve") else "")
@@ -749,13 +781,15 @@ def run_strategies(args) -> int:
                 persist_enforced(conn, to_persist, not args.no_gate and gate.gate_enabled())
             print(format_table(results, labels, finalised=True), flush=True)
             actions, counts, really = gate_step(conn, results, dry_run=args.dry_run,
-                                                no_gate=args.no_gate, stale=stale)
+                                                no_gate=args.no_gate, gate_mode=gate_mode,
+                                                stale=stale)
         line = summary_line(results, counts=counts, gate_on=really, critical=critical,
-                            elapsed=time.monotonic() - t0, stale=len(stale), kept=len(kept))
+                            elapsed=time.monotonic() - t0, gate_mode=gate_mode,
+                            stale=len(stale), kept=len(kept))
         print(line, flush=True)
         if really and (_applied(counts) > 0 or counts.get("manifest_errors")):
             _post_digest("[MC single] " + line,
-                         _digest_lines(results, actions, [], [], counts))
+                         _digest_lines(results, actions, [], [], counts, gate_mode=gate_mode))
         return RC_OK
     finally:
         try:
@@ -806,6 +840,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="set by the primary-run hook (unknown id ⇒ exit 0, not rc=2)")
     ap.add_argument("--allow-mass-deprecate", action="store_true",
                     help="apply even when planned deprecations exceed mc_max_deprecate_share")
+    ap.add_argument("--gate-mode", choices=("cells_only", "full"), default=None,
+                    help="override pipeline_config.mc_gate_mode for this run "
+                         "(default cells_only: failing cells off, no deprecation)")
     return ap
 
 
