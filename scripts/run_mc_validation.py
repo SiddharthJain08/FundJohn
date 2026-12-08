@@ -19,7 +19,10 @@
             primary run's verdict through the single-strategy path → a
             strategy_mc_searches row (stage='exit'; older rows superseded).
             A gated optimum on the grid edge is `candidate_at_edge`: recorded,
-            never confirmed. No usable stored critical p ⇒ no confirm
+            never confirmed and never applied by ANY command (explicit
+            --exit-search included) — the operator must widen the grid or set
+            the scale by hand (strategies.eligibility_manager set_params
+            stop_scale/target_scale). No usable stored critical p ⇒ no confirm
             (`no_critical_p`). A confirm is accepted only when its Sharpe
             beats the baseline by ≥ exit_search.CONFIRM_MIN_DELTA (0.10) on
             ≥ 30 trades (chosen-tier: and the full-universe canonical run is
@@ -32,6 +35,8 @@
             leads: 30 min before each search, 60 before the first confirming
             run (80 for chosen-tier strategies, two runs), 45 before the
             chosen-tier canonical run; a hit ⇒ rc=5 (--force-window bypasses).
+            The gate on the difference series is a White reality check
+            (p_reality <= 0.05; recorded `dsr` = 1 − p_reality).
             Rows that must not stop the backlog from offering the strategy
             again are recorded superseded=TRUE: a window hit, no_critical_p,
             coupling_gate_off, a confirm `error`, any non-applied error row.
@@ -913,7 +918,8 @@ def _exit_line(res: dict) -> str:
     c = res.get("candidate") or {}
     bits = [f"{res['strategy_id']}: decision={res.get('decision')}",
             f"n={res.get('n_trades')}", f"pbo={_f(res.get('pbo'), '.3f')}",
-            f"p_improve={_f(res.get('p_improve'), '.3f')}", f"dsr={_f(res.get('dsr'), '.3f')}",
+            f"p_improve={_f(res.get('p_improve'), '.3f')}",
+            f"p_reality={_f(res.get('p_reality'), '.4f')}",
             f"km={_f(res.get('kernel_match'), '.3f')}",
             f"sharpe {_f(res.get('baseline_sharpe'), '.3f')}->{_f(res.get('candidate_sharpe'), '.3f')}"]
     if c:
@@ -1157,7 +1163,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="apply even when planned deprecations exceed mc_max_deprecate_share")
     ap.add_argument("--no-apply", action="store_true",
                     help="exit search: search and record only (no confirming backtest); a "
-                         "recorded candidate is applied only by an explicit --exit-search SID")
+                         "recorded candidate is applied only by an explicit --exit-search SID; "
+                         "a candidate_at_edge is never applied by any command")
     ap.add_argument("--gate-mode", choices=("cells_only", "full"), default=None,
                     help="override pipeline_config.mc_gate_mode for this run "
                          "(default cells_only: failing cells off, no deprecation)")

@@ -11,8 +11,9 @@ the union calendar (NaN = no open position that day). Selection:
 * candidate = argmax plateau; tied maxima go to the variant nearest the
   baseline (|log ks| + |log kt|), so a tie with the baseline keeps it;
 * gates on the candidate: PBO < 0.30, paired-bootstrap P(candidate beats
-  baseline) >= 0.90, deflated Sharpe of the improvement (candidate −
-  baseline daily difference series, 35 trials) >= 0.95;
+  baseline) >= 0.90, White reality check on the 35 candidate − baseline
+  daily difference series (joint stationary block bootstrap of the
+  max-statistic) p_reality <= 0.05;
 * a gated candidate on the grid boundary is `candidate_at_edge` (reason
   grid_edge): its optimum is not bracketed, and tight stop+target corners
   match a known daily-bar fill bias — recorded, never auto-applied.
@@ -36,7 +37,10 @@ MIN_TRADES = 300
 MIN_KERNEL_MATCH = 0.99
 PBO_MAX = 0.30
 P_IMPROVE_MIN = 0.90
-DSR_MIN = 0.95
+DSR_MIN = 0.95             # applied to dsr := 1 − p_reality (see search)
+P_REALITY_MAX = 0.05
+REALITY_MIN_DAYS = 20
+REALITY_CHUNK = 200
 GRID_SHAPE = (len(STOP_SCALES), len(TARGET_SCALES))
 VARIANTS = [(ks, kt) for ks in STOP_SCALES for kt in TARGET_SCALES]
 BASELINE_IDX = VARIANTS.index((1.0, 1.0))
@@ -95,25 +99,79 @@ def _dsr(sharpe, returns, n_trials, sd):
     return verdict._dsr(sharpe, returns, n_trials, sd)
 
 
-def improvement_dsr(M: np.ndarray, b: int, c: int) -> tuple:
-    """Deflated Sharpe of the IMPROVEMENT: the difference series
-    d_v = M[:, v] − M[:, b] (days where both are finite) for the 35
-    non-baseline variants, Sharpe at rf = 0, n_trials = 35, trial sd = std
-    (ddof=1) of the 35 difference Sharpes. -> (dsr, candidate diff Sharpe)."""
-    D = M - M[:, [b]]                       # NaN wherever either leg is NaN
-    others = [v for v in range(M.shape[1]) if v != b]
-    dsh = series_sharpe(D[:, others].T, np.zeros((len(others), D.shape[0])))
-    fin = dsh[np.isfinite(dsh)]
-    sd = float(np.std(fin, ddof=1)) if fin.size > 1 else 0.0
-    sc = _fin(dsh[others.index(c)])
-    return _fin(_dsr(sc, D[:, c], len(others), sd)), sc
+def _resampled_sharpes(Dc: np.ndarray, idx: np.ndarray, sd: np.ndarray = None) -> np.ndarray:
+    """(R, k) annualised statistic of every column of Dc resampled with the
+    SAME row indices idx (R, n): mean of the resampled finite values divided
+    by the column's FULL-SAMPLE sd (ddof=1) — the observed Sharpe at rf 0,
+    studentised with a fixed scale as in Hansen's SPA, so a resample that
+    happens to drop a sparse column's few non-zero days cannot divide by a
+    near-zero sd. < REALITY_MIN_DAYS finite days in a draw, or a column whose
+    full-sample sd is below the engine floor ⇒ −inf."""
+    if sd is None:
+        sd = _col_sd(Dc)
+    out = np.empty((idx.shape[0], Dc.shape[1]))
+    for v in range(Dc.shape[1]):
+        X = Dc[idx, v]
+        ok = np.isfinite(X)
+        cnt = ok.sum(axis=1)
+        if not np.isfinite(sd[v]) or sd[v] < 1e-9:
+            out[:, v] = -np.inf
+            continue
+        m = np.where(ok, X, 0.0).sum(axis=1) / np.maximum(cnt, 1)
+        st = m / sd[v] * math.sqrt(mcstats.TRADING_DAYS)
+        st[cnt < REALITY_MIN_DAYS] = -np.inf
+        out[:, v] = st
+    return out
+
+
+def _col_sd(D: np.ndarray) -> np.ndarray:
+    fin = np.isfinite(D)
+    cnt = fin.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mu = np.where(fin, D, 0.0).sum(axis=0) / np.maximum(cnt, 1)
+        ss = (np.where(fin, D - mu, 0.0) ** 2).sum(axis=0)
+        sd = np.sqrt(ss / np.maximum(cnt - 1, 1))
+    sd[cnt < 2] = np.nan
+    return sd
+
+
+def reality_check(D: np.ndarray, c: int, *, n: int, seed: int, block_floor: int = 5) -> dict:
+    """White (2000) reality check of column c of the difference matrix D
+    (n_days, k; NaN = no observation). Statistic t_v = Sharpe (rf 0) of d_v
+    (engine `series_sharpe`); null = each column centred on its nan-mean;
+    n joint stationary-block resamples of the row indices (block =
+    Politis-White of d_c), max over columns of the resampled centred
+    statistic (`_resampled_sharpes`). p = (1 + #{max* >= t_c}) / (n + 1)."""
+    from montecarlo.bootstrap import _stationary_indices
+    D = np.asarray(D, dtype=float)
+    t = series_sharpe(D.T, np.zeros((D.shape[1], D.shape[0])))
+    out = {"p_reality": None, "t": t, "block": None, "n": int(n)}
+    tc = t[c]
+    if not np.isfinite(tc) or D.shape[0] < 2 or n < 1:
+        return out
+    with np.errstate(invalid="ignore"):
+        mu = np.nanmean(D, axis=0)
+    Dc = D - np.where(np.isfinite(mu), mu, 0.0)[None, :]
+    sd = _col_sd(D)
+    block = mcstats.politis_white_block(D[:, c], floor=block_floor)
+    rng = np.random.default_rng(seed)
+    hits, done = 0, 0
+    while done < n:
+        r = min(REALITY_CHUNK, n - done)
+        idx = _stationary_indices(rng, r, D.shape[0], block)
+        mx = _resampled_sharpes(Dc, idx, sd).max(axis=1)
+        hits += int(np.sum(mx >= tc))
+        done += r
+    out.update(p_reality=(1 + hits) / (n + 1), block=int(block))
+    return out
 
 
 def search(trades: list, store, run_config: dict, *, seed: int, n_bootstrap: int = 5000,
-           block_floor: int = 5) -> dict:
+           block_floor: int = 5, n_reality: int = 2000) -> dict:
     out = {"decision": None, "reasons": [], "n_trades": len(_non_hook(trades)), "pbo": None,
            "candidate": None, "baseline_sharpe": None, "candidate_sharpe": None,
            "p_improve": None, "dsr": None, "dsr_level": None, "improve_sharpe": None,
+           "p_reality": None,
            "kernel_match": None, "grid": []}
     if out["n_trades"] < MIN_TRADES:
         out["decision"] = "insufficient"
@@ -158,15 +216,22 @@ def search(trades: list, store, run_config: dict, *, seed: int, n_bootstrap: int
     fin_sh = sh[np.isfinite(sh)]
     sd = float(np.std(fin_sh, ddof=1)) if fin_sh.size > 1 else 0.0
     out["dsr_level"] = _fin(_dsr(out["candidate_sharpe"], M[:, c], len(VARIANTS), sd))
-    out["dsr"], out["improve_sharpe"] = improvement_dsr(M, b, c)
+    others = [v for v in range(len(VARIANTS)) if v != b]
+    rc = reality_check(M[:, others] - M[:, [b]], others.index(c), n=n_reality,
+                       seed=nulls._subseed(seed, "exit_reality"), block_floor=block_floor)
+    out["improve_sharpe"] = _fin(rc["t"][others.index(c)])
+    out["p_reality"] = pr = _fin(rc["p_reality"])
+    # `dsr` is kept as 1 − p_reality so the >= DSR_MIN rule, the chosen JSONB
+    # and the dashboard column stay consistent; it is NOT a deflated Sharpe.
+    out["dsr"] = None if pr is None else 1.0 - pr
 
-    pbo, pi, dsr = out["pbo"], out["p_improve"], out["dsr"]
+    pbo, pi = out["pbo"], out["p_improve"]
     if pbo is None or pbo >= PBO_MAX:
         out["reasons"].append(f"pbo={pbo}>={PBO_MAX}")
     if pi is None or pi < P_IMPROVE_MIN:
         out["reasons"].append(f"p_improve={pi}<{P_IMPROVE_MIN}")
-    if dsr is None or dsr < DSR_MIN:
-        out["reasons"].append(f"dsr={dsr}<{DSR_MIN}")
+    if pr is None or pr > P_REALITY_MAX:
+        out["reasons"].append(f"reality_check p_reality={pr}>{P_REALITY_MAX}")
     if out["reasons"]:
         out["decision"] = "keep_baseline"
     elif is_edge(ks, kt):
@@ -236,7 +301,8 @@ def _empty(strategy_id, base_run_id, regimes, decision, reason) -> dict:
     return {"strategy_id": strategy_id, "base_run_id": base_run_id, "regimes": list(regimes),
             "decision": decision, "reasons": [reason], "n_trades": 0, "pbo": None,
             "candidate": None, "baseline_sharpe": None, "candidate_sharpe": None,
-            "p_improve": None, "dsr": None, "kernel_match": None, "grid": []}
+            "p_improve": None, "dsr": None, "p_reality": None, "kernel_match": None,
+            "grid": []}
 
 
 def median_distances(trades: list) -> dict:
@@ -618,6 +684,7 @@ def record(conn, result: dict) -> int:
         "candidate_sharpe": result.get("candidate_sharpe"),
         "p_improve": result.get("p_improve"), "dsr": result.get("dsr"),
         "dsr_level": result.get("dsr_level"), "improve_sharpe": result.get("improve_sharpe"),
+        "p_reality": result.get("p_reality"),
         "kernel_match": result.get("kernel_match"), "n_trades": result.get("n_trades"),
         "regimes": result.get("regimes"), "confirm_sharpe": result.get("confirm_sharpe"),
         "confirm_baseline": result.get("confirm_baseline"),

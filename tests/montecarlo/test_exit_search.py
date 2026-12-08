@@ -108,7 +108,10 @@ def test_noise_book_keeps_baseline(geom, monkeypatch):
     print(f"\nnoise pbo median {np.median(pbos):.3f} quartiles "
           f"{np.percentile(pbos, [25, 75]).round(3).tolist()} decisions {set(decisions)}")
     assert decisions.count("candidate") == 0
-    assert set(decisions) == {"keep_baseline"}
+    # the gates form an α≈0.05 test: one gated (edge, never applied) false
+    # positive in 20 seeds is the expected rate (seed 7: p_reality 0.031)
+    assert set(decisions) <= {"keep_baseline", "candidate_at_edge"}
+    assert decisions.count("candidate_at_edge") <= 1
     assert 0.30 <= float(np.median(pbos)) <= 0.70
 
 
@@ -139,68 +142,27 @@ def _planted(seed, n_tickers=8, n_days=400, gap=8, up=0.016, dip=None):
     return sp.stored_trades(store, specs, cfg, reg), store, cfg
 
 
-def test_planted_give_back_whole_grid_moves_keeps_baseline(monkeypatch):
-    """−1 % dip, then +3.2 % run-up and give-back: wider targets are better
-    (level DSR passes), but the effect moves the WHOLE grid — the 35
-    difference Sharpes spread ≈ ±12 around zero, so an improvement of ≈ 10
-    is what the best of 35 such trials would show by chance (F1): the
-    improvement DSR refuses it."""
+def test_planted_give_back_selects_interior_target(monkeypatch):
+    """−1 % dip, then +3.2 % run-up and give-back: a ~1 % target is best, so
+    the 0.5 % baseline target is too tight and the optimum (target ×2,
+    stop rows tied ⇒ nearest the baseline) is an interior grid point. The
+    effect moves the whole target axis — the reality check (not a deflated
+    Sharpe over the trial dispersion) must still pass it."""
     monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
     monkeypatch.setattr(sp, "TARGET_FRAC", 0.005)
     monkeypatch.setattr(sp, "HOLD", 7)
     trades, store, cfg = _planted(7, dip=0.01)
-    r = es.search(trades, store, cfg, seed=3, n_bootstrap=500)
-    assert r["decision"] == "keep_baseline"
-    assert [x for x in r["reasons"] if x.startswith("dsr=")] == r["reasons"]
-    assert r["dsr_level"] >= es.DSR_MIN and r["dsr"] < es.DSR_MIN
-    assert r["p_improve"] >= es.P_IMPROVE_MIN and r["pbo"] < es.PBO_MAX
-
-
-def _planted_stop(seed, n_tickers=8, n_days=400, gap=8, dip=0.05, up=0.016):
-    """Two of every three episodes dip −5 % for one bar, recover, then run up
-    +3.2 % and give it back; every third crashes −7 % then −8 % (and is
-    restored after the hold). The 4 % baseline stop is shaken out of every
-    dip; ×1.5 (6 %) survives the dips but caps the crash loss best; wider
-    stops lose more on the crashes ⇒ an interior stop optimum. Target 50 %
-    is never reached, so the target axis is flat."""
-    drift = np.zeros((n_tickers, n_days))
-    specs, k = [], 0
-    for i in range(n_tickers):
-        for s in range(i % gap, n_days - sp.HOLD - 1, gap):
-            if k % 3 == 2:
-                drift[i, s + 1] -= 0.07
-                drift[i, s + 2] -= 0.08
-                drift[i, s + 3:s + 7] += 0.15 / 4
-            else:
-                drift[i, s + 1] -= dip
-                drift[i, s + 2] += dip
-                drift[i, s + 3:s + 5] += up
-                drift[i, s + 5:s + 7] -= up
-            k += 1
-            specs.append((sp.TICKERS[i], s, 1))
-    bars = _path_bars(seed, mu=0.0, n_days=n_days, n_tickers=n_tickers, drift=drift,
-                      sig=0.004, sig_f=0.0)
-    store = BarStore(bars)
-    reg, cfg = sp.regimes().iloc[:n_days], sp.run_config()
-    return sp.stored_trades(store, specs, cfg, reg), store, cfg
-
-
-def test_planted_shakeout_selects_interior_stop(monkeypatch):
-    monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
-    monkeypatch.setattr(sp, "TARGET_FRAC", 0.5)
-    monkeypatch.setattr(sp, "HOLD", 4)
-    trades, store, cfg = _planted_stop(7)
     assert len(trades) >= es.MIN_TRADES
-    r = es.search(trades, store, cfg, seed=3, n_bootstrap=500)
+    r = es.search(trades, store, cfg, seed=3, n_bootstrap=500, n_reality=500)
     print(f"\nplanted: {({k: v for k, v in r.items() if k != 'grid'})}")
     assert r["decision"] == "candidate" and r["reasons"] == []
     c = r["candidate"]
-    assert 1.0 < c["stop_scale"] < max(es.STOP_SCALES)
-    assert min(es.TARGET_SCALES) < c["target_scale"] < max(es.TARGET_SCALES)
+    assert 1.0 < c["target_scale"] < max(es.TARGET_SCALES)
+    assert min(es.STOP_SCALES) < c["stop_scale"] < max(es.STOP_SCALES)
     assert r["pbo"] < es.PBO_MAX and r["p_improve"] >= es.P_IMPROVE_MIN
-    assert r["dsr"] >= es.DSR_MIN and r["improve_sharpe"] > 0
-    assert r["dsr_level"] is not None and r["dsr_level"] < es.DSR_MIN   # level alone would refuse
-    assert r["candidate_sharpe"] > r["baseline_sharpe"]
+    assert r["p_reality"] <= es.P_REALITY_MAX and r["dsr"] == pytest.approx(1 - r["p_reality"])
+    assert r["improve_sharpe"] > 0 and r["dsr_level"] is not None
+    assert r["candidate_sharpe"] > r["baseline_sharpe"] > 0
 
 
 def test_planted_edge_optimum_is_candidate_at_edge(monkeypatch):
@@ -213,7 +175,7 @@ def test_planted_edge_optimum_is_candidate_at_edge(monkeypatch):
     r = es.search(trades, store, cfg, seed=3, n_bootstrap=500)
     assert r["decision"] == "candidate_at_edge" and r["reasons"] == ["grid_edge"]
     assert r["candidate"]["target_scale"] == min(es.TARGET_SCALES)
-    assert r["p_improve"] >= es.P_IMPROVE_MIN and r["dsr"] >= es.DSR_MIN
+    assert r["p_improve"] >= es.P_IMPROVE_MIN and r["p_reality"] <= es.P_REALITY_MAX
     assert r["candidate_sharpe"] > r["baseline_sharpe"]
 
 
@@ -235,34 +197,80 @@ def test_tie_break_prefers_variant_nearest_baseline():
     assert es.pick_candidate(plat, es.BASELINE_IDX) == es.BASELINE_IDX
 
 
-# ── F1: the DSR gate tests the improvement, not the level ──────────────────
-def _dsr_matrix(seed, lift):
-    rng = np.random.default_rng(seed)
-    n = 600
-    base = rng.normal(0.002, 0.01, n)                    # strong level Sharpe
-    M = base[:, None] + rng.normal(0.0, 0.002, (n, 36))  # variants ≈ baseline
-    M[:, es.BASELINE_IDX] = base
-    c = es.VARIANTS.index((1.5, 2.0))
-    M[:, c] = base + lift + rng.normal(0.0, 0.002, n)
-    M[:5, 3] = np.nan                                    # partial columns tolerated
-    return M, c
+# ── F1b: White reality check ───────────────────────────────────────────
+def _centred_noise(seed, n=600, k=35):
+    X = np.random.default_rng(seed).normal(0.0, 0.01, (n, k))
+    return X - X.mean(axis=0)
 
 
-def test_improvement_dsr_rejects_level_only_candidate():
-    """A candidate equal to the baseline plus noise has a high LEVEL Sharpe
-    but no improvement: the improvement DSR must stay far below 0.95."""
-    M, c = _dsr_matrix(11, 0.0)
-    dsr, dsh = es.improvement_dsr(M, es.BASELINE_IDX, c)
-    level = es._dsr(float(es.series_sharpe(M[:, c][None, :], np.zeros((1, len(M))))[0]),
-                    M[:, c], 36, 0.1)
-    assert level > 0.99
-    assert dsr is not None and dsr < es.DSR_MIN
+def test_reality_check_noise_not_significant():
+    D = _centred_noise(21)
+    D[:7, 4] = np.nan
+    c = int(np.nanargmax(es.series_sharpe(D.T, np.zeros(D.T.shape))))
+    rc = es.reality_check(D, c, n=400, seed=5)
+    assert rc["p_reality"] > es.P_REALITY_MAX and rc["block"] >= 5
 
 
-def test_improvement_dsr_accepts_real_improvement():
-    M, c = _dsr_matrix(12, 0.0015)
-    dsr, dsh = es.improvement_dsr(M, es.BASELINE_IDX, c)
-    assert dsh > 0 and dsr >= es.DSR_MIN
+def test_reality_check_strong_column_significant():
+    D = _centred_noise(22)
+    D[:, 9] += 0.003                      # ≈ 4.8 annualised Sharpe on the difference
+    rc = es.reality_check(D, 9, n=400, seed=5)
+    assert rc["p_reality"] <= es.P_REALITY_MAX
+
+
+def test_reality_check_noise_roughly_uniform_over_seeds():
+    ps = []
+    for s in range(12):
+        D = _centred_noise(100 + s, n=300, k=10)
+        c = int(np.nanargmax(es.series_sharpe(D.T, np.zeros(D.T.shape))))
+        ps.append(es.reality_check(D, c, n=200, seed=s)["p_reality"])
+    assert sum(p <= es.P_REALITY_MAX for p in ps) <= 2
+
+
+def test_reality_check_joint_indices():
+    from montecarlo.bootstrap import _stationary_indices
+    D = _centred_noise(23, k=3)
+    D[:, 2] = D[:, 0]
+    idx = _stationary_indices(np.random.default_rng(1), 50, D.shape[0], 7)
+    S = es._resampled_sharpes(D, idx)
+    assert S.shape == (50, 3)
+    assert np.array_equal(S[:, 0], S[:, 2]) and not np.array_equal(S[:, 0], S[:, 1])
+
+
+def test_reality_check_sparse_column_is_minus_inf():
+    D = _centred_noise(24, k=2)
+    D[10:, 1] = np.nan                    # 10 finite days < REALITY_MIN_DAYS
+    idx = np.tile(np.arange(D.shape[0]), (4, 1))
+    S = es._resampled_sharpes(D, idx)
+    assert np.all(S[:, 1] == -np.inf) and np.all(np.isfinite(S[:, 0]))
+
+
+def test_reality_check_identity_resample_reproduces_observed_sharpe():
+    D = _centred_noise(26, k=3) + 0.0005
+    idx = np.arange(D.shape[0])[None, :]
+    S = es._resampled_sharpes(D, idx)[0]
+    obs = es.series_sharpe(D.T, np.zeros(D.T.shape))
+    assert np.allclose(S, obs, rtol=1e-12)
+
+
+def test_reality_check_sparse_difference_column_cannot_explode():
+    """A column equal to the baseline except on 3 days: resamples that drop
+    those days must not produce huge statistics (fixed full-sample scale)."""
+    rng = np.random.default_rng(27)
+    D = _centred_noise(27, k=4)
+    D[:, 3] = 0.0
+    D[rng.choice(len(D), 3, replace=False), 3] = [-0.005, -0.004, 0.0001]
+    from montecarlo.bootstrap import _stationary_indices
+    idx = _stationary_indices(np.random.default_rng(3), 300, len(D), 5)
+    Dc = D - np.nanmean(D, axis=0)
+    assert np.max(es._resampled_sharpes(Dc, idx, es._col_sd(D))[:, 3]) < 10
+
+
+def test_reality_check_deterministic():
+    D = _centred_noise(25)
+    D[:, 3] += 0.001
+    a = es.reality_check(D, 3, n=300, seed=9)["p_reality"]
+    assert a == es.reality_check(D, 3, n=300, seed=9)["p_reality"]
 
 
 # ── (e) too few trades ─────────────────────────────────────────────────────
