@@ -11,7 +11,8 @@ the union calendar (NaN = no open position that day). Selection:
 * candidate = argmax plateau; tied maxima go to the variant nearest the
   baseline (|log ks| + |log kt|), so a tie with the baseline keeps it;
 * gates on the candidate: PBO < 0.30, paired-bootstrap P(candidate beats
-  baseline) >= 0.90, deflated Sharpe (36 trials) >= 0.95;
+  baseline) >= 0.90, deflated Sharpe of the improvement (candidate −
+  baseline daily difference series, 35 trials) >= 0.95;
 * a gated candidate on the grid boundary is `candidate_at_edge` (reason
   grid_edge): its optimum is not bracketed, and tight stop+target corners
   match a known daily-bar fill bias — recorded, never auto-applied.
@@ -94,11 +95,26 @@ def _dsr(sharpe, returns, n_trials, sd):
     return verdict._dsr(sharpe, returns, n_trials, sd)
 
 
+def improvement_dsr(M: np.ndarray, b: int, c: int) -> tuple:
+    """Deflated Sharpe of the IMPROVEMENT: the difference series
+    d_v = M[:, v] − M[:, b] (days where both are finite) for the 35
+    non-baseline variants, Sharpe at rf = 0, n_trials = 35, trial sd = std
+    (ddof=1) of the 35 difference Sharpes. -> (dsr, candidate diff Sharpe)."""
+    D = M - M[:, [b]]                       # NaN wherever either leg is NaN
+    others = [v for v in range(M.shape[1]) if v != b]
+    dsh = series_sharpe(D[:, others].T, np.zeros((len(others), D.shape[0])))
+    fin = dsh[np.isfinite(dsh)]
+    sd = float(np.std(fin, ddof=1)) if fin.size > 1 else 0.0
+    sc = _fin(dsh[others.index(c)])
+    return _fin(_dsr(sc, D[:, c], len(others), sd)), sc
+
+
 def search(trades: list, store, run_config: dict, *, seed: int, n_bootstrap: int = 5000,
            block_floor: int = 5) -> dict:
     out = {"decision": None, "reasons": [], "n_trades": len(_non_hook(trades)), "pbo": None,
            "candidate": None, "baseline_sharpe": None, "candidate_sharpe": None,
-           "p_improve": None, "dsr": None, "kernel_match": None, "grid": []}
+           "p_improve": None, "dsr": None, "dsr_level": None, "improve_sharpe": None,
+           "kernel_match": None, "grid": []}
     if out["n_trades"] < MIN_TRADES:
         out["decision"] = "insufficient"
         out["reasons"].append(f"n_trades={out['n_trades']}<{MIN_TRADES}")
@@ -141,7 +157,8 @@ def search(trades: list, store, run_config: dict, *, seed: int, n_bootstrap: int
     out["p_improve"] = _fin(bs.get("p_beat_bench"))
     fin_sh = sh[np.isfinite(sh)]
     sd = float(np.std(fin_sh, ddof=1)) if fin_sh.size > 1 else 0.0
-    out["dsr"] = _fin(_dsr(out["candidate_sharpe"], M[:, c], len(VARIANTS), sd))
+    out["dsr_level"] = _fin(_dsr(out["candidate_sharpe"], M[:, c], len(VARIANTS), sd))
+    out["dsr"], out["improve_sharpe"] = improvement_dsr(M, b, c)
 
     pbo, pi, dsr = out["pbo"], out["p_improve"], out["dsr"]
     if pbo is None or pbo >= PBO_MAX:
@@ -537,6 +554,7 @@ def record(conn, result: dict) -> int:
         "baseline_sharpe": result.get("baseline_sharpe"),
         "candidate_sharpe": result.get("candidate_sharpe"),
         "p_improve": result.get("p_improve"), "dsr": result.get("dsr"),
+        "dsr_level": result.get("dsr_level"), "improve_sharpe": result.get("improve_sharpe"),
         "kernel_match": result.get("kernel_match"), "n_trades": result.get("n_trades"),
         "regimes": result.get("regimes"), "confirm_sharpe": result.get("confirm_sharpe"),
         "confirm_baseline": result.get("confirm_baseline"),
