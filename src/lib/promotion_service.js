@@ -80,8 +80,13 @@ function mcJudgeStrategy(vals) {
   return 'insufficient';
 }
 function mcGateEnabled() { return process.env.OPENCLAW_MC_GATE !== '0'; }
-async function _mcVerdictFails(dbQuery, sid) {
-  if (!mcGateEnabled()) return false;
+// One read of the current rows -> { strategyFail, failCells:Set }. Gate off,
+// query error (fail OPEN) or a benchmark sleeve => nothing blocks. failCells =
+// current `fail` regime CELLS (never 'ALL'); they are excluded from the
+// qualifying set on promotion (activation would force them OFF anyway).
+async function _mcVerdictState(dbQuery, sid) {
+  const none = { strategyFail: false, failCells: new Set() };
+  if (!mcGateEnabled()) return none;
   let rows;
   try {
     const r = await dbQuery(
@@ -89,11 +94,17 @@ async function _mcVerdictFails(dbQuery, sid) {
     rows = (r && r.rows) || [];
   } catch (e) {
     console.warn(`[promotion] MC verdict lookup failed for ${sid} (${e.message}); promotion proceeds`);
-    return false;
+    return none;
   }
   const vals = rows.map(x => x.verdict);
-  if (vals.includes('pass') || !vals.includes('fail')) return false;
-  return !(await _isBenchmarkSleeve(dbQuery, sid));
+  const failCells = new Set(rows.filter(x => x.verdict === 'fail' && x.regime !== 'ALL').map(x => x.regime));
+  const strategyFail = !vals.includes('pass') && vals.includes('fail');
+  if (!strategyFail && failCells.size === 0) return none;
+  if (await _isBenchmarkSleeve(dbQuery, sid)) return none;
+  return { strategyFail, failCells };
+}
+async function _mcVerdictFails(dbQuery, sid) {
+  return (await _mcVerdictState(dbQuery, sid)).strategyFail;
 }
 // One config query for both keys. Returns { bench: {regime: number}, excess }
 // with EVERY canonical regime present. One console.warn per call lists every
@@ -298,7 +309,8 @@ async function computeQualifyingRegimes({ dbQuery, sid, instrumentClass }) {
   const run = await _latestPrimaryRun(dbQuery, sid);
   const out = { hasRun: run.hasRun, runId: run.runId, thresholds, qualifying: [], diag: {} };
   if (!run.hasRun) return out;
-  if (await _mcVerdictFails(dbQuery, sid)) { out.mc_verdict_fail = true; return out; }
+  const mc = await _mcVerdictState(dbQuery, sid);
+  if (mc.strategyFail) { out.mc_verdict_fail = true; return out; }
   if (run.exitHook && !exitHookLiveEnabled()) { out.exit_hook_live_disabled = true; return out; }
   if (run.leanedOnIntraday && !intradayExitLiveEnabled()) { out.intraday_exit_live_disabled = true; return out; }
   if (await _holdCapMismatch(dbQuery, sid, run)) { out.exit_hook_hold_cap_mismatch = true; return out; }
@@ -317,8 +329,12 @@ async function computeQualifyingRegimes({ dbQuery, sid, instrumentClass }) {
       failed: fails,
     };
     if (bctx) { out.diag[regime].bench = bctx.bench[regime]; out.diag[regime].threshold = thr; }
+    if (mc.failCells.has(regime)) out.diag[regime].mc_fail = true;
     if (fails.length === 0) out.qualifying.push(regime);
   }
+  const preMc = out.qualifying.length;
+  out.qualifying = out.qualifying.filter(r => !mc.failCells.has(r));
+  if (preMc > 0 && out.qualifying.length === 0) out.mc_verdict_fail_cells = true;
   return out;
 }
 async function evaluatePromotionGate({ dbQuery, sid, instrumentClass, force, eligibleRegimes }) {
@@ -333,7 +349,8 @@ async function evaluatePromotionGate({ dbQuery, sid, instrumentClass, force, eli
   if (!run.hasRun) {
     return { pass: false, failedGates: ['no_backtest'], sharpe, maxDd, thresholds, qualifyingRegimes: [] };
   }
-  if (await _mcVerdictFails(dbQuery, sid)) {
+  const mc = await _mcVerdictState(dbQuery, sid);
+  if (mc.strategyFail) {
     return { pass: false, failedGates: ['mc_verdict_fail'], sharpe, maxDd, thresholds, qualifyingRegimes: [] };
   }
   if (run.exitHook && !exitHookLiveEnabled()) {
@@ -360,7 +377,8 @@ async function evaluatePromotionGate({ dbQuery, sid, instrumentClass, force, eli
     // 'max_dd:LOW_VOL', 'trades:HIGH_VOL', 'bench:CRISIS', 'no_backtest:R'.
     const qualifying = [];
     for (const regime of eligibleRegimes) {
-      const fails = byRegime ? judgeRegimeSleeve(byRegime.get(regime), thresholds, ctxFor(regime)) : ['no_backtest'];
+      const fails = mc.failCells.has(regime) ? ['mc_verdict_fail_cells']
+        : (byRegime ? judgeRegimeSleeve(byRegime.get(regime), thresholds, ctxFor(regime)) : ['no_backtest']);
       if (fails.length === 0) qualifying.push(regime);
       for (const f of fails) failedGates.push(`${f}:${regime}`);
     }
@@ -378,8 +396,12 @@ async function evaluatePromotionGate({ dbQuery, sid, instrumentClass, force, eli
       if (fails.length === 0) qualifying.push(regime);
       else for (const f of fails) diagFails.push(`${f}:${regime}`);
     }
+    const kept = qualifying.filter(r => !mc.failCells.has(r));
+    if (kept.length > 0) {
+      return { pass: true, failedGates: [], sharpe, maxDd, thresholds, qualifyingRegimes: kept };
+    }
     if (qualifying.length > 0) {
-      return { pass: true, failedGates: [], sharpe, maxDd, thresholds, qualifyingRegimes: qualifying };
+      return { pass: false, failedGates: ['mc_verdict_fail_cells'], sharpe, maxDd, thresholds, qualifyingRegimes: [] };
     }
     return { pass: false, failedGates: ['no_qualifying_regime', ...diagFails], sharpe, maxDd, thresholds, qualifyingRegimes: [] };
   }
