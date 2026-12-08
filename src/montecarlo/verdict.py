@@ -256,6 +256,26 @@ def _trim(bars: dict, end) -> dict:
     return {t: df.loc[df.index <= e] for t, df in bars.items()}
 
 
+def _classify(row_status, nl: dict, bs: Optional[dict]) -> tuple:
+    """Ruling-3 precedence -> (status, tag). status None = judge it.
+    bs None = bootstrap not run yet: if nothing earlier decides, returns
+    (None, 'needs_bootstrap')."""
+    if row_status in ("unsupported", "insufficient"):
+        return row_status, f"row_status:{row_status}"
+    if (nl.get("hook_frac") or 0.0) > HOOK_UNSUPPORTED_FRAC:
+        return "unsupported", "hook_exits"
+    km = nl.get("kernel_match")
+    if km is not None and km < KERNEL_MATCH_MIN:
+        return "unverifiable", "kernel_parity"
+    if nl.get("reason") or nl.get("p_luck") is None:
+        return "insufficient", "nulls"
+    if bs is None:
+        return None, "needs_bootstrap"
+    if bs.get("p_pos") is None:
+        return "insufficient", "bootstrap_undefined"
+    return None, "judged"
+
+
 # ── per-strategy computation ────────────────────────────────────────────────
 def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> dict:
     """p-values filled, q_luck NOT yet, verdict NOT yet."""
@@ -282,13 +302,21 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
         run_cfg["start_date"] = _iso(s_date)
     if not run_cfg.get("end_date"):
         run_cfg["end_date"] = _iso(e_date)
-    store = kernel.BarStore(_trim(ss.bars, run_cfg.get("end_date")))
+    blocked = None            # (precedence tag) -> every non-skipped row unverifiable
+    if not run_cfg.get("end_date") or not run_cfg.get("start_date"):
+        blocked = "no_run_window"      # untrimmed bars would leak look-ahead
+    store = None
+    if blocked is None:
+        store = kernel.BarStore(_trim(ss.bars, run_cfg.get("end_date")))
     ss.bars = {}
     regimes = None
-    try:
-        regimes = load_regimes('crypto' if _bench_class(cls) == 'crypto' else 'equity')
-    except Exception as e:
-        _log(f"{strategy_id}: regime series unavailable ({e})")
+    if blocked is None:
+        try:
+            regimes = load_regimes('crypto' if _bench_class(cls) == 'crypto' else 'equity')
+        except Exception as e:
+            _log(f"{strategy_id}: regime series unavailable ({e})")
+        if regimes is None or not len(regimes):
+            blocked = "regimes_unavailable"
     n_trials, trials_sd = _dsr_context(conn, cfg, _bench_class(cls))
 
     out_rows = {}
@@ -302,6 +330,11 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
             rs["precedence"] = f"row_status:{row.status}"
             out_rows[regime] = st
             continue
+        if blocked:
+            st["status"] = "unverifiable"
+            rs["precedence"] = blocked
+            out_rows[regime] = st
+            continue
 
         nl = nulls.run_nulls(row, store, regimes, run_cfg, n=int(cfg["n_null"]),
                              max_trades=int(cfg["max_trades"]),
@@ -311,7 +344,6 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
             "n_nulls_run", "subsampled", "dropped_frac", "real_sharpe_kernel")})
         st["p_timing"], st["p_selection"] = nl.get("p_timing"), nl.get("p_selection")
         st["p_luck"] = nl.get("p_luck")
-        kmatch, hook = nl.get("kernel_match"), nl.get("hook_frac") or 0.0
         rdates, rrets = nl.get("real_dates"), nl.get("real_returns")
         # reported Sharpe: the kernel-replayed real book
         if nl.get("real_sharpe_kernel") is not None and not nl.get("subsampled"):
@@ -321,18 +353,13 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
             st["sharpe"] = _fin(series_sharpe(np.asarray(rrets, dtype=float)[None, :],
                                               rf_daily_for(rdates))[0])
 
-        if hook > HOOK_UNSUPPORTED_FRAC:
-            st["status"] = "unsupported"
-            rs["precedence"] = "hook_exits"
-        elif kmatch is not None and kmatch < KERNEL_MATCH_MIN:
-            st["status"] = "unverifiable"
-            rs["precedence"] = "kernel_parity"
+        st["status"], tag = _classify(row.status, nl, None)
+        rs["precedence"] = tag
+        if st["status"] == "unverifiable":
             rs["mismatch_by_reason"] = nl.get("mismatch_by_reason")
-        elif nl.get("reason") or st["p_luck"] is None:
-            st["status"] = "insufficient"
-            rs["precedence"] = "nulls"
+        elif st["status"] == "insufficient":
             rs["nulls_reason"] = nl.get("reason")
-        else:
+        elif tag == "needs_bootstrap":
             bench = bench_series_for(cls, regime) if bench_series_for else None
             bd, br = (bench if bench else (None, None))
             bs = paired_bootstrap(rdates, rrets, bd, br, n=int(cfg["n_bootstrap"]),
@@ -341,12 +368,7 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
             for k in ("ci05", "ci95", "p_pos", "p_beat_bench"):
                 st[k] = bs.get(k)
             rs["block"], rs["n_eff"] = bs.get("block"), bs.get("n_eff")
-            if bs.get("p_pos") is None:
-                st["status"] = "insufficient"
-                rs["precedence"] = "bootstrap_undefined"
-            else:
-                st["status"] = None
-                rs["precedence"] = "judged"
+            st["status"], rs["precedence"] = _classify(row.status, nl, bs)
             if regime == "ALL":
                 st["dsr"] = _dsr(st["sharpe"], rrets, n_trials, trials_sd)
         out_rows[regime] = st
