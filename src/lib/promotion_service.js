@@ -70,6 +70,15 @@ async function _isBenchmarkSleeve(dbQuery, sid) {
 // (check skipped). A query error fails OPEN (logged) so an un-migrated box
 // never stops promotions. Benchmark sleeves are exempt (looked up only when
 // the verdict is fail).
+// Strategy-level verdict over per-regime row verdicts; exact mirror of
+// montecarlo/verdict.py judge_strategy (pass > fail > unsupported >
+// unverifiable > insufficient; no rows => insufficient).
+function mcJudgeStrategy(vals) {
+  if (vals.includes('pass')) return 'pass';
+  if (vals.includes('fail')) return 'fail';
+  for (const v of ['unsupported', 'unverifiable', 'insufficient']) if (vals.includes(v)) return v;
+  return 'insufficient';
+}
 function mcGateEnabled() { return process.env.OPENCLAW_MC_GATE !== '0'; }
 async function _mcVerdictFails(dbQuery, sid) {
   if (!mcGateEnabled()) return false;
@@ -471,4 +480,5 @@ async function transitionStrategy({ dbQuery, manifestPath, sid, toState, fromSta
 }
 module.exports = { getPromotionThreshold, evaluatePromotionGate, computeQualifyingRegimes, judgeRegimeSleeve,
                    transitionStrategy, PROMOTION_THRESHOLDS, REGISTRY_STATUS_FOR, CANONICAL_REGIMES,
+                   mcJudgeStrategy,
                    _loadBenchVector /* test-only (2026-12-01 per-class excess) */ };

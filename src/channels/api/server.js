@@ -1913,6 +1913,11 @@ app.get('/api/strategies', async (req, res) => {
     const STALE_DAYS = 7;
     const staleCutoff = Date.now() - STALE_DAYS * 24 * 3600 * 1000;
 
+    // Monte Carlo verdicts (one query; fails open => mc: null on every row).
+    const mcApi = require('../../lib/mc_verdict_api');
+    const mcById = await mcApi.loadMcVerdicts(dbQuery);
+    const mcDeprecated = await mcApi.loadMcDeprecated(dbQuery);
+
     const rows = [];
     const seen = new Set();
     for (const [sid, rec] of Object.entries(manifest.strategies || {})) {
@@ -2013,6 +2018,8 @@ app.get('/api/strategies', async (req, res) => {
         data_requirements_planned: sr.data_requirements_planned || null,
         staging_approved_at:       sr.staging_approved_at || null,
         unsupported_sources:       unsupportedByStrategyId[sid] || null,
+        mc:                        mcById[sid] || null,
+        mc_deprecated:             mcDeprecated.has(sid),
       });
     }
     // Orphans: strategy_ids with signals but no manifest entry. statsRows
@@ -2042,6 +2049,8 @@ app.get('/api/strategies', async (req, res) => {
         backtest_trade_count: unifiedBacktest[sid]?.trade_count ?? sr.backtest_trade_count ?? null,
         backtest_return_pct:  unifiedBacktest[sid]?.return_pct  ?? sr.backtest_return_pct  ?? null,
         backtest_max_dd_pct:  unifiedBacktest[sid]?.max_dd_pct  ?? sr.backtest_max_dd_pct  ?? null,
+        mc:                   mcById[sid] || null,
+        mc_deprecated:        mcDeprecated.has(sid),
       });
     }
     // Server-side default order: highest backtest Sharpe first, nulls last.
@@ -4054,6 +4063,12 @@ body.rs-chat-locked{overflow:hidden}
 .st-badge-deprecated {color:var(--dim);background:transparent;border:1px solid var(--border)}
 .st-badge-archived   {color:var(--dim);background:transparent;border:1px solid var(--border)}
 .st-badge-orphan     {color:var(--dim);background:transparent;border:1px dashed var(--border)}
+.st-badge-mcfail     {color:var(--red);background:transparent;border:1px solid var(--red);margin-left:4px}
+.mc-badge-pass{color:#fff;background:var(--green)}
+.mc-badge-fail{color:#fff;background:var(--red)}
+.mc-badge-na  {color:var(--muted);background:transparent;border:1px dashed var(--border)}
+.mc-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-left:3px;background:var(--border)}
+.mc-dot-pass{background:var(--green)}.mc-dot-fail{background:var(--red)}
 /* Action buttons */
 .st-action-btn{background:none;border:1px solid var(--border);color:var(--muted);font-size:10px;cursor:pointer;font-family:inherit;padding:2px 8px;border-radius:4px;margin-right:4px}
 .st-action-btn:hover{color:var(--text);border-color:var(--blue)}
@@ -10366,6 +10381,7 @@ function _renderActiveStack(rows) {
       <th class="num" data-sort-key="act_days" data-sort-type="num" title="Backtest avg holding days">ACT</th>
       <th class="num" data-sort-key="_oue_total" data-sort-type="num" title="BACKTEST OUE (GBM σ): O=realized>expectation by ≥2σ, U=below, E=within. O+U+E = backtest trades.">#&nbsp;O/U/E</th>
       <th data-sort-key="last_signal_date" data-sort-type="date">Last Signal</th>
+      <th title="Monte Carlo validation verdict (ALL-trades CI; dots = per-regime cells)">MC</th>
       <th>Actions</th>
     </tr>
     \${rowsToShow.map(r => {
@@ -10397,7 +10413,7 @@ function _renderActiveStack(rows) {
       const isOpen = r.strategy_id === expandedSid;
       const expandRow = isOpen ? \`
         <tr class="st-expand-row" data-sid="\${_escStr(r.strategy_id)}">
-          <td colspan="12">
+          <td colspan="13">
             <div class="st-expand-shell" id="st-expand-shell-\${_escStr(r.strategy_id)}">
               <div class="st-expand-pad" id="st-expand-pad-\${_escStr(r.strategy_id)}">
                 <div class="st-expand-head">
@@ -10427,6 +10443,7 @@ function _renderActiveStack(rows) {
         <td class="num" style="color:var(--muted)">\${actTxt}</td>
         <td class="num" title="BACKTEST OUE (GBM σ): O=realized>expectation by ≥2σ, U=below, E=within.">\${ourCell}</td>
         <td style="color:var(--dim)">\${_fmtDate(r.last_signal_date)}</td>
+        <td>\${_mcCell(r)}</td>
         <td>\${promoteBtn}<button class="st-action-btn st-unstack-btn" onclick="event.stopPropagation();stUnstack('\${_escStr(r.strategy_id)}')">Unstack</button></td>
       </tr>\${expandRow}\`;
     }).join('')}
@@ -10698,6 +10715,20 @@ function _stRenderClosedPerRegimeChart(sid, r) {
 }
 
 // ── Section 2: Inactive Stack ──────────────────────────────────────────────
+// MC verdict cell (Active Stack): badge pass / fail / — (status in tooltip),
+// ALL-row CI as tooltip, one dot per regime cell.
+function _mcCell(r) {
+  const mc = r.mc;
+  if (!mc) return '<span class="sg-status mc-badge-na" title="no Monte Carlo verdict">—</span>';
+  const f = (x) => (x == null ? '?' : Number(x).toFixed(2));
+  const cls = mc.verdict === 'pass' ? 'pass' : (mc.verdict === 'fail' ? 'fail' : 'na');
+  const txt = cls === 'na' ? '—' : mc.verdict;
+  const tip = 'MC ' + mc.verdict + ' | Sharpe CI ' + f(mc.ci05) + ' … ' + f(mc.ci95)
+    + (mc.p_pos != null ? ' | P(Sharpe>0) ' + f(mc.p_pos) : '') + (mc.q_luck != null ? ' | q_luck ' + f(mc.q_luck) : '');
+  const dots = Object.entries(mc.cells || {}).map(([rg, v]) =>
+    '<span class="mc-dot ' + (v === 'pass' ? 'mc-dot-pass' : (v === 'fail' ? 'mc-dot-fail' : '')) + '" title="' + rg + ': ' + v + '"></span>').join('');
+  return '<span class="sg-status mc-badge-' + cls + '" title="' + tip + '">' + txt + '</span>' + dots;
+}
 function _renderInactiveStack(rows) {
   const el = document.getElementById('st-inactive-wrap');
   if (!rows.length) {
@@ -10723,7 +10754,7 @@ function _renderInactiveStack(rows) {
     \${shown.map(r => {
       return \`<tr>
         <td style="font-weight:600" title="\${_escStr(r.description)}">\${r.strategy_id}\${_universeBadge(r)}</td>
-        <td><span class="st-badge st-badge-\${r.state}">\${r.state.toUpperCase()}</span>\${_driftBadge(r)}\${_freshBadge(r)}</td>
+        <td><span class="st-badge st-badge-\${r.state}">\${r.state.toUpperCase()}</span>\${r.mc_deprecated ? '<span class="st-badge st-badge-mcfail" title="Deprecated by the Monte Carlo gate">MC fail</span>' : ''}\${_driftBadge(r)}\${_freshBadge(r)}</td>
         <td>\${_regimesCell(r)}</td>
         <td style="color:var(--dim)">\${_fmtDate(r.last_signal_date)}</td>
       </tr>\`;
