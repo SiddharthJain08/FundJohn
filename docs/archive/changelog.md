@@ -25,8 +25,12 @@ architecture see /README.md and /ARCHITECTURE.md.
   0/120, 113/120 in 27 min; per strategy median 26 s, max 20 min): 131 strategies — pass 9, fail 113, insufficient 4,
   unverifiable 3, unsupported 2; critical p 0.003996. Would deprecate 98 approved strategies and switch 4 cells off.
   Of the 80 currently eligible non-sleeve cells: 8 pass (5 strategies), 66 fail (53 strategies; 31 on `p_pos`, 35 on the
-  luck test alone, 13 of those with raw `p_luck ≤ 0.05`), 6 unverifiable. NOTHING APPLIED — rows are current,
-  `enforced=false`; operator decision owed (the gated pass would stop at the rc 8 interlock).
+  luck test alone, 13 of those with raw `p_luck ≤ 0.05`), 6 unverifiable. Not applied by that run (rows `enforced=false`).
+- **OPERATOR 14:42Z: CELLS ONLY, no deprecations** — gate mode `pipeline_config.mc_gate_mode` (default `cells_only`;
+  `--gate-mode full` restores deprecation), `a81f0610`. Gated pass 14:51Z from the checkpoint (4 s, self-proof of 06:13Z
+  reused): **66 cells OFF, 0 deprecated**, activation rc 0 (0 on / 0 off — hard-off holds), weights rebuilt → 21 rows.
+  Eligible cells of approved strategies 86 → 22 (8 MC-pass, 7 sleeve, 6 unverifiable, 1 insufficient); registry unchanged.
+  johnbot restarted 14:47Z (promotion check + Strategies-page MC column live). First cycle on the reduced book: 12-08 15:00 ET.
 - Side effect: the fleet run was a co-tenant when the 11:05Z options-aggregates refresh was OOM-killed (global OOM
   11:10Z, `build_options_surface.py` rc −9). Re-run by hand 14:28Z (`options-aggregates-rerun-20261208`). Lesson: cap
   the fleet unit lower / keep it off the 11:05Z refresh.
