@@ -3,7 +3,12 @@
   * a `fail` regime cell of a `pass` strategy  -> cell_off
     (strategy_regime_params.eligible=false, set_by='mc_verdict')
   * a registry-`approved` strategy whose strategy-level verdict is `fail`
-    -> deprecate (registry first, then manifest — candidate_reaper.js order)
+    and none of whose rows is `unverifiable` / `unsupported`
+    -> deprecate (registry first, then manifest — candidate_reaper.js order);
+    with such a row the failing CELLS get cell_off instead (spec §13:
+    unverifiable is not failed)
+  * a result whose run_id is no longer the strategy's primary run -> nothing
+    (stale_run)
   * candidates / pending_approval / deprecated: no action (promotion is
     blocked separately in src/lib/promotion_service.js)
   * benchmark sleeves (registry parameters.benchmark_sleeve=true): exempt
@@ -34,6 +39,9 @@ _SQL_ROW_VERDICTS = ("SELECT regime, verdict FROM strategy_mc_verdicts_current "
                      "WHERE strategy_id = %s")
 _SQL_REGISTRY = ("SELECT status, (parameters ->> 'benchmark_sleeve') FROM strategy_registry "
                  "WHERE id = %s")
+_SQL_PRIMARY_RUN = ("SELECT run_id::text FROM strategy_backtest_runs "
+                    "WHERE strategy_id = %s AND primary_window ORDER BY run_at DESC LIMIT 1")
+DEPRECATE_BLOCKERS = ("unverifiable", "unsupported")
 _SQL_CELLS = "SELECT regime_state, eligible FROM strategy_regime_params WHERE strategy_id = %s"
 _SQL_AUDIT = ("INSERT INTO strategy_mc_gate_actions "
               "(strategy_id, regime, action, verdict_id, detail, dry_run) "
@@ -103,13 +111,20 @@ def _registry(conn, sid: str) -> tuple:
 
 
 # ── planning (pure read) ────────────────────────────────────────────────────
-def plan_actions(conn, results: list) -> list:
+def _primary_run_id(conn, sid: str) -> Optional[str]:
+    rows = _fetchall(conn, _SQL_PRIMARY_RUN, (sid,))
+    return str(rows[0][0]) if rows and rows[0][0] is not None else None
+
+
+def plan_actions(conn, results: list, stale: Optional[list] = None) -> list:
     """[{'strategy_id','regime','action','verdict_id','detail'}].
 
     results: compute_strategy dicts after finalize_* (result['verdict'] =
     strategy-level, result['rows'][regime]['verdict'] = row verdicts).
     verdict_id is the id of the current persisted row with the same verdict
-    (None when the result was not persisted, e.g. a dry run)."""
+    (None when the result was not persisted, e.g. a dry run).
+    stale: optional list; strategies whose result run_id is not (or no
+    longer) the current primary run are appended and get no action."""
     actions = []
     for res in results:
         sid = res["strategy_id"]
@@ -119,6 +134,13 @@ def plan_actions(conn, results: list) -> list:
         status, sleeve = _registry(conn, sid)
         if sleeve or status != "approved":
             continue
+        rid = res.get("run_id")
+        cur_rid = _primary_run_id(conn, sid)
+        if rid is None or cur_rid is None or str(rid) != cur_rid:
+            _log(f"{sid}: stale_run (result run={rid}, primary={cur_rid}) — no action")
+            if stale is not None:
+                stale.append(sid)
+            continue
         row_v = {rg: (st or {}).get("verdict") for rg, st in (res.get("rows") or {}).items()}
         cur_ids = {rg: (vid, v) for vid, rg, v in _fetchall(conn, _SQL_CURRENT_ROWS, (sid,))}
 
@@ -126,7 +148,8 @@ def plan_actions(conn, results: list) -> list:
             hit = cur_ids.get(rg)
             return hit[0] if hit and hit[1] == row_v.get(rg) else None
 
-        if sv == "fail":
+        blockers = sorted(rg for rg, v in row_v.items() if v in DEPRECATE_BLOCKERS)
+        if sv == "fail" and not blockers:
             src = "ALL" if row_v.get("ALL") == "fail" else next(
                 (rg for rg in sorted(row_v) if row_v[rg] == "fail"), None)
             actions.append({
@@ -143,11 +166,12 @@ def plan_actions(conn, results: list) -> list:
             if cells.get(rg) is not True:      # already off / no row = not eligible
                 continue
             reasons = ((res["rows"].get(rg) or {}).get("reasons") or {}).get("judge")
+            detail = {"strategy_verdict": sv, "cell_verdict": "fail", "judge": reasons}
+            if sv == "fail":
+                detail["deprecate_blocked_by"] = {b: row_v[b] for b in blockers}
             actions.append({
                 "strategy_id": sid, "regime": rg, "action": "cell_off",
-                "verdict_id": _vid(rg),
-                "detail": {"strategy_verdict": sv, "cell_verdict": "fail",
-                           "judge": reasons}})
+                "verdict_id": _vid(rg), "detail": detail})
     return actions
 
 
@@ -208,43 +232,57 @@ def _apply_cell_off(conn, a: dict) -> bool:
         cur.close()
 
 
-def _apply_deprecate(conn, a: dict) -> bool:
+def _apply_deprecate(conn, a: dict) -> dict:
+    """-> {'done': bool, 'manifest_error': str|None, 'audit_error': str|None}.
+    Once the registry UPDATE is committed the deprecation has happened:
+    manifest or audit failures after it are reported, never 'skipped'."""
     sid = a["strategy_id"]
     reason = f"mc_verdict: strategy-level Monte Carlo verdict fail (verdict_id={a.get('verdict_id')})"
+    out = {"done": False, "manifest_error": None, "audit_error": None}
     cur = conn.cursor()
     try:
         # 1. registry first — closes the engine's trade gate (candidate_reaper.js order)
-        cur.execute("UPDATE strategy_registry SET status='deprecated', deprecated_at=NOW(), "
-                    "deprecation_reason=%s WHERE id=%s AND status='approved'", (reason, sid))
-        if not cur.rowcount:
+        try:
+            cur.execute("UPDATE strategy_registry SET status='deprecated', deprecated_at=NOW(), "
+                        "deprecation_reason=%s WHERE id=%s AND status='approved'", (reason, sid))
+            if not cur.rowcount:
+                conn.rollback()
+                return out
+            conn.commit()
+        except Exception:
             conn.rollback()
-            return False
-        conn.commit()
+            raise
+        out["done"] = True
         # 2. manifest; an error keeps the registry deprecation (safe drift direction)
         detail = dict(a.get("detail") or {})
         try:
             _manifest_transition(sid, ("deprecated",), actor=ACTOR, reason=reason)
             detail["manifest"] = "deprecated"
         except Exception as e:
-            detail["manifest_error"] = f"{type(e).__name__}: {e}"
+            out["manifest_error"] = detail["manifest_error"] = f"{type(e).__name__}: {e}"
             _log(f"{sid}: registry deprecated, manifest transition failed ({e})")
         # 3. audit
-        _audit(cur, a, detail)
-        conn.commit()
-        return True
-    except Exception:
-        conn.rollback()
-        raise
+        try:
+            _audit(cur, a, detail)
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            out["audit_error"] = f"{type(e).__name__}: {e}"
+            _log(f"{sid}: registry deprecated, audit insert failed ({e})")
+        return out
     finally:
         cur.close()
 
 
 def apply_actions(conn, actions: list, *, dry_run: bool) -> dict:
-    """-> {'cell_off': n, 'deprecate': n, 'skipped': n}. Every write is
-    conditional on the current state, so replaying a stale plan is a no-op
-    (counted as skipped, no audit row). dry_run, or the gate off, writes
-    nothing at all and counts the would-be actions."""
-    out = {"cell_off": 0, "deprecate": 0, "skipped": 0}
+    """-> {'cell_off': n, 'deprecate': n, 'skipped': n,
+           'manifest_errors': [{'strategy_id','error'}],
+           'audit_errors': [{'strategy_id','error'}]}.
+    Every write is conditional on the current state, so replaying a stale
+    plan is a no-op (counted as skipped, no audit row). dry_run, or the gate
+    off, writes nothing at all and counts the would-be actions."""
+    out = {"cell_off": 0, "deprecate": 0, "skipped": 0,
+           "manifest_errors": [], "audit_errors": []}
     if dry_run or not gate_enabled():
         for a in actions:
             k = a.get("action")
@@ -252,15 +290,22 @@ def apply_actions(conn, actions: list, *, dry_run: bool) -> dict:
         return out
     for a in actions:
         kind = a.get("action")
+        sid = a.get("strategy_id")
         try:
             if kind == "cell_off" and a.get("regime") in CELL_REGIMES:
                 done = _apply_cell_off(conn, a)
             elif kind == "deprecate":
-                done = _apply_deprecate(conn, a)
+                r = _apply_deprecate(conn, a)
+                done = r["done"]
+                if r["manifest_error"]:
+                    out["manifest_errors"].append({"strategy_id": sid,
+                                                   "error": r["manifest_error"]})
+                if r["audit_error"]:
+                    out["audit_errors"].append({"strategy_id": sid, "error": r["audit_error"]})
             else:
                 done = False
         except Exception as e:
-            _log(f"{a.get('strategy_id')} {kind} failed ({e})")
+            _log(f"{sid} {kind} failed ({e})")
             done = False
         out[kind if done else "skipped"] += 1
     return out

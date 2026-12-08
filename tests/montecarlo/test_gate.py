@@ -20,8 +20,9 @@ class FakeDB:
     """registry: {sid: {'status', 'sleeve'}}; params: {(sid, regime): eligible};
     verdicts: list of dicts {id, strategy_id, regime, verdict, superseded}."""
 
-    def __init__(self, registry=None, params=None, verdicts=None, log=None):
+    def __init__(self, registry=None, params=None, verdicts=None, log=None, primaries=None):
         self.registry = registry or {}
+        self.primaries = primaries   # {sid: run_id}; None = every sid's primary is f"r_{sid}"
         self.params = params or {}
         self.verdicts = verdicts or []
         self.audit: list = []
@@ -85,6 +86,10 @@ class FakeCursor:
         elif s.startswith("SELECT status, (parameters ->> 'benchmark_sleeve') FROM strategy_registry"):
             r = db.registry.get(params[0])
             self._rows = [(r["status"], "true" if r.get("sleeve") else None)] if r else []
+        elif s.startswith("SELECT run_id::text FROM strategy_backtest_runs"):
+            sid = params[0]
+            rid = (f"r_{sid}" if db.primaries is None else db.primaries.get(sid))
+            self._rows = [(rid,)] if rid is not None else []
         elif s.startswith("SELECT regime_state, eligible FROM strategy_regime_params"):
             sid = params[0]
             self._rows = [(rg, el) for (s_, rg), el in db.params.items() if s_ == sid]
@@ -111,6 +116,8 @@ class FakeCursor:
                     v["superseded"] = True
                     self.rowcount += 1
         elif s.startswith("INSERT INTO strategy_mc_gate_actions"):
+            if getattr(db, "audit_fail", False):
+                raise RuntimeError("audit insert failed")
             db.audit.append(params)
             self.rowcount = 1
         else:
@@ -122,9 +129,9 @@ def _v(i, sid, regime, verdict):
             "superseded": False}
 
 
-def _result(sid, rows: dict):
+def _result(sid, rows: dict, run_id=None):
     from montecarlo.verdict import judge_strategy
-    return {"strategy_id": sid, "verdict": judge_strategy(rows),
+    return {"strategy_id": sid, "run_id": run_id or f"r_{sid}", "verdict": judge_strategy(rows),
             "rows": {rg: {"verdict": v, "reasons": {}} for rg, v in rows.items()}}
 
 
@@ -173,7 +180,8 @@ def test_pass_strategy_two_fail_cells_two_cell_off(manifest_calls):
     assert {a["regime"]: a["verdict_id"] for a in acts} == {
         "TRANSITIONING": ids["TRANSITIONING"], "HIGH_VOL": ids["HIGH_VOL"]}
     out = gate.apply_actions(db, acts, dry_run=False)
-    assert out == {"cell_off": 2, "deprecate": 0, "skipped": 0}
+    assert out == {"cell_off": 2, "deprecate": 0, "skipped": 0,
+                   "manifest_errors": [], "audit_errors": []}
     assert db.params[("ZZT1", "TRANSITIONING")] is False
     assert db.params[("ZZT1", "HIGH_VOL")] is False
     assert db.params[("ZZT1", "LOW_VOL")] is True
@@ -197,7 +205,8 @@ def test_fail_strategy_approved_deprecated_registry_first(monkeypatch):
     all_id = next(v["id"] for v in db.verdicts if v["regime"] == "ALL")
     assert acts[0]["verdict_id"] == all_id
     out = gate.apply_actions(db, acts, dry_run=False)
-    assert out == {"cell_off": 0, "deprecate": 1, "skipped": 0}
+    assert out == {"cell_off": 0, "deprecate": 1, "skipped": 0,
+                   "manifest_errors": [], "audit_errors": []}
     assert db.registry["ZZT2"]["status"] == "deprecated"
     kinds = [e[0] if e[0] != "sql"
              else ("reg" if e[1].lstrip().startswith("UPDATE strategy_registry") else "sql")
@@ -226,6 +235,8 @@ def test_manifest_error_keeps_registry_and_continues(monkeypatch):
     acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL), _result("ZZT3", ALL_FAIL)])
     out = gate.apply_actions(db, acts, dry_run=False)
     assert out["deprecate"] == 2 and seen == ["ZZT2", "ZZT3"]
+    assert out["manifest_errors"] == [
+        {"strategy_id": "ZZT2", "error": "RuntimeError: strategy ZZT2 not in manifest"}]
     assert db.registry["ZZT2"]["status"] == "deprecated"
     detail = db.audit[0][4]
     assert "not in manifest" in str(detail.adapted if hasattr(detail, "adapted") else detail)
@@ -279,13 +290,15 @@ def test_second_apply_zero_writes(manifest_calls):
     results = [_result("ZZT1", PASS_TWO_FAIL), _result("ZZT2", ALL_FAIL)]
     acts = gate.plan_actions(db, results)
     out1 = gate.apply_actions(db, acts, dry_run=False)
-    assert out1 == {"cell_off": 2, "deprecate": 1, "skipped": 0}
+    assert out1 == {"cell_off": 2, "deprecate": 1, "skipped": 0,
+                    "manifest_errors": [], "audit_errors": []}
     n_writes, n_audit, n_man = len(db.writes), len(db.audit), len(manifest_calls)
     # replanning on the new state yields nothing
     assert gate.plan_actions(db, results) == []
     # replaying the stale action list writes nothing either
     out2 = gate.apply_actions(db, acts, dry_run=False)
-    assert out2 == {"cell_off": 0, "deprecate": 0, "skipped": 3}
+    assert out2 == {"cell_off": 0, "deprecate": 0, "skipped": 3,
+                    "manifest_errors": [], "audit_errors": []}
     assert len(db.audit) == n_audit and len(manifest_calls) == n_man
     new_writes = db.writes[n_writes:]
     # conditional UPDATEs may be issued but must change nothing
@@ -304,7 +317,8 @@ def test_gate_off_zero_writes(monkeypatch, manifest_calls):
     acts = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL), _result("ZZT2", ALL_FAIL)])
     assert len(acts) == 3            # report-only still plans
     out = gate.apply_actions(db, acts, dry_run=False)
-    assert out == {"cell_off": 2, "deprecate": 1, "skipped": 0}
+    assert out == {"cell_off": 2, "deprecate": 1, "skipped": 0,
+                   "manifest_errors": [], "audit_errors": []}
     assert db.writes == [] and db.audit == [] and manifest_calls == []
     assert db.commits == 0
     assert gate.mc_failed_cells(db, "ZZT1") == set()
@@ -314,7 +328,8 @@ def test_dry_run_zero_writes(manifest_calls):
     db = _db_for("ZZT2", ALL_FAIL)
     acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)])
     out = gate.apply_actions(db, acts, dry_run=True)
-    assert out == {"cell_off": 0, "deprecate": 1, "skipped": 0}
+    assert out == {"cell_off": 0, "deprecate": 1, "skipped": 0,
+                   "manifest_errors": [], "audit_errors": []}
     assert db.writes == [] and db.audit == [] and manifest_calls == []
 
 
@@ -408,3 +423,66 @@ def test_manifest_transition_unknown_sid(monkeypatch):
     with pytest.raises(lifecycle.LifecycleError):
         gate._manifest_transition("ZZT9", ("deprecated",), actor=gate.ACTOR, reason="t")
     assert lsm.saved == 0
+
+
+# ── final fix wave ──────────────────────────────────────────────────────────
+# F3: deprecation needs a clean strategy-level fail — any unverifiable /
+# unsupported row turns it into cell_off on the failing CELLS only.
+@pytest.mark.parametrize("blocker", ["unverifiable", "unsupported"])
+def test_fail_with_unverifiable_row_cell_off_not_deprecate(blocker, manifest_calls):
+    rows = {"LOW_VOL": "fail", "TRANSITIONING": blocker, "HIGH_VOL": "insufficient",
+            "CRISIS": "fail", "ALL": "fail"}
+    db = _db_for("ZZT8", rows)
+    acts = gate.plan_actions(db, [_result("ZZT8", rows)])
+    assert sorted((a["action"], a["regime"]) for a in acts) == [
+        ("cell_off", "CRISIS"), ("cell_off", "LOW_VOL")]
+    assert all(a["regime"] != "ALL" for a in acts)
+    out = gate.apply_actions(db, acts, dry_run=False)
+    assert out["deprecate"] == 0 and out["cell_off"] == 2
+    assert db.registry["ZZT8"]["status"] == "approved" and not manifest_calls
+
+
+def test_clean_fail_still_deprecates(manifest_calls):
+    rows = {"LOW_VOL": "fail", "TRANSITIONING": "insufficient", "ALL": "fail"}
+    db = _db_for("ZZT8", rows)
+    acts = gate.plan_actions(db, [_result("ZZT8", rows)])
+    assert [a["action"] for a in acts] == ["deprecate"]
+
+
+# F6: a result whose run_id is no longer the primary run drives nothing.
+def test_stale_run_no_action(manifest_calls):
+    db = FakeDB(registry={"ZZT1": {"status": "approved"}, "ZZT2": {"status": "approved"}},
+                params={("ZZT1", rg): True for rg in ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")},
+                verdicts=_rows_to_verdicts("ZZT1", PASS_TWO_FAIL)
+                + _rows_to_verdicts("ZZT2", ALL_FAIL, start=50),
+                primaries={"ZZT1": "NEWER", "ZZT2": None})
+    stale = []
+    acts = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL, run_id="r_ZZT1"),
+                                  _result("ZZT2", ALL_FAIL, run_id="r_ZZT2")], stale=stale)
+    assert acts == [] and stale == ["ZZT1", "ZZT2"]
+    db.primaries = {"ZZT1": "r_ZZT1", "ZZT2": "r_ZZT2"}
+    stale2 = []
+    acts = gate.plan_actions(db, [_result("ZZT1", PASS_TWO_FAIL, run_id="r_ZZT1"),
+                                  _result("ZZT2", ALL_FAIL, run_id="r_ZZT2")], stale=stale2)
+    assert len(acts) == 3 and stale2 == []
+
+
+def test_result_without_run_id_is_stale(manifest_calls):
+    db = _db_for("ZZT2", ALL_FAIL)
+    r = _result("ZZT2", ALL_FAIL)
+    r["run_id"] = None
+    stale = []
+    assert gate.plan_actions(db, [r], stale=stale) == [] and stale == ["ZZT2"]
+
+
+# F8: audit failure after the registry commit is a deprecation, not a skip.
+def test_audit_failure_after_registry_counts_as_deprecate(manifest_calls):
+    db = _db_for("ZZT2", ALL_FAIL)
+    acts = gate.plan_actions(db, [_result("ZZT2", ALL_FAIL)])
+    db.audit_fail = True
+    out = gate.apply_actions(db, acts, dry_run=False)
+    assert out["deprecate"] == 1 and out["skipped"] == 0
+    assert db.registry["ZZT2"]["status"] == "deprecated"
+    assert out["audit_errors"] == [
+        {"strategy_id": "ZZT2", "error": "RuntimeError: audit insert failed"}]
+    assert manifest_calls and manifest_calls[0][0] == "ZZT2"
