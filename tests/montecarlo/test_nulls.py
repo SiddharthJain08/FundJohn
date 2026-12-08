@@ -22,7 +22,8 @@ REGS = ("LOW_VOL", "TRANSITIONING", "HIGH_VOL", "CRISIS")
 SF, TF, HOLD = 0.08, 0.16, 5
 KEYS = {"p_luck", "p_joint", "p_timing", "p_selection", "n_nulls_run", "dropped_frac",
         "subsampled", "kernel_match", "hook_frac", "mismatch_by_reason",
-        "real_sharpe_kernel", "null_mean", "null_sd", "real_dates", "real_returns", "reason"}
+        "real_sharpe_kernel", "null_mean", "null_sd", "real_dates", "real_returns", "reason",
+        "off_clock_frac"}
 
 
 @pytest.fixture(autouse=True)
@@ -387,3 +388,21 @@ def test_accumulate_mirrors_engine_filters():
     d = sorted(acc)
     assert d == list(dts)
     assert np.array_equal(np.array([acc[k][0] / acc[k][1] for k in d]), rets)
+
+
+def test_run_nulls_reports_off_clock_frac():
+    """F5: trades whose signal date is not on the row's regime clock are
+    remapped by the timing null; the share is surfaced as off_clock_frac."""
+    bars = _market(6, [0.0005] * 6)
+    cfg, reg = _cfg(bars), _regimes()
+    lv = np.flatnonzero(reg.to_numpy() == "LOW_VOL")
+    hv = np.flatnonzero(reg.to_numpy() == "HIGH_VOL")
+    rng = np.random.default_rng(1)
+    specs = ([(f"ZZT{rng.integers(1, 7)}", int(i), 1) for i in rng.choice(lv[:-5], 45)]
+             + [(f"ZZT{rng.integers(1, 7)}", int(i), 1) for i in rng.choice(hv[:-5], 15)])
+    store, trades = _book(bars, specs, cfg, reg)
+    r = nulls.run_nulls(Row(regime="LOW_VOL", trades=trades), store, reg, cfg,
+                        n=10, max_trades=20000, seed=1)
+    assert r["off_clock_frac"] == pytest.approx(15 / 60)
+    r_all = _run(store, trades, reg, cfg, n=10)
+    assert r_all["off_clock_frac"] == 0.0

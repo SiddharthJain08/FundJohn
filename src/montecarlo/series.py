@@ -143,6 +143,27 @@ def _clean_trade(row: dict) -> dict:
     return {k: (float(v) if isinstance(v, Decimal) else v) for k, v in row.items()}
 
 
+def scored_trade_counts(conn, run_id) -> dict:
+    """{regime: trade_count} of the rows activation scores for this run —
+    the same source and precedence as activation_assigner._fetch_backtest_rows:
+    chosen universe_shrink_metrics_effective sleeves (non-TOTAL) when present,
+    else strategy_backtest_regimes. NULL counts are omitted."""
+    cur = conn.cursor()
+    try:
+        cur.execute("""SELECT regime_state, trade_count
+                         FROM universe_shrink_metrics_effective
+                        WHERE run_id = %s AND chosen AND regime_state <> 'TOTAL'""",
+                    (run_id,))
+        rows = list(cur.fetchall())
+        if not rows:
+            cur.execute("""SELECT regime_state, trade_count
+                             FROM strategy_backtest_regimes WHERE run_id = %s""", (run_id,))
+            rows = list(cur.fetchall())
+    finally:
+        cur.close()
+    return {str(rg): int(n) for rg, n in rows if n is not None}
+
+
 def load_strategy_series(conn, strategy_id: str, *, parity_tol: float = None,
                          prices_loader=None, artifact_path=None
                          ) -> Optional[StrategySeries]:

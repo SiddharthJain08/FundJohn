@@ -109,3 +109,46 @@ def test_all_with_stored_compared_normally():
     st["ALL"] += 0.5
     rows = series.build_rows(tr, st, min_trades=5, parity_tol=0.10)
     assert rows["ALL"].parity_ok is False
+
+
+# ── F4: the trade_count activation scores (activation_assigner._fetch_backtest_rows) ──
+class _FakeCur:
+    def __init__(self, shrink, regimes):
+        self.shrink, self.regimes, self.sql = shrink, regimes, []
+
+    def execute(self, sql, params=None):
+        s = " ".join(sql.split())
+        self.sql.append((s, params))
+        if "FROM universe_shrink_metrics_effective" in s:
+            assert "chosen" in s and "TOTAL" in s
+            self._rows = list(self.shrink)
+        elif "FROM strategy_backtest_regimes" in s:
+            self._rows = list(self.regimes)
+        else:
+            raise AssertionError(s)
+
+    def fetchall(self):
+        return self._rows
+
+    def close(self):
+        pass
+
+
+class _FakeConn:
+    def __init__(self, cur):
+        self.cur = cur
+
+    def cursor(self, *a, **k):
+        return self.cur
+
+
+def test_scored_trade_counts_prefers_chosen_shrink_rows():
+    cur = _FakeCur([("LOW_VOL", 120), ("CRISIS", None)], [("LOW_VOL", 999)])
+    assert series.scored_trade_counts(_FakeConn(cur), "r1") == {"LOW_VOL": 120}
+    assert len(cur.sql) == 1 and cur.sql[0][1] == ("r1",)
+
+
+def test_scored_trade_counts_falls_back_to_run_regimes():
+    cur = _FakeCur([], [("LOW_VOL", 50), ("HIGH_VOL", 7)])
+    assert series.scored_trade_counts(_FakeConn(cur), "r1") == {"LOW_VOL": 50, "HIGH_VOL": 7}
+    assert "strategy_backtest_regimes" in cur.sql[1][0]

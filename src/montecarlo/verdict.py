@@ -6,9 +6,16 @@ correction (q_luck) and the pass/fail verdict; persist writes append-only rows
 to strategy_mc_verdicts. judge_row / judge_strategy are pure.
 
 Row status precedence (first match wins): Row.status unsupported ->
-unsupported; Row.status insufficient -> insufficient; hook_frac > 0.01 ->
-unsupported; kernel_match < 0.99 -> unverifiable; nulls reason / p_luck None ->
-insufficient; bootstrap p_pos None -> insufficient; else judged.
+unsupported; Row.status insufficient -> insufficient; (cells only) judged
+trade count != the count activation scores -> unverifiable
+(trade_set_mismatch); hook_frac > 0.01 -> unsupported; kernel_match < 0.99 ->
+unverifiable; off_clock_frac > 0.05 -> unverifiable (regime_relabelled); nulls
+reason / p_luck None -> insufficient; bootstrap p_pos None -> insufficient;
+else judged.
+
+No usable critical p (missing / non-finite / <= 0: an empty BH family or zero
+rejections) never turns a judgeable row into `fail`: it stays un-finalised as
+`unverifiable` with reason `no_critical_p`.
 """
 from __future__ import annotations
 
@@ -29,6 +36,7 @@ from montecarlo.bootstrap import paired_bootstrap, series_sharpe
 VERDICTS = ("pass", "fail", "insufficient", "unverifiable", "unsupported")
 HOOK_UNSUPPORTED_FRAC = 0.01
 KERNEL_MATCH_MIN = 0.99
+OFF_CLOCK_MAX_FRAC = 0.05
 _EPS = 1e-12
 
 DEFAULTS = {
@@ -267,6 +275,9 @@ def _classify(row_status, nl: dict, bs: Optional[dict]) -> tuple:
     km = nl.get("kernel_match")
     if km is not None and km < KERNEL_MATCH_MIN:
         return "unverifiable", "kernel_parity"
+    oc = nl.get("off_clock_frac")
+    if oc is not None and oc > OFF_CLOCK_MAX_FRAC:
+        return "unverifiable", "regime_relabelled"
     if nl.get("reason") or nl.get("p_luck") is None:
         return "insufficient", "nulls"
     if bs is None:
@@ -318,6 +329,17 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
         if regimes is None or not len(regimes):
             blocked = "regimes_unavailable"
     n_trials, trials_sd = _dsr_context(conn, cfg, _bench_class(cls))
+    scored = {}
+    if blocked is None:
+        from montecarlo import series as mseries
+        try:
+            scored = mseries.scored_trade_counts(conn, run_id)
+        except Exception as e:
+            _log(f"{strategy_id}: scored trade counts unavailable ({e}); no trade-set check")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
     out_rows = {}
     for regime, row in ss.rows.items():
@@ -335,13 +357,23 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
             rs["precedence"] = blocked
             out_rows[regime] = st
             continue
+        n_scored = scored.get(regime) if regime != "ALL" else None
+        if n_scored is not None and int(n_scored) != len(row.trades):
+            st["status"] = "unverifiable"
+            rs["precedence"] = "trade_set_mismatch"
+            rs["trade_set_mismatch"] = (f"trade_set_mismatch(judged={len(row.trades)},"
+                                        f"scored={int(n_scored)})")
+            out_rows[regime] = st
+            continue
 
         nl = nulls.run_nulls(row, store, regimes, run_cfg, n=int(cfg["n_null"]),
                              max_trades=int(cfg["max_trades"]),
                              seed=_seed(run_id, regime, "nulls"))
         rs.update({k: nl.get(k) for k in (
             "p_joint", "null_mean", "null_sd", "kernel_match", "hook_frac",
-            "n_nulls_run", "subsampled", "dropped_frac", "real_sharpe_kernel")})
+            "n_nulls_run", "subsampled", "dropped_frac", "real_sharpe_kernel",
+            "off_clock_frac")})
+        st["row_config"] = {"off_clock_frac": nl.get("off_clock_frac")}
         st["p_timing"], st["p_selection"] = nl.get("p_timing"), nl.get("p_selection")
         st["p_luck"] = nl.get("p_luck")
         rdates, rrets = nl.get("real_dates"), nl.get("real_returns")
@@ -355,7 +387,7 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
 
         st["status"], tag = _classify(row.status, nl, None)
         rs["precedence"] = tag
-        if st["status"] == "unverifiable":
+        if st["status"] == "unverifiable" and tag == "kernel_parity":
             rs["mismatch_by_reason"] = nl.get("mismatch_by_reason")
         elif st["status"] == "insufficient":
             rs["nulls_reason"] = nl.get("reason")
@@ -396,11 +428,30 @@ def _judgeable(st: dict) -> bool:
     return st.get("status") is None and st.get("p_luck") is not None
 
 
-def _set_verdicts(result: dict, cfg: dict) -> None:
+def usable_critical_p(x) -> bool:
+    """A stored / computed BH critical p is usable only when finite and > 0
+    (0.0 = empty family or zero rejections)."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
+
+
+def bh_family_size(results: list, *, approved_ids: set) -> int:
+    return sum(1 for r in results if r["strategy_id"] in approved_ids
+               for st in r["rows"].values() if _judgeable(st))
+
+
+def _set_verdicts(result: dict, cfg: dict, *, critical_ok: bool = True) -> None:
     verdicts = {}
     for rg, st in result["rows"].items():
-        v, why = judge_row(st, q_max=float(cfg["q_luck_max"]),
-                           p_pos_min=float(cfg["p_pos_min"]))
+        if not critical_ok and _judgeable(st):
+            v, why = "unverifiable", ["no_critical_p"]
+            st["q_luck"] = None
+        else:
+            v, why = judge_row(st, q_max=float(cfg["q_luck_max"]),
+                               p_pos_min=float(cfg["p_pos_min"]))
         st["verdict"] = v
         if why:
             st["reasons"]["judge"] = why
@@ -411,7 +462,9 @@ def _set_verdicts(result: dict, cfg: dict) -> None:
 def finalize_fleet(results: list, *, approved_ids: set, cfg: dict) -> float:
     """BH over judgeable rows of approved strategies (cells and ALL alike).
     Non-approved strategies get q against the resulting critical p. A
-    non-approved result never enters the family. Returns the critical p."""
+    non-approved result never enters the family. Returns the critical p.
+    An empty family or zero rejections (critical 0.0) is degenerate: every
+    judgeable row is left `unverifiable` (no_critical_p), never `fail`."""
     q = float(cfg["q_luck_max"])
     fam = [(r, st) for r in results if r["strategy_id"] in approved_ids
            for st in r["rows"].values() if _judgeable(st)]
@@ -421,23 +474,29 @@ def finalize_fleet(results: list, *, approved_ids: set, cfg: dict) -> float:
             np.array([st["p_luck"] for _, st in fam], dtype=float), q)
         for (_, st), qq in zip(fam, qv):
             st["q_luck"] = float(qq)
+    ok = usable_critical_p(critical)
+    if ok:
+        for r in results:
+            if r["strategy_id"] in approved_ids:
+                continue
+            for st in r["rows"].values():
+                if _judgeable(st):
+                    st["q_luck"] = mcstats.q_against_critical(st["p_luck"], critical, q)
     for r in results:
-        if r["strategy_id"] in approved_ids:
-            continue
-        for st in r["rows"].values():
-            if _judgeable(st):
-                st["q_luck"] = mcstats.q_against_critical(st["p_luck"], critical, q)
-    for r in results:
-        _set_verdicts(r, cfg)
+        _set_verdicts(r, cfg, critical_ok=ok)
     return float(critical)
 
 
-def finalize_single(result: dict, critical_p: float, cfg: dict) -> None:
+def finalize_single(result: dict, critical_p, cfg: dict) -> None:
+    """q against a stored critical p; an unusable one (missing / non-finite /
+    <= 0) leaves judgeable rows `unverifiable` (no_critical_p)."""
     q = float(cfg["q_luck_max"])
-    for st in result["rows"].values():
-        if _judgeable(st):
-            st["q_luck"] = mcstats.q_against_critical(st["p_luck"], critical_p, q)
-    _set_verdicts(result, cfg)
+    ok = usable_critical_p(critical_p)
+    if ok:
+        for st in result["rows"].values():
+            if _judgeable(st):
+                st["q_luck"] = mcstats.q_against_critical(st["p_luck"], float(critical_p), q)
+    _set_verdicts(result, cfg, critical_ok=ok)
 
 
 # ── persistence ─────────────────────────────────────────────────────────────
@@ -459,14 +518,18 @@ def _jsonable(x):
 
 _INSERT = """INSERT INTO strategy_mc_verdicts
     (strategy_id, run_id, regime, trade_set, n_trades, sharpe, ci05, ci95, p_pos,
-     p_beat_bench, p_timing, p_selection, p_luck, q_luck, dsr, verdict, reasons, config)
-    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+     p_beat_bench, p_timing, p_selection, p_luck, q_luck, dsr, verdict, reasons, config,
+     superseded)
+    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
     RETURNING id"""
 
 
-def persist(conn, results: list, *, dry_run: bool) -> list:
-    """Append one row per (strategy, regime); never supersedes or deletes.
-    dry_run executes nothing and returns []."""
+def persist(conn, results: list, *, dry_run: bool, superseded: bool = False) -> list:
+    """Append one row per (strategy, regime); never supersedes or deletes
+    existing rows. dry_run executes nothing and returns []. superseded=True
+    writes the rows as evidence only (not current: activation / promotion /
+    the gate never read them). A row's `row_config` is merged over the
+    result-level config."""
     if dry_run:
         return []
     import psycopg2.extras
@@ -485,7 +548,9 @@ def persist(conn, results: list, *, dry_run: bool) -> list:
                     _fin(st.get("p_luck")), _fin(st.get("q_luck")), _fin(st.get("dsr")),
                     st["verdict"],
                     psycopg2.extras.Json(_jsonable(st.get("reasons") or {})),
-                    psycopg2.extras.Json(_jsonable(r.get("config") or {}))))
+                    psycopg2.extras.Json(_jsonable(
+                        dict(r.get("config") or {}, **(st.get("row_config") or {})))),
+                    bool(superseded)))
                 ids.append(int(cur.fetchone()[0]))
         conn.commit()
     except Exception:

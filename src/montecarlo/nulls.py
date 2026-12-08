@@ -489,7 +489,8 @@ def run_nulls(row, store, regimes, run_config, *, n: int, max_trades: int,
            "n_nulls_run": 0, "dropped_frac": None, "subsampled": False,
            "kernel_match": km, "hook_frac": hook_frac, "mismatch_by_reason": miss,
            "real_sharpe_kernel": None, "null_mean": None, "null_sd": None,
-           "real_dates": real_dates, "real_returns": real_returns, "reason": None}
+           "real_dates": real_dates, "real_returns": real_returns, "reason": None,
+           "off_clock_frac": None}
     if len(trades) > max_trades:
         out["subsampled"] = True
         del full
@@ -512,6 +513,9 @@ def run_nulls(row, store, regimes, run_config, *, n: int, max_trades: int,
         return out
 
     clock = _Clock(ctx, regimes, getattr(row, "regime", None))
+    # share of real signal dates that are not on the row's clock (outside the
+    # window / the row's regime label) — the timing null remaps them silently
+    out["off_clock_frac"] = float(clock.n_off) / ctx.n if ctx.n else None
     sel_ok = _n_distinct(ctx) >= MIN_SELECTION_TICKERS
     n_diag = max(100, n // 5)
     if sel_ok:

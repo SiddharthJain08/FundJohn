@@ -257,3 +257,128 @@ def test_compute_strategy_regimes_unavailable_skips_nulls(monkeypatch):
     assert calls["nulls"] == 0
     assert r["rows"]["ALL"]["status"] == "unverifiable"
     assert r["rows"]["ALL"]["reasons"]["precedence"] == "regimes_unavailable"
+
+
+# ── final fix wave ──────────────────────────────────────────────────────────
+# F1: no usable critical p ⇒ judgeable rows stay un-finalised (unverifiable,
+# no_critical_p) — never a q=1.0 fail.
+@pytest.mark.parametrize("crit", [0.0, -1.0, float("nan"), None])
+def test_finalize_single_unusable_critical_is_unverifiable(crit):
+    a = _res("A", [0.0001, 0.5])
+    a["rows"]["X"] = _row(None, status="insufficient")
+    V.finalize_single(a, crit, CFG)
+    for k in ("R0", "R1"):
+        assert a["rows"][k]["verdict"] == "unverifiable"
+        assert a["rows"][k]["q_luck"] is None
+        assert "no_critical_p" in a["rows"][k]["reasons"]["judge"]
+    assert a["rows"]["X"]["verdict"] == "insufficient"
+    assert a["verdict"] == "unverifiable"
+
+
+def test_finalize_fleet_zero_rejections_is_unverifiable_not_fail():
+    a = [_res("A", [0.6, 0.7]), _res("B", [0.8])]
+    c = _res("C", [1e-9])
+    crit = V.finalize_fleet(a + [c], approved_ids={"A", "B"}, cfg=CFG)
+    assert crit == 0.0 and not V.usable_critical_p(crit)
+    for r in a + [c]:
+        assert r["verdict"] == "unverifiable"
+        assert all(st["verdict"] == "unverifiable" for st in r["rows"].values())
+    assert c["rows"]["R0"]["q_luck"] is None
+
+
+def test_finalize_fleet_empty_family_is_unverifiable():
+    c = _res("C", [1e-9])
+    assert V.bh_family_size([c], approved_ids={"A"}) == 0
+    V.finalize_fleet([c], approved_ids={"A"}, cfg=CFG)
+    assert c["verdict"] == "unverifiable"
+
+
+def test_bh_family_size_counts_judgeable_approved_rows():
+    r = _res("A", [0.001, 0.2])
+    r["rows"]["X"] = _row(None, status="insufficient")
+    assert V.bh_family_size([r, _res("C", [0.01])], approved_ids={"A"}) == 2
+
+
+def test_usable_critical_p():
+    assert V.usable_critical_p(0.01)
+    for x in (0, 0.0, -0.1, float("nan"), float("inf"), None, "x"):
+        assert not V.usable_critical_p(x)
+
+
+# F5: off-clock trades ⇒ unverifiable (regime_relabelled), after kernel/hook.
+@pytest.mark.parametrize("nl,want,tag", [
+    (_nl(off_clock_frac=0.06), "unverifiable", "regime_relabelled"),
+    (_nl(off_clock_frac=0.05), None, "judged"),                         # not strictly greater
+    (_nl(off_clock_frac=None), None, "judged"),
+    (_nl(off_clock_frac=0.5, kernel_match=0.5), "unverifiable", "kernel_parity"),
+    (_nl(off_clock_frac=0.5, hook_frac=0.5), "unsupported", "hook_exits"),
+    (_nl(off_clock_frac=0.5, reason="clock too short", p_luck=None), "unverifiable",
+     "regime_relabelled"),
+])
+def test_classify_off_clock(nl, want, tag):
+    assert V._classify(None, nl, BS_OK) == (want, tag)
+
+
+def test_persist_merges_row_config():
+    conn = mock.MagicMock()
+    cur = conn.cursor.return_value
+    cur.fetchone.side_effect = [(1,), (2,)]
+    r = _res("A", [0.01, 0.5]); r["run_id"] = "r1"; r["config"] = {"n_null": 1000}
+    V.finalize_single(r, 0.05, CFG)
+    r["rows"]["R0"]["row_config"] = {"off_clock_frac": 0.02}
+    V.persist(conn, [r], dry_run=False)
+    cfgs = [c[0][1][-2].adapted for c in cur.execute.call_args_list]
+    assert cfgs[0] == {"n_null": 1000, "off_clock_frac": 0.02}
+    assert cfgs[1] == {"n_null": 1000}
+    assert [c[0][1][-1] for c in cur.execute.call_args_list] == [False, False]
+
+
+def test_persist_superseded_evidence_rows():
+    conn = mock.MagicMock()
+    cur = conn.cursor.return_value
+    cur.fetchone.side_effect = [(1,)]
+    r = _res("A", [0.01]); r["run_id"] = "r1"
+    V.finalize_single(r, 0.05, CFG)
+    V.persist(conn, [r], dry_run=False, superseded=True)
+    sql, params = cur.execute.call_args[0]
+    assert "superseded" in sql and params[-1] is True
+
+
+# F4: judged trade count vs the count activation scores.
+def test_compute_strategy_trade_set_mismatch(monkeypatch):
+    calls = _setup(monkeypatch, {"start_date": "2024-01-01", "end_date": "2024-01-31"})
+    ss = _ss({"start_date": "2024-01-01", "end_date": "2024-01-31"})
+    for rg in REGS:
+        ss.rows[rg].status = None            # all judgeable, 3 trades each
+    monkeypatch.setattr(mseries, "load_strategy_series", lambda *a, **k: ss)
+    seen = []
+
+    def scored(conn, run_id):
+        seen.append(run_id)
+        return {"LOW_VOL": 3, "TRANSITIONING": 7, "ALL": 99}
+    monkeypatch.setattr(mseries, "scored_trade_counts", scored)
+    r = V.compute_strategy(_Conn((None, None)), "ZZS", cfg=dict(CFGX), bench_series_for=None)
+    assert seen == ["run1"]
+    t = r["rows"]["TRANSITIONING"]
+    assert t["status"] == "unverifiable" and t["reasons"]["precedence"] == "trade_set_mismatch"
+    assert t["reasons"]["trade_set_mismatch"] == "trade_set_mismatch(judged=3,scored=7)"
+    assert r["rows"]["LOW_VOL"]["status"] is None            # equal counts ⇒ judged
+    assert r["rows"]["HIGH_VOL"]["status"] is None           # no scored row ⇒ no check
+    assert r["rows"]["ALL"]["status"] is None                # ALL exempt
+    assert calls["nulls"] == 4                               # mismatch row skips the nulls
+
+
+def test_compute_strategy_records_off_clock_in_row_config(monkeypatch):
+    calls = _setup(monkeypatch, {"start_date": "2024-01-01", "end_date": "2024-01-31"})
+    monkeypatch.setattr(mseries, "scored_trade_counts", lambda conn, rid: {})
+    base = mnulls.run_nulls
+
+    def with_off(*a, **k):
+        d = base(*a, **k)
+        d["off_clock_frac"] = 0.2
+        return d
+    monkeypatch.setattr(mnulls, "run_nulls", with_off)
+    r = V.compute_strategy(_Conn((None, None)), "ZZS", cfg=dict(CFGX), bench_series_for=None)
+    a = r["rows"]["ALL"]
+    assert a["row_config"] == {"off_clock_frac": 0.2}
+    assert a["status"] == "unverifiable" and a["reasons"]["precedence"] == "regime_relabelled"
