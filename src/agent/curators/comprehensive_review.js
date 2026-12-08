@@ -713,8 +713,10 @@ print(json.dumps(propose_eligible_regimes(df, sid, thresh)))`,
   // (wrong regime name, non-numeric size_scalar, etc.) are dropped + logged.
   const regimeRecs = Array.isArray(json?.regime_recommendations)
     ? json.regime_recommendations : [];
+  // Retired 2026-12-08 (MC Stage 2): proposals are written only when
+  // OPENCLAW_REVIEW_PROPOSALS=1; memos are unchanged.
   let proposalCount = 0;
-  if (regimeRecs.length) {
+  if (regimeRecs.length && process.env.OPENCLAW_REVIEW_PROPOSALS === '1') {
     const REGIMES = new Set(['LOW_VOL', 'TRANSITIONING', 'HIGH_VOL', 'CRISIS']);
     const runId = `mastermind:review-${new Date().toISOString().slice(0, 10)}`;
     for (const rec of regimeRecs) {

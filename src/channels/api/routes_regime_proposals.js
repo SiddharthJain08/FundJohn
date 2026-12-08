@@ -98,7 +98,7 @@ router.get('/applied', async (req, res) => {
              bt_sharpe_after::float                AS bt_sharpe_after,
              bt_n_trades, reason
         FROM strategy_regime_param_changes
-       WHERE source IN ('saturday_coupling', 'auto-approval', 'dashboard', 'cli')
+       WHERE source IN ('saturday_coupling', 'mc_exit_search', 'auto-approval', 'dashboard', 'cli')
          AND changed_at >= NOW() - ($1 || ' days')::interval
        ORDER BY changed_at DESC, strategy_id, regime_state
     `, [String(days)]);

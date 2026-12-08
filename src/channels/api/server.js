@@ -2065,6 +2065,16 @@ app.get('/api/strategies', async (req, res) => {
   }
 });
 
+// Monte Carlo Stage 2 exit-search results (non-superseded rows; fails open to []).
+app.get('/api/mc/exit-searches', async (req, res) => {
+  try {
+    const rows = await require('../../lib/mc_exit_search_api').loadExitSearches(dbQuery, req.query.days);
+    res.json({ searches: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Current-regime strategy similarity matrix (operator 2026-07-27): powers the
 // expanded panel's "Similar Active Strategies" ordering + pairwise-ρ column.
 // Same store the sizer's corr/tangency S_adj reads (strategy_similarity_matrix,
@@ -5005,8 +5015,8 @@ body.rs-chat-locked{overflow:hidden}
     <!-- Phase 2B — Mastermind proposals panel (collapsed if none pending) -->
     <div class="pf-section" id="rp-section" style="display:none">
       <div class="pf-section-header">
-        <span>⚙️ Strategy Adjustments</span>
-        <span class="st-sub-label">fully-automatic Saturdays: brackets apply on a backtest Sharpe gain; size/eligibility auto-applies at confidence &gt; 0.8; the rest is noted below</span>
+        <span>⚙️ Validation</span>
+        <span class="st-sub-label">Monte Carlo validation: exit parameters are searched statistically each Saturday and applied only when the confirming backtest agrees</span>
       </div>
       <div class="st-sub-label" style="margin:4px 0">Recent changes (7d) <span id="sa-applied-count">—</span></div>
       <table id="sa-applied-table" style="border-collapse:collapse;width:100%;font-size:12px;margin-bottom:14px">
@@ -5020,16 +5030,19 @@ body.rs-chat-locked{overflow:hidden}
         </tr></thead>
         <tbody></tbody>
       </table>
-      <div class="st-sub-label" style="margin:4px 0">Noted — low-confidence, re-evaluated next Saturday <span class="st-sub-label" id="rp-count">—</span></div>
-      <table id="rp-table" style="border-collapse:collapse;width:100%;font-size:12px">
+      <div class="st-sub-label" style="margin:4px 0">Exit search (30d) <span class="st-sub-label" id="mc-es-count">—</span></div>
+      <table id="mc-es-table" style="border-collapse:collapse;width:100%;font-size:12px">
         <thead>
           <tr style="text-align:left;color:var(--muted);font-size:11px">
             <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Strategy</th>
-            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Regime</th>
-            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Proposed</th>
-            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Conf</th>
-            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Reasoning</th>
-            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">Decide / MC</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Decision</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">Stop ×</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">Target ×</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">PBO</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">P(improve)</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">DSR</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">Confirm Sharpe</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">When</th>
           </tr>
         </thead>
         <tbody></tbody>
@@ -9616,15 +9629,14 @@ function _actRenderPreview(data, host) {
 
 async function loadStrategies() {
   try {
-    const [rows, jobs, failures, dataUsage, proposals, driftResp, appliedResp, notedResp, simResp] = await Promise.all([
+    const [rows, jobs, failures, dataUsage, driftResp, appliedResp, exitResp, simResp] = await Promise.all([
       _safeFetch('/api/strategies',                  [], { critical: true, label: 'strategies list' }),
       _safeFetch('/api/approvals/active',            [], { label: 'active approvals' }),
       _safeFetch('/api/approvals/recent-failures',   [], { label: 'recent failures' }),
       _safeFetch('/api/data/usage',                  null, { label: 'data usage' }),
-      _safeFetch('/api/regime-proposals?status=pending', { proposals: [] }, { label: 'regime proposals' }),
       _safeFetch('/api/regime-drift',                { signals: [] }, { label: 'regime drift' }),
       _safeFetch('/api/regime-proposals/applied?days=7', { applied: [] }, { label: 'applied adjustments' }),
-      _safeFetch('/api/regime-proposals/noted?days=21', { proposals: [], sizing_recs: [] }, { label: 'noted adjustments' }),
+      _safeFetch('/api/mc/exit-searches?days=30', { searches: [] }, { label: 'exit searches' }),
       _safeFetch('/api/strategy-similarity',         { regime: null, matrix: {} }, { label: 'similarity matrix' }),
     ]);
     _stSimMatrix = (simResp && simResp.matrix) ? simResp.matrix : {};
@@ -9634,7 +9646,7 @@ async function loadStrategies() {
     _loadSharpeGates();
     _loadActivationCard();
     _loadActivationTradesCard();
-    _rpRender(proposals?.proposals || [], notedResp || {});
+    _mcRenderExitSearches(exitResp?.searches || []);
     _saRenderApplied(appliedResp?.applied || []);
     // 2026-05-19: calibration-addenda panel removed (operator no longer
     // edits Mastermind's weekly prompt — research-page-only entry).
@@ -10082,74 +10094,37 @@ function _rdDriftFor(strategyId, regime) {
   return _rdSignals[strategyId + '|' + regime] || null;
 }
 
-// Phase 2B / 2026-07-14 full-auto Saturday — render the suggestion queue:
-// pending proposals (transient — the Saturday auto-apply decides them within
-// the run) + noted low-confidence proposals (operator-decidable until the
-// next weekly review supersedes them) + noted low-confidence sizing recs
-// (informational; their brackets are still backtest-coupled).
-function _rpRender(proposals, noted) {
+// Monte Carlo Stage 2 — exit-search table (replaces the pending/noted proposal queue).
+function _mcRenderExitSearches(rows) {
   const section = document.getElementById('rp-section');
-  const tbody = document.querySelector('#rp-table tbody');
-  const countEl = document.getElementById('rp-count');
+  const tbody = document.querySelector('#mc-es-table tbody');
+  const countEl = document.getElementById('mc-es-count');
   if (!section || !tbody) return;
   section.style.display = '';
-  const notedProps = (noted && noted.proposals) || [];
-  const notedRecs  = (noted && noted.sizing_recs) || [];
-  const total = proposals.length + notedProps.length + notedRecs.length;
-  if (countEl) countEl.textContent = total ? '(' + total + ')' : '(none)';
+  if (countEl) countEl.textContent = rows.length ? '(' + rows.length + ')' : '(none)';
   tbody.innerHTML = '';
-  const _badge = (txt, bg) =>
-    '<span style="padding:1px 6px;border-radius:3px;font-size:10px;background:' + bg + ';color:#fff">' + txt + '</span> ';
-  const _row = (p, kind) => {
-    const tr = document.createElement('tr');
-    // Proposals carry ONLY size + eligibility (2026-05-31). Stop/target/
-    // max_hold are decided by the backtest-coupling step, never approved here.
-    const proposedBits = [];
-    if (p.proposed_eligible !== null && p.proposed_eligible !== undefined) proposedBits.push('elig=' + p.proposed_eligible);
-    if (p.proposed_size_scalar !== null && p.proposed_size_scalar !== undefined) proposedBits.push('size=' + Number(p.proposed_size_scalar).toFixed(2));
-    const conf = p.confidence != null ? Number(p.confidence).toFixed(2) : '?';
-    const why = escapeHtml((p.reasoning || '') + (p.decision_reason ? ' — ' + p.decision_reason : ''));
-    tr.innerHTML =
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);font-family:ui-monospace,Menlo,monospace;font-size:11px">' + escapeHtml(p.strategy_id) + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2)">' + escapeHtml(p.regime_state) + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);font-family:ui-monospace,Menlo,monospace;font-size:11px">' +
-        (kind === 'pending' ? _badge('PENDING', '#b08800') : _badge('NOTED', '#57606a')) + proposedBits.join(' · ') + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2)">' + conf + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);font-size:11px;color:var(--muted)">' + why + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);text-align:right;white-space:nowrap">' +
-        '<button class="rp-btn" data-id="' + p.id + '" data-action="approve" style="padding:3px 8px;font-size:11px;background:#2ea043;color:white;border:none;border-radius:3px;cursor:pointer;margin-right:4px">Approve</button>' +
-        '<button class="rp-btn" data-id="' + p.id + '" data-action="reject" style="padding:3px 8px;font-size:11px;background:#a04040;color:white;border:none;border-radius:3px;cursor:pointer">Reject</button>' +
-      '</td>';
-    tbody.appendChild(tr);
-  };
-  for (const p of proposals) _row(p, 'pending');
-  for (const p of notedProps) _row(p, 'noted');
-  for (const r of notedRecs) {
-    // Sizing recs have no approve path (size only flows at confidence > 0.8);
-    // shown so the operator sees what was suggested + the coupling outcome.
-    const tr = document.createElement('tr');
-    const bits = [];
-    if (r.size_delta_pct != null)   bits.push('Δsize=' + Number(r.size_delta_pct).toFixed(3) + '%');
-    if (r.stop_delta_pct != null)   bits.push('Δstop=' + Number(r.stop_delta_pct).toFixed(3));
-    if (r.target_delta_pct != null) bits.push('Δtgt=' + Number(r.target_delta_pct).toFixed(3));
-    if (r.hold_days_delta != null)  bits.push('Δhold=' + r.hold_days_delta + 'd');
-    const conf = r.confidence != null ? Number(r.confidence).toFixed(2) : '?';
-    const cpl = r.coupling_outcome
-      ? ' · brackets ' + (r.coupling_outcome === 'applied' ? 'APPLIED via backtest' : 'rejected by backtest')
-      : '';
-    tr.innerHTML =
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);font-family:ui-monospace,Menlo,monospace;font-size:11px">' + escapeHtml(r.strategy_id) + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);color:var(--muted)">all</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);font-family:ui-monospace,Menlo,monospace;font-size:11px">' +
-        _badge('NOTED · SIZING', '#57606a') + bits.join(' · ') + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2)">' + conf + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);font-size:11px;color:var(--muted)">' + escapeHtml((r.reasoning || '').slice(0, 160)) + cpl + '</td>' +
-      '<td style="padding:5px 8px;border-bottom:1px solid var(--border2);text-align:right;color:var(--muted);font-size:11px">re-eval Sat</td>';
-    tbody.appendChild(tr);
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="9" style="padding:6px 8px;color:var(--muted)">No exit searches in the last 30 days.</td></tr>';
+    return;
   }
-  // Wire buttons
-  for (const btn of tbody.querySelectorAll('.rp-btn')) {
-    btn.onclick = () => _rpDecide(btn.dataset.id, btn.dataset.action);
+  const e = (v) => _escStr(escapeHtml(String(v == null ? '' : v)));
+  const f = (v, d) => (v == null ? '—' : Number(v).toFixed(d));
+  const td = 'padding:5px 8px;border-bottom:1px solid var(--border2)';
+  for (const r of rows) {
+    const bg = r.applied ? '#2ea043' : '#57606a';
+    const label = (r.decision || '—') + (r.applied ? ' · applied' : '');
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td style="' + td + ';font-family:ui-monospace,Menlo,monospace;font-size:11px">' + e(r.strategy_id) + '</td>' +
+      '<td style="' + td + '" title="' + e((r.reasons || []).join('; ')) + '"><span style="padding:1px 6px;border-radius:3px;font-size:10px;background:' + bg + ';color:#fff">' + e(label) + '</span></td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.stop_scale, 2)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.target_scale, 2)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.pbo, 2)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.p_improve, 2)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.dsr, 2)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.confirm_sharpe, 2)) + '</td>' +
+      '<td style="' + td + ';color:var(--muted);font-size:11px">' + e(r.computed_at ? String(r.computed_at).slice(0, 10) : '—') + '</td>';
+    tbody.appendChild(tr);
   }
 }
 
@@ -10179,7 +10154,8 @@ function _saRenderApplied(applied) {
       _delta('hold',   a.hold_before,     a.hold_after,     (v) => (v == null ? '—' : v + 'd')),
       _delta('elig',   a.eligible_before, a.eligible_after, (v) => (v == null ? '—' : String(v))),
     ].filter(Boolean).join(' · ') || '(no field delta)';
-    const via = a.source === 'saturday_coupling' ? ['backtest', '#1f6feb']
+    const via = a.source === 'mc_exit_search' ? ['mc search', '#1f6feb']
+      : a.source === 'saturday_coupling' ? ['backtest', '#1f6feb']
       : a.source === 'auto-approval' ? ['auto conf', '#8250df']
       : ['manual', '#57606a'];
     const tr = document.createElement('tr');
@@ -10198,31 +10174,6 @@ function _saRenderApplied(applied) {
 // removed. The operator no longer interacts with MastermindJohn's weekly
 // review prompt — research-page is the single entry point for paper /
 // source / hand-developed-strategy additions.
-
-async function _rpDecide(id, action) {
-  let actor = window.localStorage.getItem('rg_operator');
-  if (!actor) {
-    actor = prompt('Operator name (saved for the session):', '');
-    if (!actor) return;
-    window.localStorage.setItem('rg_operator', actor);
-  }
-  const reason = prompt('Reason for ' + action + ' of proposal #' + id + '?', '');
-  if (reason === null) return;
-  try {
-    const res = await fetch('/api/regime-proposals/' + encodeURIComponent(id) + '/' + action, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actor: 'operator:' + actor, reason }),
-    });
-    if (!res.ok) {
-      const e = await res.json().catch(() => ({}));
-      throw new Error(e.error || res.statusText);
-    }
-    await loadStrategies();
-  } catch (err) {
-    alert('Proposal ' + action + ' failed: ' + err.message);
-  }
-}
 
 async function _stToggleRegimeEligibility(event, sid, regime) {
   if (event && event.stopPropagation) event.stopPropagation();

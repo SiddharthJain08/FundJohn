@@ -494,7 +494,7 @@ where safe — all within your \{\{TIMEOUT_MIN\}\} minute budget.
     tail -200 /var/log/openclaw/weekend_saturday_$(date +%Y%m%d)*.log 2>/dev/null \
       || echo 'no log for today'
 
-Note whether all 8 steps completed and their exit/WARN/ABORT status.
+Note whether all steps completed and their exit/WARN/ABORT status.
 
 ## Step 2 — Verify strategy-memos (step 1: comprehensive-review)
 
@@ -506,23 +506,17 @@ Connect via $POSTGRES_URI:
 
 Expect ≥ 1 memo per live strategy. Zero memos → comprehensive-review failed.
 
-## Step 3 — Verify sizing recommendations (step 3: position-recs)
+## Step 3 — Verify MC exit-search backlog (step 2: mc exit-search backlog)
 
-    SELECT COUNT(*) AS recs_today
-      FROM strategy_sizing_recommendations
-     WHERE created_at::date = '{{TODAY_ISO}}';
+The sizing-recommendation, backtest-coupling and proposal auto-apply steps
+are RETIRED (Monte Carlo Stage 2); do not report their absence as failures.
 
-Expect ≥ 1 row. Zero → position-recs failed.
+    SELECT COUNT(*) AS searches_today
+      FROM strategy_mc_searches
+     WHERE stage = 'exit' AND computed_at::date = '{{TODAY_ISO}}';
 
-## Step 4 — Verify backtest-coupling (step 4)
-
-    SELECT COUNT(*) AS coupling_rows_today
-      FROM strategy_regime_param_changes
-     WHERE source = 'saturday_coupling'
-       AND changed_at::date = '{{TODAY_ISO}}';
-
-Zero rows is acceptable when no changes were warranted; non-zero confirms
-the coupler ran and wrote at least one adjustment.
+Zero rows is acceptable when the backlog was empty; check the log for
+"mc exit-search backlog rc=" WARN lines.
 
 ## Step 5 — Verify backtests refreshed (step 5: full backtest refresh)
 

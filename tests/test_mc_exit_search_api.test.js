@@ -1,0 +1,29 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const { mapExitSearchRow, loadExitSearches } = require('../src/lib/mc_exit_search_api');
+
+test('maps chosen JSONB metrics and columns', () => {
+  const r = mapExitSearchRow({ strategy_id: 'ZZT1', decision: 'apply', applied: true, pbo: '0.12',
+    chosen: { stop_scale: 1.25, target_scale: '0.8', baseline_sharpe: 0.4, candidate_sharpe: 0.7, p_improve: 0.93, dsr: 0.5, confirm_sharpe: 0.6 },
+    reasons: ['ok', 'apply:x'], computed_at: '2026-12-08T00:00:00Z' });
+  assert.deepStrictEqual([r.stop_scale, r.target_scale, r.pbo, r.confirm_sharpe], [1.25, 0.8, 0.12, 0.6]);
+  assert.strictEqual(r.applied, true);
+  assert.deepStrictEqual(r.reasons, ['ok', 'apply:x']);
+});
+test('null-safe: missing chosen/reasons, junk numbers', () => {
+  const r = mapExitSearchRow({ strategy_id: 'ZZT2', applied: null, pbo: 'x', chosen: null, reasons: null });
+  assert.strictEqual(r.applied, false); assert.strictEqual(r.decision, null);
+  assert.deepStrictEqual([r.pbo, r.stop_scale, r.dsr, r.computed_at], [null, null, null, null]);
+  assert.deepStrictEqual(r.reasons, []);
+  assert.strictEqual(mapExitSearchRow({ strategy_id: 'Z', chosen: '{"dsr":1}' }).dsr, 1);
+});
+test('loader maps rows, filters on stage/superseded, fails open', async () => {
+  let sql = '';
+  const rows = await loadExitSearches(async (s) => { sql = s; return { rows: [{ strategy_id: 'ZZT1', applied: false, chosen: { dsr: 0.2 } }] }; }, 7);
+  assert.strictEqual(rows[0].dsr, 0.2);
+  assert.ok(/stage = 'exit'/.test(sql) && /NOT superseded/.test(sql));
+  const w = console.warn; console.warn = () => {};
+  try { assert.deepStrictEqual(await loadExitSearches(async () => { throw new Error('x'); }), []); }
+  finally { console.warn = w; }
+});
