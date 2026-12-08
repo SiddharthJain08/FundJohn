@@ -1505,12 +1505,24 @@ def _configured_max_hold_days(strategy_id: str) -> int:
     return rpr.configured_max_hold_days(strategy_id, default=DEFAULT_MAX_HOLD_DAYS, log=_log)
 
 
+def _conn_is_idle(conn) -> bool:
+    """True only for a real psycopg2 connection reporting IDLE (no open
+    transaction). Fakes/mocks without a usable status read as not idle."""
+    try:
+        status = conn.get_transaction_status()
+    except Exception:
+        return False
+    return isinstance(status, int) and status == psycopg2.extensions.TRANSACTION_STATUS_IDLE
+
+
 def _resolve_run_strategy_params(strategy_id: str, explicit, conn) -> tuple:
     """(params, source) for run_backtest. An explicit dict never reads the DB.
-    Otherwise the tuned row is read on the caller's connection (SAVEPOINT-
-    guarded, see strategies.tuned_params) or, when conn is None, on a
-    short-lived connection closed before the simulation — never on an
-    idle-in-transaction connection held across it. Lookup failure ⇒ defaults."""
+    Otherwise the tuned row is read on the caller's connection ONLY when it is
+    already inside a transaction (SAVEPOINT-guarded, see
+    strategies.tuned_params). An idle caller connection is never touched (a
+    statement would open a transaction held across the simulation and pin
+    run_at's NOW()); it and conn=None read on a short-lived autocommit
+    connection closed before the simulation. Lookup failure ⇒ defaults."""
     from strategies import tuned_params
     if explicit is not None:
         out = tuned_params.resolve_strategy_params(None, strategy_id, explicit)
@@ -1519,6 +1531,8 @@ def _resolve_run_strategy_params(strategy_id: str, explicit, conn) -> tuple:
         except (TypeError, ValueError) as e:
             raise ValueError(f'strategy_params not JSON-serialisable: {e}') from None
         return out
+    if conn is not None and _conn_is_idle(conn):
+        conn = None
     if conn is not None:
         cur = conn.cursor()
         try:

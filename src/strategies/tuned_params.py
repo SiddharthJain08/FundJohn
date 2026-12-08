@@ -67,7 +67,9 @@ def load(cur, strategy_id: str) -> dict:
             cur, 'SELECT params FROM strategy_tuned_params WHERE strategy_id = %s',
             (strategy_id,))
         return _as_params(_cell(rows[0], 0, 'params')) if rows else {}
-    except Exception:
+    except Exception as e:
+        logger.warning(f'{strategy_id}: tuned params lookup failed '
+                       f'({type(e).__name__}: {e}); using default parameters')
         return {}
 
 

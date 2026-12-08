@@ -232,3 +232,9 @@ def test_registry_tuned_cursor_error_falls_back(_stub_loader, caplog):
         inst = registry.get_approved_strategies(_rows(), cur=cur)
     assert inst[0].parameters == {'a': 1, 'b': 2}
     assert len([r for r in caplog.records if 'tuned' in r.getMessage()]) == 1
+
+
+def test_load_failure_logs_one_warning(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert tp.load(_FakeCursor(raise_on='strategy_tuned_params'), 'S_x') == {}
+    assert len([r for r in caplog.records if 'tuned' in r.getMessage()]) == 1

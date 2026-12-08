@@ -177,3 +177,55 @@ def test_cli_rejects_with_all_live(monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['prog', '--all-live', '--strategy-params', '{"a": 1}'])
     with pytest.raises(SystemExit):
         ub.main()
+
+
+class _StatusConn:
+    """Caller connection fake with a psycopg2-style transaction status."""
+
+    def __init__(self, status):
+        self.status = status
+        self.cursors = []
+
+    def get_transaction_status(self):
+        return self.status
+
+    def cursor(self):
+        c = MagicMock()
+        c.connection = self
+        self.cursors.append(c)
+        return c
+
+
+def test_idle_caller_connection_is_never_touched(monkeypatch):
+    import psycopg2.extensions as ext
+    caller = _StatusConn(ext.TRANSACTION_STATUS_IDLE)
+    short = MagicMock()
+    monkeypatch.setattr(ub.psycopg2, 'connect', lambda uri: short)
+    monkeypatch.setenv('POSTGRES_URI', 'postgresql://zzt-fake/db')
+    used = []
+    monkeypatch.setattr(tp, 'load', lambda cur, sid: used.append(cur) or {'b': 4})
+    assert ub._resolve_run_strategy_params('S_x', None, caller) == ({'b': 4}, 'tuned')
+    assert caller.cursors == []
+    assert used == [short.cursor.return_value]
+    short.close.assert_called_once()
+
+
+def test_in_transaction_caller_connection_gets_savepoint_read():
+    import psycopg2.extensions as ext
+    caller = _StatusConn(ext.TRANSACTION_STATUS_INTRANS)
+    caller.autocommit = False
+    out = ub._resolve_run_strategy_params('S_x', None, caller)
+    assert out == ({}, 'defaults')
+    assert len(caller.cursors) == 1
+    sqls = [c.args[0] for c in caller.cursors[0].execute.call_args_list]
+    assert sqls[0].startswith('SAVEPOINT')
+    assert any('strategy_tuned_params' in s for s in sqls)
+    assert sqls[-1].startswith('RELEASE SAVEPOINT')
+
+
+def test_mock_connection_without_status_keeps_caller_path(monkeypatch):
+    monkeypatch.setattr(ub.psycopg2, 'connect',
+                        lambda uri: (_ for _ in ()).throw(AssertionError('no connect')))
+    conn = MagicMock()
+    assert ub._resolve_run_strategy_params('S_x', None, conn) == ({}, 'defaults')
+    conn.cursor.assert_called_once()
