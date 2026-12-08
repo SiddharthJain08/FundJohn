@@ -89,3 +89,10 @@ def test_check_is_registered():
     from src.system_checks.registry import all_checks
     c = all_checks()["mc_exit_search_coverage"]
     assert "strategies" in c["tags"]
+
+
+def test_any_live_row_covers_incl_candidate_at_edge():
+    """C1: a recorded `candidate_at_edge` (never applied) covers the run; the
+    coverage SQL must not filter on decision."""
+    sql = " ".join(chk._SQL_COVERAGE.split())
+    assert "decision" not in sql

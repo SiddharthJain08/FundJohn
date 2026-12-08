@@ -113,16 +113,24 @@ def test_noise_book_keeps_baseline(geom, monkeypatch):
 
 
 # ── (d) planted: give-back after +3 % ⇒ tighter target ─────────────────────
-def _planted(seed, n_tickers=8, n_days=400, gap=8, up=0.016):
+def _planted(seed, n_tickers=8, n_days=400, gap=8, up=0.016, dip=None):
     """Each name runs up +2×1.6 % (≈ +3.2 %) over the two bars after every
     signal, then gives it all back over the next two. Episodes are staggered
-    across names so every date mixes run-up and give-back trades."""
+    across names so every date mixes run-up and give-back trades. dip: the
+    run-up is preceded by a one-bar dip of that size (recovered after the
+    give-back), so the tightest targets are no longer the best."""
     drift = np.zeros((n_tickers, n_days))
     specs = []
     for i in range(n_tickers):
         for s in range(i % gap, n_days - sp.HOLD - 1, gap):
-            drift[i, s + 1:s + 3] += up
-            drift[i, s + 3:s + 5] -= up
+            if dip is None:
+                drift[i, s + 1:s + 3] += up
+                drift[i, s + 3:s + 5] -= up
+            else:
+                drift[i, s + 1] -= dip
+                drift[i, s + 2:s + 4] += up
+                drift[i, s + 4:s + 6] -= up
+                drift[i, s + 6] += dip
             specs.append((sp.TICKERS[i], s, 1))
     bars = _path_bars(seed, mu=0.0, n_days=n_days, n_tickers=n_tickers, drift=drift,
                       sig=0.004, sig_f=0.0)
@@ -131,19 +139,56 @@ def _planted(seed, n_tickers=8, n_days=400, gap=8, up=0.016):
     return sp.stored_trades(store, specs, cfg, reg), store, cfg
 
 
-def test_planted_give_back_selects_tighter_target(monkeypatch):
+def test_planted_give_back_selects_interior_target(monkeypatch):
+    """−1 % dip, then +3.2 % run-up and give-back: a ~1 % target is best, so
+    the 0.5 % baseline target is too tight and the optimum (target ×2,
+    stop rows tied ⇒ nearest the baseline) is an interior grid point."""
     monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
-    monkeypatch.setattr(sp, "TARGET_FRAC", 0.05)     # baseline target never reached
-    monkeypatch.setattr(sp, "HOLD", 5)
-    trades, store, cfg = _planted(7)
+    monkeypatch.setattr(sp, "TARGET_FRAC", 0.005)
+    monkeypatch.setattr(sp, "HOLD", 7)
+    trades, store, cfg = _planted(7, dip=0.01)
     assert len(trades) >= es.MIN_TRADES
     r = es.search(trades, store, cfg, seed=3, n_bootstrap=500)
     print(f"\nplanted: {({k: v for k, v in r.items() if k != 'grid'})}")
     assert r["decision"] == "candidate" and r["reasons"] == []
-    assert r["candidate"]["target_scale"] < 1.0
+    c = r["candidate"]
+    assert 1.0 < c["target_scale"] < max(es.TARGET_SCALES)
+    assert min(es.STOP_SCALES) < c["stop_scale"] < max(es.STOP_SCALES)
     assert r["pbo"] < es.PBO_MAX and r["p_improve"] >= es.P_IMPROVE_MIN
     assert r["dsr"] >= es.DSR_MIN
     assert r["candidate_sharpe"] > r["baseline_sharpe"]
+
+
+def test_planted_edge_optimum_is_candidate_at_edge(monkeypatch):
+    """Baseline target 5 % is never reached: the best target is the grid's
+    tightest (x0.5) — an unbracketed edge optimum, never auto-applied."""
+    monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
+    monkeypatch.setattr(sp, "TARGET_FRAC", 0.05)
+    monkeypatch.setattr(sp, "HOLD", 5)
+    trades, store, cfg = _planted(7)
+    r = es.search(trades, store, cfg, seed=3, n_bootstrap=500)
+    assert r["decision"] == "candidate_at_edge" and r["reasons"] == ["grid_edge"]
+    assert r["candidate"]["target_scale"] == min(es.TARGET_SCALES)
+    assert r["p_improve"] >= es.P_IMPROVE_MIN and r["dsr"] >= es.DSR_MIN
+    assert r["candidate_sharpe"] > r["baseline_sharpe"]
+
+
+@pytest.mark.parametrize("variant,edge", [
+    ((1.0, 1.5), False), ((2.0, 3.0), False), ((0.75, 1.0), False),
+    ((0.5, 1.5), True), ((3.0, 1.5), True), ((1.0, 0.5), True), ((1.0, 4.0), True)])
+def test_is_edge(variant, edge):
+    assert es.is_edge(*variant) is edge
+
+
+def test_tie_break_prefers_variant_nearest_baseline():
+    plat = np.zeros(36)
+    far = es.VARIANTS.index((3.0, 4.0))
+    near = es.VARIANTS.index((1.5, 1.0))
+    first = es.VARIANTS.index((0.5, 0.5))
+    plat[[first, near, far]] = 0.9
+    assert es.pick_candidate(plat, es.BASELINE_IDX) == near
+    plat[es.BASELINE_IDX] = 0.9
+    assert es.pick_candidate(plat, es.BASELINE_IDX) == es.BASELINE_IDX
 
 
 # ── (e) too few trades ─────────────────────────────────────────────────────

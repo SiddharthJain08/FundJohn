@@ -96,7 +96,7 @@ def apply_env(monkeypatch):
         st["runner"].append({"sid": sid, "map": param_override, "resolver": resolver})
         if st["runner_raises"]:
             raise st["runner_raises"]
-        c = FakeConn()
+        c = FakeConn(results=st.get("cconn_results"))
         st["cconns"].append(c)
         return c, f"run-{len(st['runner'])}", dict(st["metrics"])
     st["runner_fn"] = runner
@@ -271,11 +271,75 @@ def test_chosen_tier_probe_then_full_canonical(apply_env):
     assert st["reassign"] == ["S_ZZX"]
 
 
-def test_chosen_tier_without_shrink_baseline_falls_back(apply_env):
+def test_chosen_tier_without_shrink_baseline_refuses(apply_env):
     st = apply_env
     st["resolver"] = ("RESOLVER", "tier_liquid")
     res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"])
-    assert res["confirm_baseline"] == 0.5 and res["confirm_baseline_source"] == "stored_total"
+    assert st["runner"] == [] and st["set_params"] == []
+    assert res["applied"] is False and res["decision"] == "confirm_rejected"
+    assert res["apply_reason"] == "no_chosen_baseline"
+
+
+# I2 — compute window inside the confirm
+def test_window_before_first_run_refuses(apply_env):
+    st = apply_env
+    leads = []
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"],
+                               window_hit=lambda lead: leads.append(lead) or True)
+    assert leads == [25] and st["runner"] == [] and st["set_params"] == []
+    assert res["decision"] == "confirm_rejected" and res["apply_reason"] == "window"
+
+
+def test_chosen_tier_window_leads_and_second_run_hit(apply_env):
+    st = apply_env
+    st["resolver"] = ("RESOLVER", "tier_liquid")
+    st["chosen_base"] = 0.7
+    leads = []
+
+    def hit(lead):
+        leads.append(lead)
+        return len(leads) == 2            # free at the first check, hit before the canonical run
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"],
+                               window_hit=hit)
+    assert leads == [45, 25]
+    assert len(st["runner"]) == 1 and st["set_params"] == [] and st["panel"] == []
+    probe = st["cconns"][0]
+    assert probe.commits == 0 and probe.rollbacks >= 1 and probe.closed
+    assert res["applied"] is False and res["apply_reason"] == "window"
+    assert res["decision"] == "confirm_rejected"
+
+
+def test_window_free_applies(apply_env):
+    st = apply_env
+    leads = []
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"],
+                               window_hit=lambda lead: leads.append(lead) or False)
+    assert res["applied"] is True and leads == [25]
+
+
+# C1 — edge candidates are never confirmed
+def test_candidate_at_edge_not_confirmed(apply_env):
+    st = apply_env
+    r = cand_result(stop=0.5, target=0.5)
+    r["decision"], r["reasons"] = "candidate_at_edge", ["grid_edge"]
+    res = es.confirm_and_apply(FakeConn(), r, dry_run=False, runner=st["runner_fn"])
+    assert st["runner"] == [] and st["set_params"] == []
+    assert res["decision"] == "candidate_at_edge" and res["applied"] is False
+
+
+# M3 — confirm vs base window end dates
+def test_end_dates_recorded(apply_env):
+    import datetime as dt
+    st = apply_env
+    st["stored"] = {"sharpe": 0.5, "end_date": dt.date(2026, 12, 1)}
+    st["cconn_results"] = [[(dt.date(2026, 12, 7),)]]
+    res = es.confirm_and_apply(FakeConn(), cand_result(), dry_run=False, runner=st["runner_fn"])
+    assert res["applied"] is True
+    assert res["base_end_date"] == "2026-12-01" and res["confirm_end_date"] == "2026-12-07"
+    conn = FakeConn(results=[[], [(1,)]])
+    es.record(conn, res)
+    chosen = conn.sql[1][1][5].adapted
+    assert chosen["base_end_date"] == "2026-12-01" and chosen["confirm_end_date"] == "2026-12-07"
 
 
 # (g) eligibility
@@ -322,6 +386,15 @@ def test_record_supersedes_then_inserts():
         assert k in chosen, k
     assert vals[6] == "applied" and vals[7] == res["new_run_id"] and vals[-1] is True
     assert conn.commits == 1
+
+
+def test_record_superseded_row_leaves_older_rows():
+    res = cand_result()
+    res.update({"decision": "confirm_rejected", "apply_reason": "window", "superseded": True})
+    conn = FakeConn(results=[[(9,)]])
+    assert es.record(conn, res) == 9
+    assert len(conn.sql) == 1 and conn.sql[0][0].startswith("INSERT INTO strategy_mc_searches")
+    assert conn.sql[0][1][-2] is True and conn.sql[0][1][-1] is False
 
 
 def test_record_rolls_back_on_failure():
@@ -371,6 +444,28 @@ def test_search_strategy_filters_to_eligible_cells(monkeypatch):
     assert seen["seed"] == zlib.crc32(b"11111111-1111-1111-1111-111111111111:exit_search")
     assert out["regimes"] == ["LOW_VOL", "CRISIS"] and out["strategy_id"] == "S_ZZX"
     assert out["base_run_id"] == ss.run_id and out["gap_fill"] == "open"
+
+
+def test_search_strategy_ends_read_txn_before_replay(monkeypatch):
+    import types
+    from montecarlo import series, kernel, verdict
+    ss = types.SimpleNamespace(
+        run_id="r1", instrument_class="equity", trade_set="full", bars={},
+        run_config={"start_date": "2020-01-01", "end_date": "2024-01-01"},
+        rows={"ALL": types.SimpleNamespace(trades=[{"entry_regime": "LOW_VOL"}])})
+    monkeypatch.setattr(series, "load_strategy_series", lambda conn, sid, **k: ss)
+    monkeypatch.setattr(kernel, "engine_prices_loader", lambda: None)
+    monkeypatch.setattr(kernel, "BarStore", lambda bars: "STORE")
+    monkeypatch.setattr(es, "_cell_eligibility", lambda conn, sid: {"LOW_VOL": True})
+    conn = FakeConn()
+    seen = {}
+
+    def fake_search(tr, store, run_config, **k):
+        seen["rollbacks"] = conn.rollbacks
+        return {"decision": "insufficient", "reasons": [], "n_trades": 1}
+    monkeypatch.setattr(es, "search", fake_search)
+    es.search_strategy(conn, "S_ZZX", cfg=dict(verdict.DEFAULTS))
+    assert seen["rollbacks"] >= 1
 
 
 def test_search_strategy_no_primary_run(monkeypatch):

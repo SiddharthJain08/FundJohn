@@ -8,9 +8,13 @@ the union calendar (NaN = no open position that day). Selection:
 
 * CSCV (`stats.cscv_pbo`) → per-variant median out-of-sample rank,
   smoothed over its grid neighbours (`stats.plateau_scores`);
-* candidate = argmax plateau (a tie with the baseline keeps the baseline);
+* candidate = argmax plateau; tied maxima go to the variant nearest the
+  baseline (|log ks| + |log kt|), so a tie with the baseline keeps it;
 * gates on the candidate: PBO < 0.30, paired-bootstrap P(candidate beats
-  baseline) >= 0.90, deflated Sharpe (36 trials) >= 0.95.
+  baseline) >= 0.90, deflated Sharpe (36 trials) >= 0.95;
+* a gated candidate on the grid boundary is `candidate_at_edge` (reason
+  grid_edge): its optimum is not bracketed, and tight stop+target corners
+  match a known daily-bar fill bias — recorded, never auto-applied.
 
 No DB access and no backtests here: the caller confirms and persists.
 """
@@ -35,6 +39,20 @@ DSR_MIN = 0.95
 GRID_SHAPE = (len(STOP_SCALES), len(TARGET_SCALES))
 VARIANTS = [(ks, kt) for ks in STOP_SCALES for kt in TARGET_SCALES]
 BASELINE_IDX = VARIANTS.index((1.0, 1.0))
+
+
+def is_edge(stop_scale: float, target_scale: float) -> bool:
+    return (stop_scale in (min(STOP_SCALES), max(STOP_SCALES))
+            or target_scale in (min(TARGET_SCALES), max(TARGET_SCALES)))
+
+
+def pick_candidate(plat: np.ndarray, b: int) -> int:
+    """argmax plateau; tied maxima go to the variant nearest the baseline
+    (smallest |log ks| + |log kt|; the baseline itself wins any tie)."""
+    best = np.nanmax(plat)
+    ties = np.flatnonzero(plat == best)
+    return int(min(ties, key=lambda j: (abs(math.log(VARIANTS[j][0]))
+                                        + abs(math.log(VARIANTS[j][1])), j)))
 
 
 def _non_hook(trades) -> list:
@@ -109,8 +127,7 @@ def search(trades: list, store, run_config: dict, *, seed: int, n_bootstrap: int
         out["decision"] = "keep_baseline"
         out["reasons"].append("no_rankable_variant")
         return out
-    best = np.nanmax(plat)
-    c = b if plat[b] == best else int(np.nanargmax(plat))
+    c = pick_candidate(plat, b)
     if c == b:
         out["decision"] = "keep_baseline"
         out["reasons"].append("baseline_is_best")
@@ -133,7 +150,13 @@ def search(trades: list, store, run_config: dict, *, seed: int, n_bootstrap: int
         out["reasons"].append(f"p_improve={pi}<{P_IMPROVE_MIN}")
     if dsr is None or dsr < DSR_MIN:
         out["reasons"].append(f"dsr={dsr}<{DSR_MIN}")
-    out["decision"] = "keep_baseline" if out["reasons"] else "candidate"
+    if out["reasons"]:
+        out["decision"] = "keep_baseline"
+    elif is_edge(ks, kt):
+        out["decision"] = "candidate_at_edge"      # unbracketed optimum: never auto-applied
+        out["reasons"].append("grid_edge")
+    else:
+        out["decision"] = "candidate"
     return out
 
 
@@ -239,6 +262,7 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict) -> dict:
             return _out(_empty(strategy_id, run_id, regimes, "unsupported",
                                f"hook_exits frac={hook_frac:.3f}>{HOOK_UNSUPPORTED_FRAC}"))
     store = kernel.BarStore(verdict._trim(ss.bars, run_cfg.get("end_date")))
+    _rollback(conn)        # no idle-in-transaction across the replay
     ss.bars = {}
     ss.rows = {}
     gc.collect()
@@ -336,12 +360,32 @@ def _set_scales(em, sid, rg, stop_scale, target_scale, **kw) -> None:
                   target_scale=target_scale, actor=ACTOR, source=ACTOR, **kw)
 
 
-def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None) -> dict:
+def _run_end_date(cconn, run_id):
+    """end_date of a (possibly uncommitted) run, read on its own connection."""
+    with cconn.cursor() as cur:
+        cur.execute("SELECT end_date FROM strategy_backtest_runs WHERE run_id = %s", (run_id,))
+        row = cur.fetchone()
+    return _iso_date(row[0]) if row else None
+
+
+def _iso_date(d):
+    if d is None:
+        return None
+    import pandas as pd
+    return str(pd.Timestamp(d).date())
+
+
+def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None,
+                      window_hit=None) -> dict:
     """Candidate only: one deferred-commit confirming backtest with the
     composed scales (chosen-tier strategies: a tier probe judged against the
     chosen-tier baseline, then the full-universe canonical run), accepted iff
     confirm Sharpe − baseline > 0 on ≥ 30 trades. Any failure rolls the run
-    back and leaves strategy_regime_params as it was."""
+    back and leaves strategy_regime_params as it was.
+
+    window_hit(lead_minutes) -> bool: checked before the first confirming
+    run (lead 25, chosen-tier 45 — two runs) and before the chosen-tier
+    canonical run (lead 25); a hit ⇒ nothing applied, reason `window`."""
     from execution import backtest_coupled_recs as bcr
     from execution import regime_param_override as rpo
     from montecarlo import gate
@@ -378,16 +422,21 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None) -> dict
     if gate._primary_run_id(conn, sid) != str(out.get("base_run_id")):
         return _refuse("stale_base_run")
     resolver, tier = bcr._chosen_resolver(sid)
-    base, src = None, None
+    sb = bcr._stored_baseline(sid) or {}
+    out["base_end_date"] = _iso_date(sb.get("end_date"))
     if resolver is not None:
+        # a tier probe is only comparable with the chosen-tier baseline
         base, src = bcr._chosen_baseline_sharpe(sid, tier), f"chosen:{tier}"
-    if base is None:
-        sb = bcr._stored_baseline(sid)
-        base, src = ((sb or {}).get("sharpe"), "stored_total")
+        if base is None:
+            return _refuse("no_chosen_baseline")
+    else:
+        base, src = sb.get("sharpe"), "stored_total"
     if base is None:
         return _refuse("no_baseline")
     base = float(base)
     out["confirm_baseline"], out["confirm_baseline_source"] = base, src
+    if window_hit is not None and window_hit(45 if resolver is not None else 25):
+        return _refuse("window")
     _rollback(conn)        # end the read transaction before a long backtest
 
     runner = runner or bcr._run_candidate
@@ -397,6 +446,7 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None) -> dict
         cs = float((metrics or {}).get("sharpe") or 0.0)
         n = int((metrics or {}).get("total_trades") or 0)
         out["confirm_sharpe"], out["confirm_n_trades"] = cs, n
+        out["confirm_end_date"] = _run_end_date(cconn, run_id)
         if not bcr.qualifies(baseline_sharpe=base, candidate_sharpe=cs, candidate_n_trades=n):
             cconn.rollback()
             _log(f"{sid}: confirm {base:.3f}->{cs:.3f} n={n} on {tier or 'full'} -> reject")
@@ -405,8 +455,11 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None) -> dict
             cconn.rollback()
             cconn.close()
             cconn = None
+            if window_hit is not None and window_hit(25):
+                return _refuse("window")
             cconn, run_id, full = runner(sid, cmap)
             out["confirm_full_sharpe"] = (full or {}).get("sharpe")
+            out["confirm_end_date"] = _run_end_date(cconn, run_id)
         note = (f"mc exit search: stop x{cand['stop_scale']} target x{cand['target_scale']} "
                 f"confirm {base:.3f}->{cs:.3f} on {tier or 'full'} n={n}")
         phase = "apply_failed"
@@ -466,12 +519,16 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None) -> dict
 _SQL_SUPERSEDE = ("UPDATE strategy_mc_searches SET superseded = TRUE "
                   "WHERE strategy_id = %s AND stage = 'exit' AND NOT superseded")
 _SQL_INSERT = """INSERT INTO strategy_mc_searches
-    (strategy_id, stage, base_run_id, grid, pbo, chosen, decision, new_run_id, reasons, applied)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"""
+    (strategy_id, stage, base_run_id, grid, pbo, chosen, decision, new_run_id, reasons,
+     superseded, applied)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"""
 
 
 def record(conn, result: dict) -> int:
-    """Supersede the strategy's older exit rows (never DELETE) and append one."""
+    """Supersede the strategy's older exit rows (never DELETE) and append one.
+    result['superseded'] = True (an attempt cut short by the environment, e.g.
+    the compute window) is appended as evidence only and touches no other row,
+    so the backlog still offers the strategy."""
     import psycopg2.extras
     from montecarlo.verdict import _jsonable
     cand = result.get("candidate") or {}
@@ -488,19 +545,23 @@ def record(conn, result: dict) -> int:
         "composed": result.get("composed"), "gap_fill": result.get("gap_fill"),
         "trade_set": result.get("trade_set"), "apply_reason": result.get("apply_reason"),
         "new_run_verdict": result.get("new_run_verdict"),
+        "base_end_date": result.get("base_end_date"),
+        "confirm_end_date": result.get("confirm_end_date"),
     }
     reasons = list(result.get("reasons") or [])
     if result.get("apply_reason"):
         reasons.append(f"apply:{result['apply_reason']}")
     cur = conn.cursor()
     try:
-        cur.execute(_SQL_SUPERSEDE, (result["strategy_id"],))
+        superseded = bool(result.get("superseded"))
+        if not superseded:
+            cur.execute(_SQL_SUPERSEDE, (result["strategy_id"],))
         cur.execute(_SQL_INSERT, (
             result["strategy_id"], STAGE, result.get("base_run_id"),
             psycopg2.extras.Json(_jsonable(result.get("grid") or [])), _fin(result.get("pbo")),
             psycopg2.extras.Json(_jsonable(chosen)), result.get("decision"),
             result.get("new_run_id"), psycopg2.extras.Json(_jsonable(reasons)),
-            bool(result.get("applied"))))
+            superseded, bool(result.get("applied"))))
         rid = int(cur.fetchone()[0])
         conn.commit()
         return rid

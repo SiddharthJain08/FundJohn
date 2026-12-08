@@ -15,10 +15,16 @@
             counted `ineligible`, no row) → exit_search.search_strategy (stored
             trades in currently eligible cells replayed under 36 stop/target
             scales) → a `candidate` gets ONE deferred-commit confirming
-            backtest (exit_search.confirm_and_apply; 25-min window lead before
-            it, else rc=5 and the search is not recorded) → applied ⇒ the new
+            backtest (exit_search.confirm_and_apply) → applied ⇒ the new
             primary run's verdict through the single-strategy path → a
             strategy_mc_searches row (stage='exit'; older rows superseded).
+            A gated optimum on the grid edge is `candidate_at_edge`: recorded,
+            never confirmed. No usable stored critical p ⇒ no confirm
+            (`no_critical_p`); a window hit inside the confirm (25-min lead,
+            45 for chosen-tier strategies) ⇒ rc=5. Both are recorded
+            superseded=TRUE, so the backlog offers the strategy again. A
+            verdict failure after the commit ⇒ `applied_unjudged` (named in
+            the digest).
             --no-apply records without confirming; --dry-run writes nothing.
             Backlog = approved non-sleeve strategies whose current primary run
             has no live exit row (base_run_id or new_run_id). Same lock (rc=6)
@@ -124,7 +130,8 @@ RC_OK, RC_ERR, RC_USAGE, RC_SELFPROOF, RC_FOLLOWUP, RC_WINDOW, RC_LOCKED = 0, 1,
 RC_DEGENERATE, RC_MASS_DEPRECATE = 7, 8
 WINDOW_LEAD_MIN = 20
 CONFIRM_LEAD_MIN = 25          # a confirming backtest takes ~9–16 min
-EXIT_COUNT_KEYS = ("candidate", "applied", "keep_baseline", "insufficient", "unsupported",
+EXIT_COUNT_KEYS = ("candidate", "at_edge", "applied", "unjudged", "keep_baseline",
+                   "insufficient", "unsupported",
                    "ineligible", "errors")
 KEPT_LABEL = "error (kept previous verdict)"
 
@@ -889,6 +896,27 @@ def _exit_line(res: dict) -> str:
     return " ".join(bits)
 
 
+def _judge_new_run(conn, res: dict, *, args, cfg: dict, gate_mode: str) -> None:
+    """Verdict of the run an applied search committed, through the
+    single-strategy path. A failure (raise, or a compute error result) after
+    the commit leaves the change applied but unjudged: decision
+    `applied_unjudged`."""
+    try:
+        v = single_verdicts(conn, [res["strategy_id"]], args=args, cfg=cfg, gate_mode=gate_mode)
+        r0 = (v["results"] or [{}])[0]
+        if r0.get("compute_error") or v["critical"] is None:
+            raise RuntimeError(r0.get("compute_error") or "no usable critical p")
+        res["new_run_verdict"] = r0.get("verdict")
+    except Exception as e:  # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        res["new_run_verdict"] = f"error: {type(e).__name__}: {e}"[:300]
+        res["decision"] = "applied_unjudged"
+    res.setdefault("reasons", []).append(f"new_run_verdict={res['new_run_verdict']}")
+
+
 def run_exit_search(args) -> int:
     """Stage 2 exit search: eligible → search → (candidate) confirm + apply →
     record → (applied) verdict of the new primary run. --no-apply records
@@ -941,40 +969,40 @@ def run_exit_search(args) -> int:
                 break
             ts = time.monotonic()
             searched += 1
+            res = None
             try:
                 res = exit_search.search_strategy(conn, sid, cfg=cfg)
-                if res.get("decision") == "candidate":
+                dec = res.get("decision")
+                if dec == "candidate":
                     counts["candidate"] += 1
                     if args.dry_run:
                         res = exit_search.confirm_and_apply(conn, res, dry_run=True)
                     elif not args.no_apply:
-                        if _window_hit(args, CONFIRM_LEAD_MIN):
-                            _log(f"compute window ({CONFIRM_LEAD_MIN}-min lead) reached before "
-                                 f"the confirming backtest of {sid}: stopping, search NOT recorded")
-                            counts["candidate"] -= 1
-                            rc = RC_WINDOW
-                            break
-                        res = exit_search.confirm_and_apply(conn, res, dry_run=False)
+                        if not verdict.usable_critical_p(cfg.get("bh_critical_p")):
+                            # no way to judge the run an apply would create
+                            res.update(decision="confirm_rejected", apply_reason="no_critical_p",
+                                       superseded=True, applied=False)
+                        else:
+                            res = exit_search.confirm_and_apply(
+                                conn, res, dry_run=False,
+                                window_hit=lambda lead: _window_hit(args, lead))
+                            if res.get("apply_reason") == "window":
+                                res["superseded"] = True
+                                rc = RC_WINDOW
+                elif dec == "candidate_at_edge":
+                    counts["at_edge"] += 1
                 dec = res.get("decision")
                 if dec == "applied":
+                    _judge_new_run(conn, res, args=args, cfg=cfg, gate_mode=gate_mode)
+                    dec = res["decision"]
+                if dec == "applied":
                     counts["applied"] += 1
+                elif dec == "applied_unjudged":
+                    counts["unjudged"] += 1
                 elif dec == "error":
                     counts["errors"] += 1
-                elif dec in counts and dec != "candidate":
+                elif dec in counts and dec not in ("candidate",):
                     counts[dec] += 1
-                if dec == "applied":
-                    try:
-                        v = single_verdicts(conn, [sid], args=args, cfg=cfg, gate_mode=gate_mode)
-                        r0 = (v["results"] or [{}])[0]
-                        res["new_run_verdict"] = (r0.get("verdict") if v["critical"] is not None
-                                                  else "not judged (no usable critical p)")
-                    except Exception as e:  # noqa: BLE001
-                        try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                        res["new_run_verdict"] = f"error: {type(e).__name__}: {e}"[:300]
-                    res.setdefault("reasons", []).append(f"new_run_verdict={res['new_run_verdict']}")
                 if not args.dry_run:
                     exit_search.record(conn, res)
             except Exception as e:  # noqa: BLE001 — one strategy never aborts the batch
@@ -985,7 +1013,12 @@ def run_exit_search(args) -> int:
                 except Exception:
                     pass
                 counts["errors"] += 1
-                res = {"strategy_id": sid, "decision": "error", "reasons": [msg]}
+                err = {"strategy_id": sid, "decision": "error", "reasons": [msg]}
+                if res:          # keep what is known (an apply may already be committed)
+                    err.update({k: res.get(k) for k in ("base_run_id", "new_run_id", "applied",
+                                                         "candidate", "regimes", "composed")})
+                    err["reasons"] = list(res.get("reasons") or []) + [msg]
+                res = err
                 if not args.dry_run:
                     try:
                         exit_search.record(conn, res)
@@ -1000,12 +1033,19 @@ def run_exit_search(args) -> int:
             lines.append(ln)
             print(ln + f" [{time.monotonic() - ts:.1f}s]", flush=True)
             gc.collect()
+            if rc == RC_WINDOW:
+                _log(f"compute window ({CONFIRM_LEAD_MIN}-min lead) reached at the confirming "
+                     f"backtest of {sid}: stopping (row recorded superseded)")
+                break
         line = exit_summary_line(counts, done, time.monotonic() - t0)
         print(line, flush=True)
         if not args.dry_run and done:
+            unjudged = [l.split(":", 1)[0] for l in lines if "decision=applied_unjudged" in l]
+            head = ([f"UNJUDGED (applied, new run has no verdict): {', '.join(unjudged)}"]
+                    if unjudged else [])
             applied = [l for l in lines if "decision=applied" in l]
             others = [l for l in lines if "decision=applied" not in l]
-            _post_digest("[MC exit] " + line, applied + others)
+            _post_digest("[MC exit] " + line, head + applied + others)
         return rc
     finally:
         try:
