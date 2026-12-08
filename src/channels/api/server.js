@@ -10723,10 +10723,10 @@ function _mcCell(r) {
   const f = (x) => (x == null ? '?' : Number(x).toFixed(2));
   const cls = mc.verdict === 'pass' ? 'pass' : (mc.verdict === 'fail' ? 'fail' : 'na');
   const txt = cls === 'na' ? '—' : mc.verdict;
-  const tip = 'MC ' + mc.verdict + ' | Sharpe CI ' + f(mc.ci05) + ' … ' + f(mc.ci95)
+  const tip = 'MC ' + _escStr(mc.verdict) + ' | Sharpe CI ' + f(mc.ci05) + ' … ' + f(mc.ci95)
     + (mc.p_pos != null ? ' | P(Sharpe>0) ' + f(mc.p_pos) : '') + (mc.q_luck != null ? ' | q_luck ' + f(mc.q_luck) : '');
   const dots = Object.entries(mc.cells || {}).map(([rg, v]) =>
-    '<span class="mc-dot ' + (v === 'pass' ? 'mc-dot-pass' : (v === 'fail' ? 'mc-dot-fail' : '')) + '" title="' + rg + ': ' + v + '"></span>').join('');
+    '<span class="mc-dot ' + (v === 'pass' ? 'mc-dot-pass' : (v === 'fail' ? 'mc-dot-fail' : '')) + '" title="' + _escStr(rg) + ': ' + _escStr(v) + '"></span>').join('');
   return '<span class="sg-status mc-badge-' + cls + '" title="' + tip + '">' + txt + '</span>' + dots;
 }
 function _renderInactiveStack(rows) {
