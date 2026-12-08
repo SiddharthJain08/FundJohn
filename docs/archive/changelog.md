@@ -7,6 +7,30 @@ architecture see /README.md and /ARCHITECTURE.md.
 
 ## Recent Changes
 
+### 2026-12-08 — Monte Carlo validation engine, Stage 1 (verdict + gate) merged; first fleet run NOT applied
+- Spec `docs/superpowers/specs/2026-12-08-monte-carlo-validation-engine-design.md` (§14 = as built), plan
+  `docs/superpowers/plans/2026-12-08-monte-carlo-stage1-verdict.md`, ledger
+  `.superpowers/sdd/2026-12-08-monte-carlo-stage1-verdict/progress.md`. Main `aeffa81a..ec244733` (not pushed).
+- `src/montecarlo/` (stats, series, bootstrap, kernel, nulls, verdict, selfproof, gate, hook), CLI
+  `scripts/run_mc_validation.py`, mig 173 (`strategy_mc_verdicts` + `_current` view, `strategy_mc_gate_actions`,
+  `strategy_mc_searches`), system check `mc_verdict_coverage`, primary-run hook in `unified_backtest.py`
+  (`OPENCLAW_MC_ON_PRIMARY_RUN`, default ON), activation hard-off on enforced fail cells, promotion blocked on enforced
+  fail (`src/lib/promotion_service.js`), Strategies page MC column (`src/lib/mc_verdict_api.js`). JS side needs a johnbot
+  restart (not done).
+- Per row (regime cell or ALL): kernel replay of the stored trades → block-bootstrap Sharpe CI + `p_pos`, joint
+  random-entry null `p_luck`, BH across the approved fleet; pass iff `q_luck ≤ 0.10` and `p_pos ≥ 0.90`. Gate ON unless
+  `OPENCLAW_MC_GATE=0`; only rows with `config.enforced=true` act. Interlocks: degenerate run rc 7, planned deprecations
+  > `mc_max_deprecate_share` (0.50) rc 8, compute window rc 5.
+- First fleet run `mc-fleet-20261208` (`--all --no-gate`, 06:13Z → 11:51Z, 5 h 39 min, peak 2.5 GB; self-proof 0/120,
+  0/120, 113/120 in 27 min; per strategy median 26 s, max 20 min): 131 strategies — pass 9, fail 113, insufficient 4,
+  unverifiable 3, unsupported 2; critical p 0.003996. Would deprecate 98 approved strategies and switch 4 cells off.
+  Of the 80 currently eligible non-sleeve cells: 8 pass (5 strategies), 66 fail (53 strategies; 31 on `p_pos`, 35 on the
+  luck test alone, 13 of those with raw `p_luck ≤ 0.05`), 6 unverifiable. NOTHING APPLIED — rows are current,
+  `enforced=false`; operator decision owed (the gated pass would stop at the rc 8 interlock).
+- Side effect: the fleet run was a co-tenant when the 11:05Z options-aggregates refresh was OOM-killed (global OOM
+  11:10Z, `build_options_surface.py` rc −9). Re-run by hand 14:28Z (`options-aggregates-rerun-20261208`). Lesson: cap
+  the fleet unit lower / keep it off the 11:05Z refresh.
+
 ### 2026-12-07 — Crypto lane closes a held BTC on a non-positive sleeve bench without today's sleeve row
 - The sleeve's BTC signal exists only for "today" (minted at the 15:00 ET signals step), so the 24/7 crypto lane saw no
   sleeve on the 12-06 06:00Z CRISIS→HIGH_VOL flip (`S_m=na n=0 bench=[]`) and HELD BTC ~1.5 days with bench −0.49 until the
