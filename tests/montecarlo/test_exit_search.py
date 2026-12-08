@@ -25,7 +25,7 @@ def _const_rf(monkeypatch):
 
 @pytest.fixture
 def geom(monkeypatch):
-    """Tight bracket so the 36 variants actually differ (selfproof's 15 % /
+    """Tight bracket so the grid variants actually differ (selfproof's 15 % /
     30 % at a 10-day hold leaves most of the grid untouched)."""
     monkeypatch.setattr(sp, "STOP_FRAC", 0.03)
     monkeypatch.setattr(sp, "TARGET_FRAC", 0.05)
@@ -51,10 +51,17 @@ def _path_bars(seed, mu, n_days=sp.N_DAYS, n_tickers=sp.N_TICKERS, drift=None, s
     return out
 
 
+# Log drift whose ARITHMETIC daily mean equals the constant rf:
+# E[r] ≈ mu + (sig² + sig_f²)/2 for the _path_bars defaults (1.5 % / 0.8 %).
+# (Was mu=0.00034 = rf + σ²/2 — a sign slip that left the long-only "noise"
+# book ≈ +2.9 bp/day over rf, i.e. a drift premium that rewards holding.)
+NOISE_MU = risk_free.RISK_FREE_ANNUAL_CONST / 252 - (0.015 ** 2 + 0.008 ** 2) / 2
+
+
 def _noise_book(seed, n=400):
     """No-skill book: drift matched to the constant 5 % rf (zero expected
     excess return), zero cost — no exit geometry is better in expectation."""
-    store = BarStore(_path_bars(1000 + seed, mu=0.00034))
+    store = BarStore(_path_bars(1000 + seed, mu=NOISE_MU))
     reg, cfg = sp.regimes(), sp.run_config()
     specs = sp.uniform_specs(np.random.default_rng(seed), reg, n)
     return sp.stored_trades(store, specs, cfg, reg), store, cfg
@@ -64,9 +71,11 @@ def _noise_book(seed, n=400):
 def test_baseline_column_reproduces_row_series(geom):
     row, store, _, cfg, _ = sp.make_strategy("null", 0, n_trades=400)
     vm = es.variant_matrix(row.trades, store, cfg)
-    assert vm["M"].shape == (len(vm["dates"]), 36) and vm["n_trades"] == 400
+    assert vm["M"].shape == (len(vm["dates"]), len(es.VARIANTS)) and vm["n_trades"] == 400
     assert vm["variants"][vm["baseline_idx"]] == (1.0, 1.0)
-    assert vm["variants"][:2] == [(0.5, 0.5), (0.5, 1.0)]          # row-major
+    assert len(es.VARIANTS) == es.GRID_SHAPE[0] * es.GRID_SHAPE[1] == 49
+    s0, t0, t1 = es.STOP_SCALES[0], es.TARGET_SCALES[0], es.TARGET_SCALES[1]
+    assert vm["variants"][:2] == [(s0, t0), (s0, t1)]                # row-major
     assert vm["kernel_match"] >= 0.99
     km, _, dates, rets, _ = nulls._full_row(nulls._Ctx(row.trades, store, cfg), 20000)
     col = vm["M"][:, vm["baseline_idx"]]
@@ -102,14 +111,21 @@ def test_noise_book_keeps_baseline(geom, monkeypatch):
     for s in range(20):
         trades, store, cfg = _noise_book(s)
         r = es.search(trades, store, cfg, seed=s, n_bootstrap=300)
-        assert r["kernel_match"] == 1.0 and len(r["grid"]) == 36
+        assert r["kernel_match"] == 1.0 and len(r["grid"]) == len(es.VARIANTS)
         pbos.append(r["pbo"])
         decisions.append(r["decision"])
+        print(f"\nnoise seed {s}: {r['decision']} cand={r['candidate']} pbo={r['pbo']} "
+              f"p_improve={r['p_improve']} p_reality={r['p_reality']}")
     print(f"\nnoise pbo median {np.median(pbos):.3f} quartiles "
           f"{np.percentile(pbos, [25, 75]).round(3).tolist()} decisions {set(decisions)}")
     assert decisions.count("candidate") == 0
     # the gates form an α≈0.05 test: one gated (edge, never applied) false
-    # positive in 20 seeds is the expected rate (seed 7: p_reality 0.031)
+    # positive in 20 seeds is the expected rate. On the 6×6 grid seed 7 was
+    # that one (stop 0.5 = edge, p_reality 0.031). On the 7×7 grid (0.25×
+    # added 2026-12-08) seed 7 sits at (0.5, 2.0) — now INTERIOR — with
+    # p_reality 0.046 ⇒ `candidate`, and seed 12 is a second false positive
+    # at (0.25, 0.5) ⇒ `candidate_at_edge`. This assertion is left as is;
+    # the outcome is an open operator ruling, not something to tune away.
     assert set(decisions) <= {"keep_baseline", "candidate_at_edge"}
     assert decisions.count("candidate_at_edge") <= 1
     assert 0.30 <= float(np.median(pbos)) <= 0.70
@@ -144,8 +160,8 @@ def _planted(seed, n_tickers=8, n_days=400, gap=8, up=0.016, dip=None):
 
 def test_planted_give_back_selects_interior_target(monkeypatch):
     """−1 % dip, then +3.2 % run-up and give-back: a ~1 % target is best, so
-    the 0.5 % baseline target is too tight and the optimum (target ×2,
-    stop rows tied ⇒ nearest the baseline) is an interior grid point. The
+    the 0.5 % baseline target is too tight and the optimum (target ×2; on
+    the 7×7 grid the plateau picks stop ×1.5) is an interior grid point. The
     effect moves the whole target axis — the reality check (not a deflated
     Sharpe over the trial dispersion) must still pass it."""
     monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
@@ -167,7 +183,8 @@ def test_planted_give_back_selects_interior_target(monkeypatch):
 
 def test_planted_edge_optimum_is_candidate_at_edge(monkeypatch):
     """Baseline target 5 % is never reached: the best target is the grid's
-    tightest (x0.5) — an unbracketed edge optimum, never auto-applied."""
+    tightest (min TARGET_SCALES, x0.25 since 2026-12-08; was x0.5) — an
+    unbracketed edge optimum, never auto-applied."""
     monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
     monkeypatch.setattr(sp, "TARGET_FRAC", 0.05)
     monkeypatch.setattr(sp, "HOLD", 5)
@@ -181,16 +198,25 @@ def test_planted_edge_optimum_is_candidate_at_edge(monkeypatch):
 
 @pytest.mark.parametrize("variant,edge", [
     ((1.0, 1.5), False), ((2.0, 3.0), False), ((0.75, 1.0), False),
-    ((0.5, 1.5), True), ((3.0, 1.5), True), ((1.0, 0.5), True), ((1.0, 4.0), True)])
+    ((0.25, 1.5), True), ((3.0, 1.5), True), ((1.0, 0.25), True), ((1.0, 4.0), True)])
 def test_is_edge(variant, edge):
     assert es.is_edge(*variant) is edge
 
 
+def test_half_scale_is_interior_quarter_scale_is_edge():
+    """Grid widened to 0.25× (operator 2026-12-08 21:58Z): 0.5× on either axis
+    is now bracketed (interior); 0.25× is the lower edge."""
+    assert min(es.STOP_SCALES) == min(es.TARGET_SCALES) == 0.25
+    assert es.is_edge(0.5, 1.0) is False and es.is_edge(1.0, 0.5) is False
+    assert es.is_edge(0.5, 0.5) is False
+    assert es.is_edge(0.25, 1.0) is True and es.is_edge(1.0, 0.25) is True
+
+
 def test_tie_break_prefers_variant_nearest_baseline():
-    plat = np.zeros(36)
+    plat = np.zeros(len(es.VARIANTS))
     far = es.VARIANTS.index((3.0, 4.0))
     near = es.VARIANTS.index((1.5, 1.0))
-    first = es.VARIANTS.index((0.5, 0.5))
+    first = es.VARIANTS.index((0.25, 0.25))
     plat[[first, near, far]] = 0.9
     assert es.pick_candidate(plat, es.BASELINE_IDX) == near
     plat[es.BASELINE_IDX] = 0.9
@@ -198,7 +224,7 @@ def test_tie_break_prefers_variant_nearest_baseline():
 
 
 # ── F1b: White reality check ───────────────────────────────────────────
-def _centred_noise(seed, n=600, k=35):
+def _centred_noise(seed, n=600, k=len(es.VARIANTS) - 1):
     X = np.random.default_rng(seed).normal(0.0, 0.01, (n, k))
     return X - X.mean(axis=0)
 

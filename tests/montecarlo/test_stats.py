@@ -1,6 +1,6 @@
 import numpy as np
 
-from montecarlo import stats
+from montecarlo import exit_search, stats
 
 
 def test_bh_basic():
@@ -58,7 +58,12 @@ def test_politis_white_short_series_floor():
     assert stats.politis_white_block(np.arange(5.0)) == 5
 
 
-def _noise(seed=0, days=1500, k=36):
+# Generic CSCV calibration width — deliberately NOT tied to the exit grid:
+# these tests check cscv_pbo on noise, and a different width redraws the noise.
+K = 36
+
+
+def _noise(seed=0, days=1500, k=K):
     return np.random.default_rng(seed).normal(0, 0.01, (days, k))
 
 
@@ -66,7 +71,7 @@ def test_cscv_noise_pbo_near_half():
     r = stats.cscv_pbo(_noise(), np.zeros(1500))
     assert r["n_splits"] == 252
     assert 0.30 <= r["pbo"] <= 0.70
-    assert r["oos_rank"].shape == (252, 36)
+    assert r["oos_rank"].shape == (252, K)
     assert np.all((r["oos_rank"] > 0) & (r["oos_rank"] < 1))
 
 
@@ -90,7 +95,7 @@ def test_cscv_skips_split_with_unrankable_oos_half():
     M[750:, :] = np.nan            # blocks 5..9 empty: OOS-all-(-inf) split must not count
     r = stats.cscv_pbo(M, np.zeros(1500))
     assert r["n_splits"] == 250    # IS = 5..9 (old rule) and IS = 0..4 (new rule) skipped
-    assert r["oos_rank"].shape == (250, 36)
+    assert r["oos_rank"].shape == (250, K)
 
 
 def test_cscv_rankdata_imported_once():
@@ -100,14 +105,16 @@ def test_cscv_rankdata_imported_once():
 
 
 def test_plateau_spike_below_broad_plateau():
-    mr = np.full((6, 6), 0.3)
+    shape = exit_search.GRID_SHAPE
+    mr = np.full(shape, 0.3)
     mr[1, 1] = 0.95
     mr[3:6, 3:6] = 0.85
-    s = stats.plateau_scores(mr.ravel(), (6, 6)).reshape(6, 6)
+    s = stats.plateau_scores(mr.ravel(), shape).reshape(shape)
     assert s[4, 4] > s[1, 1]
 
 
 def test_plateau_corner_mean():
-    mr = np.arange(36, dtype=float).reshape(6, 6)
-    s = stats.plateau_scores(mr.ravel(), (6, 6)).reshape(6, 6)
-    assert np.isclose(s[0, 0], (0 + 1 + 6) / 3)
+    shape = exit_search.GRID_SHAPE
+    mr = np.arange(shape[0] * shape[1], dtype=float).reshape(shape)
+    s = stats.plateau_scores(mr.ravel(), shape).reshape(shape)
+    assert np.isclose(s[0, 0], (0 + 1 + shape[1]) / 3)

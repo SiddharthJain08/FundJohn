@@ -13,9 +13,10 @@
 --exit-search / --exit-search-backlog (Stage 2): per strategy — eligible
             (registry approved, not a sleeve, enforced MC verdict pass; else
             counted `ineligible`, no row) → exit_search.search_strategy (stored
-            trades in currently eligible cells replayed under 36 stop/target
-            scales) → a `candidate` gets ONE deferred-commit confirming
-            backtest (exit_search.confirm_and_apply) → applied ⇒ the new
+            trades in currently eligible cells replayed under every stop/target
+            scale pair of exit_search.VARIANTS) → a `candidate`
+            gets ONE deferred-commit confirming backtest
+            (exit_search.confirm_and_apply) → applied ⇒ the new
             primary run's verdict through the single-strategy path → a
             strategy_mc_searches row (stage='exit'; older rows superseded).
             A gated optimum on the grid edge is `candidate_at_edge`: recorded,

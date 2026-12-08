@@ -11,8 +11,8 @@ the union calendar (NaN = no open position that day). Selection:
 * candidate = argmax plateau; tied maxima go to the variant nearest the
   baseline (|log ks| + |log kt|), so a tie with the baseline keeps it;
 * gates on the candidate: PBO < 0.30, paired-bootstrap P(candidate beats
-  baseline) >= 0.90, White reality check on the 35 candidate − baseline
-  daily difference series (joint stationary block bootstrap of the
+  baseline) >= 0.90, White reality check on every non-baseline
+  candidate − baseline daily difference series (len(VARIANTS) − 1) (joint stationary block bootstrap of the
   max-statistic) p_reality <= 0.05;
 * a gated candidate on the grid boundary is `candidate_at_edge` (reason
   grid_edge): its optimum is not bracketed, and tight stop+target corners
@@ -31,8 +31,9 @@ from backtest.risk_free import rf_daily_for
 from montecarlo import nulls, stats as mcstats
 from montecarlo.bootstrap import paired_bootstrap, series_sharpe
 
-STOP_SCALES = (0.5, 0.75, 1.0, 1.5, 2.0, 3.0)
-TARGET_SCALES = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0)
+# 0.25× added on both axes on operator order 2026-12-08 21:58Z (7 × 7 = 49 variants).
+STOP_SCALES = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)
+TARGET_SCALES = (0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0)
 MIN_TRADES = 300
 MIN_KERNEL_MATCH = 0.99
 PBO_MAX = 0.30
@@ -65,7 +66,7 @@ def _non_hook(trades) -> list:
 
 
 def variant_matrix(trades: list, store, run_config: dict, *, chunk: int = 20000) -> dict:
-    """(n_days, 36) daily return matrix of the book's real entries replayed
+    """(n_days, len(VARIANTS)) daily return matrix of the book's real entries replayed
     under every (stop_scale, target_scale); hook-exit trades excluded."""
     book = _non_hook(trades)
     ctx = nulls._Ctx(book, store, run_config)

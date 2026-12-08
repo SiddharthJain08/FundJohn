@@ -20,6 +20,9 @@ architecture see /README.md and /ARCHITECTURE.md.
   `--exit-search-backlog --no-apply` step. Applies are operator-run (`--exit-search SID`).
 - First dry run (17:35Z, nothing written): `S_earnings_sue_pead` picked stop ×0.5 / target ×0.5 (grid corner; now
   `candidate_at_edge`, never auto-applied) — daily-bar fill bias suspected.
+- Grid widened to 0.25× on both axes (operator 2026-12-08 21:58Z, branch `mc-grid`): 7 × 7 = 49 variants (48 in the reality
+  check); 0.25 is the lower edge, so a 0.5× optimum (e.g. the `S_earnings_sue_pead` corner above) is now interior and can
+  reach a confirming backtest; clamps [0.25, 4] / [0.25, 6] and the live [1 %, 50 %] bounds unchanged.
 
 ### 2026-12-08 — Monte Carlo validation engine, Stage 1 (verdict + gate) merged; first fleet run NOT applied
 - Spec `docs/superpowers/specs/2026-12-08-monte-carlo-validation-engine-design.md` (§14 = as built), plan

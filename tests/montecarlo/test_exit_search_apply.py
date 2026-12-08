@@ -200,6 +200,17 @@ def test_compose_clamps_to_bounds():
     assert any("clamped" in w and "target_scale" in w for w in why)
 
 
+def test_compose_quarter_scale_clamps_at_lower_bound():
+    """0.25× candidate on an existing 0.5 scale composes to 0.125 ⇒ clamped
+    up to the 0.25 floor on both axes (bounds unchanged by the grid widening)."""
+    comp, why = es.compose_scales({"LOW_VOL": {"stop_scale": 0.5, "target_scale": 0.5}},
+                                  {"stop_scale": 0.25, "target_scale": 0.25}, ["LOW_VOL"])
+    assert comp["LOW_VOL"] == {"stop_scale": 0.25, "target_scale": 0.25}
+    assert sum("clamped" in w for w in why) == 2
+    comp, why = es.compose_scales({}, {"stop_scale": 0.25, "target_scale": 0.25}, ["LOW_VOL"])
+    assert comp["LOW_VOL"] == {"stop_scale": 0.25, "target_scale": 0.25} and why == []
+
+
 def test_clamp_recorded_in_apply_reasons(apply_env):
     st = apply_env
     st["existing"] = {"LOW_VOL": {"stop_pct": None, "target_pct": None,
@@ -322,7 +333,7 @@ def test_window_free_applies(apply_env):
 # C1 — edge candidates are never confirmed
 def test_candidate_at_edge_not_confirmed(apply_env):
     st = apply_env
-    r = cand_result(stop=0.5, target=0.5)
+    r = cand_result(stop=0.25, target=0.25)
     r["decision"], r["reasons"] = "candidate_at_edge", ["grid_edge"]
     res = es.confirm_and_apply(FakeConn(), r, dry_run=False, runner=st["runner_fn"])
     assert st["runner"] == [] and st["set_params"] == []
@@ -551,6 +562,9 @@ def test_chosen_tier_without_full_baseline_refuses(apply_env):
 @pytest.mark.parametrize("dist,stop,target,bad", [
     ({"stop": 0.04, "target": 0.08}, 2.0, 1.5, False),
     ({"stop": 0.04, "target": 0.08}, 0.2, 1.5, True),       # stop 0.8 % < 1 %
+    ({"stop": 0.03, "target": 0.08}, 0.25, 1.5, True),      # 0.25× grid edge: stop 0.75 % < 1 %
+    ({"stop": 0.04, "target": 0.03}, 1.0, 0.25, True),      # 0.25× target 0.75 % < 1 %
+    ({"stop": 0.06, "target": 0.08}, 0.25, 0.25, False),    # 0.25× both: 1.5 % / 2 % in bounds
     ({"stop": 0.30, "target": 0.08}, 2.0, 1.5, True),       # stop 60 % > 50 %
     ({"stop": 0.04, "target": 0.20}, 2.0, 3.0, True),       # target 60 %
     ({"stop": 0.04, "target": None}, 2.0, 40.0, False)])    # absent leg not checked

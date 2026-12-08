@@ -503,12 +503,14 @@ true. Where §7 and this section differ, this section wins.
 
 ## 16. Stage 2 as built (2026-12-08, branch `mc-stage2`)
 
-- **Search** (`src/montecarlo/exit_search.py`): 6 × 6 grid, stop × {0.5, 0.75,
-  1, 1.5, 2, 3}, target × {0.5, 1, 1.5, 2, 3, 4}; search set = non-hook trades
-  entered in currently eligible cells, ≥ 300; one kernel replay per variant →
-  (days × 36) matrix, NaN on days without a position.
+- **Search** (`src/montecarlo/exit_search.py`): 7 × 7 grid, stop × {0.25, 0.5,
+  0.75, 1, 1.5, 2, 3}, target × {0.25, 0.5, 1, 1.5, 2, 3, 4} (widened to 0.25×
+  on operator order 2026-12-08 21:58Z; 49 variants — 0.25 is now the lower
+  edge, 0.5 an interior value); search set = non-hook trades entered in
+  currently eligible cells, ≥ 300; one kernel replay per variant →
+  (days × 49) matrix, NaN on days without a position.
 - **Gates:** CSCV (10 blocks, 252 splits) PBO < 0.30; paired block bootstrap
-  P(candidate > baseline) ≥ 0.90; White reality check on the 35 difference
+  P(candidate > baseline) ≥ 0.90; White reality check on the 48 difference
   series (joint stationary bootstrap, max statistic, fixed-scale
   studentisation) `p_reality ≤ 0.05` — this REPLACED the planned Deflated
   Sharpe gate, which tested "Sharpe > 0" and was trivially 1.0 for any Stage 1
