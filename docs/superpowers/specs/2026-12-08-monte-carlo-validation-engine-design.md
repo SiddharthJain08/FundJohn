@@ -381,3 +381,74 @@ selection null can afford the real resolver.
 - Long/short cross-sectional books are judged on the same equal-weight
   per-trade series as the run of record; if a book's parity check fails it is
   `unverifiable`, not failed.
+
+## 14. Stage 1 as built (2026-12-08, branch `mc-stage1`)
+
+Where the build departs from §6 / §9 / §13, this section is authoritative.
+
+**Luck test (replaces the two separate nulls of §6.3).** One joint null per
+row: the book's entry dates are circularly shifted on a regime clock (cells)
+or the full calendar (`ALL`), and each ticker is redrawn from the pool of
+names traded within ±365 days, at most once per signal date. `p_luck` is the
+joint p-value; timing-only and selection-only p-values are diagnostics run at
+n/5. Stopping is sequential (Besag–Clifford, h = 30) so a clearly failing row
+costs seconds. Calibration on no-skill books: uniform 0.067, clumped 0.125,
+month-end 0.058 pass at α = 0.10 before BH.
+
+**Parity.** The real book's Sharpe in the luck test, and the series handed to
+the bootstrap, are the kernel replay of the stored trades — never the stored
+figure. A row is judged only when the kernel reproduces ≥ 99 % of stored
+non-hook exits (`kernel_match`); below that it is `unverifiable`. More than
+1 % strategy-hook exits ⇒ `unsupported`. The Sharpe-tolerance comparison of
+§6 is diagnostic only. Further `unverifiable` reasons: `no_run_window`,
+`regimes_unavailable`, `trade_set_mismatch` (a cell's judged trade count ≠
+the count activation scores), `regime_relabelled` (> 5 % of a cell's trades
+fall off today's regime clock), `no_critical_p`.
+
+**Gate.**
+- A strategy is deprecated only when its strategy-level verdict is `fail`
+  and none of its rows is `unverifiable` / `unsupported`; otherwise its
+  failing cells are switched off and it stays approved.
+- Verdict rows carry `config.enforced`. Only rows written by a run that
+  really applied the gate drive the activation hard-off and the promotion
+  block (strategy-level fail, and failing cells excluded from qualifying
+  regimes). Rows from `--no-gate`, a skipped self-proof, a window stop or the
+  interlock are current and visible but inert.
+- A verdict for a superseded primary run triggers no action. A compute error
+  never overwrites a current verdict of the same run.
+- Degenerate fleet run (empty BH family or zero rejections): rows kept as
+  superseded evidence, `mc_bh_critical_p` untouched, no gate, rc = 7.
+- Mass-deprecation interlock: planned deprecations above
+  `pipeline_config.mc_max_deprecate_share` (default 0.50) of the judged
+  approved non-sleeve strategies ⇒ nothing applied, rc = 8, unless
+  `--allow-mass-deprecate`.
+- Compute window 19:45–21:30Z weekdays: checked before every strategy (20-min
+  lead), before the gate and the follow-ups, and by single-strategy runs
+  (which exit 0). `--resume` continues from the JSONL checkpoint.
+- Gate is ON when `OPENCLAW_MC_GATE` is unset (operator ruling §2).
+
+**Self-proof (§9).** Synthetic market with a common daily factor shock
+(σ 0.008); batches: no-skill, clustered no-skill (long-only, month-end
+entries), planted +10 bp/day at 800 trades; BH within each batch. Fleet
+preflight uses 120 seeds (≈ 25 min): 0 / 120, 0 / 120, 113 / 120. Known
+power limits, reported not gated: the planted edge passes 0.875 when the
+three batches share one BH family, and 0.825 at 400 trades.
+
+**CLI.** `scripts/run_mc_validation.py (--all | --strategy SID | --resurrect
+SID --actor operator:<name>) [--no-gate] [--dry-run] [--skip-selfproof
+[--gate-without-selfproof]] [--selfproof-seeds N] [--limit N] [--resume]
+[--force-window] [--allow-mass-deprecate]`. Exit codes: 2 unknown id, 3
+self-proof failed, 4 follow-up failed, 5 compute window, 6 lock held, 7
+degenerate run, 8 interlock.
+
+**Operations.**
+- Fleet re-gates: set `OPENCLAW_MC_ON_PRIMARY_RUN=0` in the drop-in and run
+  one `--all` afterwards (a hook child can overlap the next backtest; in a
+  burst most children exit on the lock).
+- Runs committed outside `run_backtest` get no hook; `mc_verdict_coverage`
+  shows them.
+- A newer non-gating run supersedes enforced rows and releases their cells
+  until the next gating run; deprecations stay.
+- Crypto primary runs older than the 2026-11-23 bar backfill, and any
+  strategy with per-signal hold caps, come out `unverifiable` until
+  re-backtested.
