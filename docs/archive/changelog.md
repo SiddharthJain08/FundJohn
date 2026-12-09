@@ -5,6 +5,42 @@ point-in-time: later entries supersede earlier ones (several early entries are
 explicitly corrected by the 2026-07-16 status-correction entry). For current
 architecture see /README.md and /ARCHITECTURE.md.
 
+## 2026-12-09 — Partial-day bars in the prices master (intraday snapshot vs EOD collect)
+
+- Defect: the intraday snapshot (`run_collector_once.js --intraday-snapshot`,
+  spawned by `scripts/refetch_prices.py` on a candidate regime transition)
+  writes today's PARTIAL daily bar with source `alpaca-snapshot`; its flush
+  advanced `data_coverage.date_to` to today, so the 16:15 ET collect saw no
+  gap and the final bar never replaced it — 231,921 partial rows on 50 dates
+  (2026-06-09 → 12-08) in `prices.parquet` + hive.
+- `store._commitPriceCoverage` ignores `alpaca-snapshot` rows (still written;
+  a partial bar is not coverage). Other sources commit coverage as before.
+- `refetch_prices._freshness_ok` reads the snapshot run's success sentinel
+  `output/intraday_snapshot_last.json` (`OPENCLAW_SNAPSHOT_SENTINEL` overrides
+  the path; written tmp + rename only after a durable flush) and rejects one
+  that predates the calling run. No `data_coverage` read any more.
+- Snapshot self-heal at the collect: tickers still holding an
+  `alpaca-snapshot` row in the trailing `OPENCLAW_SNAPSHOT_BARS_HEAL_DAYS`
+  sessions (default 5, 0 off) are re-requested for the span of those rows
+  regardless of coverage (equity + market phases, one notify line each;
+  today's rows only after 16:05 ET). Lookup = `src/data/snapshot_bars.py`
+  (streamed 3-column scan of the hive year part, ≈ 1 s / ≈ 250 MB).
+- Crypto window bypass fixed: `runDailyCollection` narrowed the market phase
+  to the gap-scan "needed" list, so on a snapshot day (coverage = today) no
+  crypto ticker reached the phase that holds the 10-day crypto self-heal —
+  the 33 crypto snapshot rows of 12-07 and 12-08. Heal tickers, and all
+  crypto while its window is on, are now added to the work-lists.
+- `_snapshotToPriceRow` drops a `dailyBar` whose own date is not today (a name
+  with no trade yet today returns its last session's bar; it used to be filed
+  under today's date).
+- System check `snapshot_bars_stale` (storage, pipeline): FAIL on any
+  `alpaca-snapshot` row older than the latest completed session.
+- Repair: `scripts/refill_price_gap.js --source alpaca-snapshot [--from --to]
+  [--apply]` — replaces exactly the snapshot-sourced keys with 1Day bars from
+  the collector's own paths (multi-bars split/sip, crypto bars, FMP EOD for the
+  14 index/forex tickers), one flush per batch of dates, no deletes, report in
+  `logs/snapshot_repair_<ts>.json`. Dry run by default.
+
 ## 2026-12-09 — Monte Carlo Stage 3 (signal-parameter search) + exit grid 7×7
 
 - Stage 3 merged (spec §17/§18): `strategy_tuned_params` (mig 175/176) read by
