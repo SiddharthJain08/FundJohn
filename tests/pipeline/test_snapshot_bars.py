@@ -67,6 +67,15 @@ def test_stale_hive_falls_back_to_single_file(tmp_path):
     assert out['by_date']['2026-12-08'] == ['AAA', 'BTC-USD']
 
 
+def test_forced_layouts_read_each_store_separately(tmp_path):
+    _single(tmp_path)                                             # file: 4 snapshot rows
+    _hive(tmp_path, [dict(r, source='alpaca') if r['ticker'] == 'BBB' else r for r in ROWS])
+    assert sb.snapshot_keys(master_dir=tmp_path, layout='file')['rows'] == 4
+    h = sb.snapshot_keys(master_dir=tmp_path, layout='hive')
+    assert h['layout'] == 'hive' and h['rows'] == 3 and '2026-12-07' not in h['by_date']
+    assert sb.snapshot_keys(master_dir=tmp_path / 'nope', layout='hive')['layout'] == 'none'
+
+
 def test_no_master_is_empty(tmp_path):
     assert sb.snapshot_keys(master_dir=tmp_path) == {'by_date': {}, 'rows': 0, 'layout': 'none'}
 

@@ -20,6 +20,7 @@ single file, else from the single file (row-group pruned on `date`).
 CLI (JSON on stdout):
   python3 src/data/snapshot_bars.py [--from YYYY-MM-DD] [--to YYYY-MM-DD]
                                     [--master-dir DIR] [--source NAME]
+                                    [--layout auto|file|hive]
 """
 from __future__ import annotations
 
@@ -62,13 +63,18 @@ def _year_of(part: Path) -> int | None:
         return None
 
 
-def pick_files(master_dir: Path, date_from: str | None, date_to: str | None):
-    """-> (files, layout). Hive year parts overlapping the window when the tree
-    is proven at least as new as prices.parquet; otherwise the single file."""
+def pick_files(master_dir: Path, date_from: str | None, date_to: str | None,
+               layout: str = 'auto'):
+    """-> (files, layout). 'auto': hive year parts overlapping the window when
+    the tree is proven at least as new as prices.parquet, otherwise the single
+    file. 'file' / 'hive' force one store (the repair tool verifies BOTH, since
+    the hive dual-write is best-effort and never raises)."""
     single = master_dir / 'prices.parquet'
     parts = sorted((master_dir / 'prices').glob('year=*/part-0.parquet'))
+    if layout == 'file':
+        return ([single], 'file') if single.exists() else ([], 'none')
     if parts:
-        fresh = not single.exists()
+        fresh = layout == 'hive' or not single.exists()
         if not fresh:
             try:
                 hive_max = _max_date_from_footers(parts)
@@ -83,18 +89,18 @@ def pick_files(master_dir: Path, date_from: str | None, date_to: str | None):
                     if (y := _year_of(p)) is not None
                     and (y_lo is None or y >= y_lo) and (y_hi is None or y <= y_hi)]
             return keep, 'hive'
-    if single.exists():
+    if layout != 'hive' and single.exists():
         return [single], 'file'
     return [], 'none'
 
 
 def snapshot_keys(date_from: str | None = None, date_to: str | None = None, *,
                   master_dir: Path | str | None = None,
-                  source: str = SNAPSHOT_SOURCE) -> dict:
+                  source: str = SNAPSHOT_SOURCE, layout: str = 'auto') -> dict:
     """-> {'by_date': {date: [tickers…]}, 'rows': n, 'layout': 'hive'|'file'|'none'}.
     Dates are inclusive ISO strings; None leaves that side open."""
     root = Path(master_dir) if master_dir is not None else _DEFAULT_MASTER
-    files, layout = pick_files(root, date_from, date_to)
+    files, layout = pick_files(root, date_from, date_to, layout)
     by_date: dict[str, list[str]] = {}
     rows = 0
     if files:
@@ -129,8 +135,10 @@ def main(argv=None) -> int:
     ap.add_argument('--to', dest='date_to', default=None)
     ap.add_argument('--master-dir', default=None)
     ap.add_argument('--source', default=SNAPSHOT_SOURCE)
+    ap.add_argument('--layout', choices=['auto', 'file', 'hive'], default='auto')
     a = ap.parse_args(argv)
-    out = snapshot_keys(a.date_from, a.date_to, master_dir=a.master_dir, source=a.source)
+    out = snapshot_keys(a.date_from, a.date_to, master_dir=a.master_dir, source=a.source,
+                        layout=a.layout)
     root = Path(a.master_dir) if a.master_dir else _DEFAULT_MASTER
     single = root / 'prices.parquet'
     out['total_rows'] = pq.read_metadata(single).num_rows if single.exists() else None
