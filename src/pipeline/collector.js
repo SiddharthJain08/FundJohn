@@ -28,6 +28,11 @@ const https = require('https');
 const store = require('./store');
 const { runAlpaca } = require('../channels/api/alpaca_cli');
 
+// Source label of intraday partial bars. Literal (not store.SNAPSHOT_SOURCE)
+// because several tests load this module against a stubbed store; equality
+// with store.SNAPSHOT_SOURCE is pinned in tests/test_collector_snapshot_heal.test.js.
+const SNAPSHOT_SOURCE = 'alpaca-snapshot';
+
 const POLYGON_KEY = process.env.POLYGON_API_KEY;
 const FMP_KEY     = process.env.FMP_API_KEY;
 // AlphaVantage was removed 2026-04-28 — its capabilities are covered by
@@ -1372,10 +1377,46 @@ async function fillPricesFmpHistorical(ticker, fromDate, toDate) {
 // price, but re-running the daily collect can't get it (Alpaca finalizes the
 // daily bar post-close). So we fetch each asset class's INTRADAY snapshot,
 // whose `dailyBar` is today's partial OHLCV (`c` = current price), and write
-// it through the SAME append-dedup keep-last path runHistoricalPrices uses
-// (store.upsertPrices → store.flushPrices; updateCoverage advances date_to to
-// today because rows>0). NEVER deletes — the (ticker,date) keep-last dedup in
-// writePrices overwrites today's partial row on a later snapshot/EOD fetch.
+// it through the SAME append-dedup path runHistoricalPrices uses
+// (store.upsertPrices → store.flushPrices), labelled source 'alpaca-snapshot'
+// (index/forex rows come from an FMP quote but carry the same label: the label
+// means "partial intraday bar", not the provider). NEVER deletes.
+//
+// A snapshot row is NOT coverage (corrected 2026-12-09). The (ticker,date)
+// replace in writePrices does let a later final bar overwrite the partial row,
+// but only if something FETCHES that bar — and the fetch is driven by
+// data_coverage. This comment used to say the flush advances date_to to today
+// and "a later snapshot/EOD fetch overwrites the row"; in fact the advanced
+// date_to made the EOD collect see no gap and skip the ticker, so 231,921
+// partial bars (50 dates, 2026-06-09 → 12-08) were never replaced. Now:
+//   * store._commitPriceCoverage ignores 'alpaca-snapshot' rows, so day D stays
+//     a gap and the EOD collect fetches the final bar, which replaces this row;
+//   * the collect also re-requests any ticker still holding a snapshot row in
+//     the trailing sessions (snapshot self-heal, OPENCLAW_SNAPSHOT_BARS_HEAL_DAYS);
+//   * the freshness signal scripts/refetch_prices.py used to take from the
+//     coverage advance is the success sentinel written below.
+
+// Success sentinel of the last intraday-snapshot run — read by
+// scripts/refetch_prices.py (`_freshness_ok`). Written (tmp + rename) only
+// after the flush made rows durable; a failed, empty or dry-run flush leaves
+// the previous file as it was, and the reader rejects a sentinel that predates
+// its own run. A file under output/ (gitignored runtime state, same home as
+// premarket_deferred_exits.json) rather than Redis/pipeline_config: the writer
+// is this one-shot Node process and the reader a Python script on the same
+// box, and neither should need a second service up to agree on "it worked".
+function _snapshotSentinelPath(env = process.env) {
+  return env.OPENCLAW_SNAPSHOT_SENTINEL
+    || require('path').join(ROOT_DIR, 'output', 'intraday_snapshot_last.json');
+}
+
+function _writeSnapshotSentinel(payload, file = _snapshotSentinelPath()) {
+  const fs = require('fs');
+  const path = require('path');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(payload));
+  fs.renameSync(tmp, file);
+}
 
 // Pure: snapshot.dailyBar (today's partial OHLCV) → prices.parquet row, or null.
 function _snapshotToPriceRow(ticker, snap, dateStr) {
@@ -1526,24 +1567,37 @@ async function runIntradaySnapshotPrices(tickers = null) {
   let written = 0;
   for (const row of rows) {
     try {
-      // Coverage intentionally NOT written here — upsertPrices only buffers, so
-      // claiming coverage now would lie if the flush below never lands.
-      // store.flushPrices() commits it from the rows it actually wrote.
-      const n = await store.upsertPrices(row.ticker, [row], 'alpaca-snapshot');
+      // No coverage for these rows, here or at the flush: a partial bar is
+      // not coverage (store._commitPriceCoverage skips SNAPSHOT_SOURCE).
+      const n = await store.upsertPrices(row.ticker, [row], SNAPSHOT_SOURCE);
       written += n;
     } catch (err) {
       _stats.errors++;
       console.warn(`[collector] runIntradaySnapshotPrices: buffer ${row.ticker} failed (${err.message})`);
     }
   }
+  let durable = 0;
   try {
     const flushed = await store.flushPrices();
     if (flushed && flushed.flushed) {
+      durable = flushed.flushed;
       console.log(`[collector] Intraday-snapshot flush: ${flushed.flushed} rows → prices.parquet (total ${flushed.total_after})`);
     }
   } catch (err) {
     console.error(`[collector] Intraday-snapshot flush FAILED: ${err.message}`);
     throw err;
+  }
+  if (durable > 0) {
+    try {
+      _writeSnapshotSentinel({
+        date: dateStr, rows: durable, source: SNAPSHOT_SOURCE,
+        finished_at: new Date().toISOString(), pid: process.pid,
+      });
+    } catch (err) {
+      // Loud, not fatal: the rows are in the master; refetch_prices.py will
+      // report this run as not fresh and the redeploy gate aborts on it.
+      console.error(`[collector] Intraday-snapshot sentinel write FAILED: ${err.message}`);
+    }
   }
 
   console.log(`[collector] ✅ Intraday snapshot prices: ${written} rows written for ${dateStr} `
@@ -2974,4 +3028,4 @@ async function runIntegrityCheck() {
   }
 }
 
-module.exports = { start, pause, resume, isRunning, isSleeping, getNextRun, getStats, setBroadcast, setDiscordHooks, loadConfig, runSnapshots, runHistoricalPrices, runOptions, fetchOptionsChain, runFundamentals, runInsiderTransactions, runNewsCollection, runIntegrityCheck, runDailyCollection, runEodRefresh, readUnionUniverseFromRedis, applyResolverEnvelope, adoptedUnionScope, _signalsConsumedScope, fillPricesAlpaca, fillPricesAlpacaBatch, _groupGapItems, _multiBarsChunkSize, _isAlpacaStockSymbol, fillPricesAlpacaCrypto, fillPricesFmpHistorical, runIntradaySnapshotPrices, _snapshotToPriceRow, loadQuarantineSet, isQuarantined, _quarantineSet, _eodFreshnessContext, _verifyEquityFreshness, _etParts, _optionsFlushThreshold, _shouldFlushOptions, _httpError, _classifyFmpError, _capScope, _inCycleOptionsEnabled, _insiderWalkScope, runInsiderStreamMerge, _fmpCallOutcome, _makeHeartbeat, _withPhasePing, runMarketPricesNonEquity, cryptoHealDays, _mergeGaps, _testHooks };
+module.exports = { start, pause, resume, isRunning, isSleeping, getNextRun, getStats, setBroadcast, setDiscordHooks, loadConfig, runSnapshots, runHistoricalPrices, runOptions, fetchOptionsChain, runFundamentals, runInsiderTransactions, runNewsCollection, runIntegrityCheck, runDailyCollection, runEodRefresh, readUnionUniverseFromRedis, applyResolverEnvelope, adoptedUnionScope, _signalsConsumedScope, fillPricesAlpaca, fillPricesAlpacaBatch, _groupGapItems, _multiBarsChunkSize, _isAlpacaStockSymbol, fillPricesAlpacaCrypto, fillPricesFmpHistorical, runIntradaySnapshotPrices, _snapshotToPriceRow, loadQuarantineSet, isQuarantined, _quarantineSet, _eodFreshnessContext, _verifyEquityFreshness, _etParts, _optionsFlushThreshold, _shouldFlushOptions, _httpError, _classifyFmpError, _capScope, _inCycleOptionsEnabled, _insiderWalkScope, runInsiderStreamMerge, _fmpCallOutcome, _makeHeartbeat, _withPhasePing, runMarketPricesNonEquity, cryptoHealDays, _mergeGaps, _testHooks, SNAPSHOT_SOURCE, _snapshotSentinelPath };
