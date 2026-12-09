@@ -75,24 +75,28 @@ Already correct, unchanged: macro series (strict cut with release lags) and
 - Insider: `S_insider_drawdown_confirmation`, `S_microcap_insider_purchase_momentum`,
   `S12_insider`.
 - Sentiment: `S_news_sentiment_long_short`.
-- Financials (`aux['financials']`) consumers: `S10_quality_value`, `S_bankruptcy_risk_anomaly`,
+- Financials — the 23 strategies whose `requirements.json` lists `financials`:
   `S22_quality_momentum`, `S_3d_pca_characteristic_factors`,
   `S_ast_earnings_announcement_premium`,
   `S_ast_earnings_announcements_combined_with_stock_repurchases`,
-  `S_ast_rd_expenditures_and_stock_returns`, `S_ast_roa_effect_within_stocks`,
-  `S_bppp_bayesian_parametric_weights`, `S_ecf_bias_corrected_liquidity_premium` (+ `_tv2`),
-  `S_effective_rank_diversification_collapse`, `S_fama_french_anomaly_dissection`,
-  `S_graham_number_value_screen_tv2`, `S_micro_alpha_elastic_net`,
-  `S_pe_multiple_threshold_reversion_tv2`, `S_prism_vq_cross_section_factor`,
-  `S_ptree_panel_tangency`, `S_robust_min_variance_hedge`, `S_sparse_basis_pursuit_sdf`,
-  `S_value_momentum_everywhere`, plus any strategy whose `requirements.json` lists `financials`
-  (grep of `implementations/` for the word; the statement moves by one bar per quarter, so the
-  expected effect is small next to the event strategies).
+  `S_ast_rd_expenditures_and_stock_returns`, `S_ast_residual_momentum_factor`,
+  `S_ast_roa_effect_within_stocks`, `S_bppp_bayesian_parametric_weights`,
+  `S_br_quality_value_sma_crossover`, `S_characteristics_lasso_pricing`,
+  `S_fama_french_anomaly_dissection`, `S_graham_number_value_screen` (+ `_tv2`),
+  `S_long_term_price_reversal`, `S_micro_alpha_elastic_net`,
+  `S_microcap_insider_purchase_momentum`, `S_pe_multiple_threshold_reversion`,
+  `S_prism_vq_cross_section_factor`, `S_ptree_panel_tangency`, `S_sparse_basis_pursuit_sdf`,
+  `S_value_momentum_everywhere`, `s_idiosyncratic_vol_puzzle`, `s_price_earnings_momentum_drift`;
+  and four files that mention financials in code without declaring it (check before re-running):
+  `S_ecf_bias_corrected_liquidity_premium` (+ `_tv2`), `S_effective_rank_diversification_collapse`,
+  `S_robust_min_variance_hedge`. The statement moves by one bar per quarter, so the expected
+  effect is small next to the event strategies.
 - Their Monte Carlo verdicts and exit-search rows derive from those runs and are stale with them.
 
 ## Open items (not changed here)
 
-- **Live earnings freshness**: `earnings.parquet` is written by the ~16:15 ET collect only. An
+- **Live earnings freshness**: `earnings.parquet` appears to be written by the ~16:15 ET collect only
+  (file mtime 12-08 21:28Z when read 12-09 18:30Z — one observation). An
   after-close release whose actual is stamped after that collect is not on file at 15:00 ET on
   D+1, so live will not fire where the backtest does. A pre-15:00 ET earnings refresh closes it.
 - `S_ast_earnings_announcements_combined_with_stock_repurchases` reads the **realised** report

@@ -25,7 +25,7 @@ architecture see /README.md and /ARCHITECTURE.md.
   `{strategy_id, reason, until_run_after}`) forces all cells ineligible (rule `operator_hold`)
   until a primary run newer than `until_run_after` exists; fail-open, sleeves exempt.
 - STALE backtests (re-run before trusting): PEAD, the three insider strategies,
-  `S_news_sentiment_long_short`, every `aux['financials']` consumer (list in the findings note).
+  `S_news_sentiment_long_short`, the 23 `financials` consumers (list in the findings note).
 - Not changed: macro (already strict), `asof_align(same_day='after_close')`,
   `S_ast_earnings_announcements_combined_with_stock_repurchases` (realised report date used
   as the schedule — no point-in-time calendar history exists; see the note).
