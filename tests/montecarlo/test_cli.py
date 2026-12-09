@@ -1370,3 +1370,393 @@ def test_explicit_exit_search_re_searches_despite_live_row(xenv, capsys):
     assert calls["x_record"][0][1] in ("applied", "applied_verdict_regressed",
                                        "applied_unjudged")
     assert calls["x_record_rows"][0]["applied"] is True
+
+
+# ── Stage 3: --param-search / --param-search-backlog ───────────────────────
+PARAM_RE = re.compile(
+    r"^mc_param_search: strategies=\d+ candidate=\d+ applied=\d+ unjudged=\d+ regressed=\d+ "
+    r"keep_defaults=\d+ insufficient=\d+ interrupted=\d+ ineligible=\d+ errors=\d+ "
+    r"elapsed_s=\d+\.\d+$", re.M)
+
+
+def _param_line(out):
+    assert PARAM_RE.findall(out), out
+    return [l for l in out.splitlines() if l.startswith("mc_param_search:")][-1]
+
+
+@pytest.fixture
+def penv(env, monkeypatch):
+    cli, calls, state = env
+    ps = cli.param_search
+    calls.update({"p_elig": [], "p_plan": [], "p_search": [], "p_confirm": [], "p_record": []})
+    state.update({"p_ineligible": {}, "p_decision": {}, "p_raise": set(), "p_apply": {},
+                  "p_searches": [], "p_interrupt": set(), "p_confirm_window": False,
+                  "p_status": {}})
+    state["cfg"]["bh_critical_p"] = 0.01
+    state["clock"] = [datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)]   # off both windows
+    for k in ("OPENCLAW_MC_PARAM_VARIANTS", "OPENCLAW_MC_PARAM_BUDGET_MINS"):
+        monkeypatch.delenv(k, raising=False)
+
+    def elig(conn, sid):
+        calls["p_elig"].append(sid)
+        why = state["p_ineligible"].get(sid)
+        return (False, why) if why else (True, "ok")
+    monkeypatch.setattr(ps, "eligible", elig)
+
+    def plan(conn, sid, *, n_variants, budget_mins):
+        calls["p_plan"].append((sid, n_variants, budget_mins))
+        return {"strategy_id": sid, "base_run_id": "r-" + sid, "space": {"lb": [5, 60]},
+                "defaults": {"lb": 20}, "variants": [{"lb": 20 + i} for i in range(6)],
+                "universe_cap": None, "end_date": "2026-12-04", "start_date": "2016-04-11",
+                "est_minutes_per_run": state.get("p_est", 1.0), "fingerprint": "fp",
+                "n_planned": 6, "decision": None, "reasons": []}
+    monkeypatch.setattr(ps, "plan", plan)
+
+    def search(conn, sid, *, cfg, runner=None, window_hit=None):
+        calls["p_search"].append((sid, dict(cfg)))
+        if sid in state["p_raise"]:
+            raise MemoryError("variant blew up")
+        run = next((r["run_id"] for r in state["rows"] if r["sid"] == sid), None)
+        base = {"strategy_id": sid, "base_run_id": run, "reasons": [], "n_variants": 6,
+                "n_usable": 6, "defaults": {"lb": 20}, "defaults_sharpe": 0.5,
+                "candidate_sharpe": 0.9, "candidate": {"lb": 40}}
+        if sid in state["p_interrupt"] and window_hit is not None and window_hit(50):
+            return dict(base, decision="interrupted", candidate=None,   # CLI must supersede
+                        reasons=["interrupted:window after 2 variant(s)"])
+        return dict(base, decision=state["p_decision"].get(sid, "candidate"))
+    monkeypatch.setattr(ps, "search_strategy", search)
+
+    def confirm(conn, result, *, dry_run, allow_live, backtest=None, window_hit=None):
+        sid = result["strategy_id"]
+        calls["p_confirm"].append((sid, dry_run, allow_live))
+        out = dict(result, applied=False, new_run_id=None)
+        if state["p_status"].get(sid) == "approved" and not allow_live:
+            out["apply_reason"] = "live_requires_explicit"
+            return out
+        if state["p_confirm_window"] and window_hit is not None and window_hit(50):
+            out.update(decision="interrupted", apply_reason="window", superseded=True)
+            return out
+        if state["p_apply"].get(sid):
+            out.update(applied=True, decision="applied", new_run_id="new-" + sid,
+                       apply_reason="confirm_better", confirm_sharpe=0.95,
+                       confirm_n_trades=300, params_before=None)
+        else:
+            out.update(decision="confirm_rejected", apply_reason="confirm_not_better")
+        return out
+    monkeypatch.setattr(ps, "confirm_and_apply", confirm)
+
+    def record(conn, result):
+        calls["p_record"].append((result["strategy_id"], result.get("decision")))
+        calls.setdefault("p_record_rows", []).append(dict(result))
+        return len(calls["p_record"])
+    monkeypatch.setattr(ps, "record", record)
+    monkeypatch.setattr(cli, "_param_search_rows", lambda conn: list(state["p_searches"]))
+    monkeypatch.setattr(cli, "_sleep", lambda s: None)
+    return cli, calls, state
+
+
+def test_param_modes_are_exclusive():
+    cli = _load_cli()
+    for argv in (["--param-search", "S_ZZA", "--exit-search", "S_ZZB"],
+                 ["--param-search-backlog", "--all"],
+                 ["--param-search-backlog", "--param-search", "S_ZZA"],
+                 ["--param-search", "S_ZZA", "--strategy", "S_ZZB"]):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args(argv)
+    a = cli.build_parser().parse_args(["--param-search", "S_ZZA", "--param-search", "S_ZZB"])
+    assert a.param_search == ["S_ZZA", "S_ZZB"]
+
+
+def test_param_backlog_filter_pure():
+    cli = _load_cli()
+    prim = [{"sid": "S_ZZA", "run_id": "ra", "status": "approved", "sleeve": False},
+            {"sid": "S_ZZB", "run_id": "rb", "status": "approved", "sleeve": False},
+            {"sid": "S_ZZC", "run_id": "rc", "status": "pending_approval", "sleeve": False},
+            {"sid": "S_ZZD", "run_id": "rd", "status": "deprecated", "sleeve": False},
+            {"sid": "S_ZZP", "run_id": "rp", "status": "pending_approval", "sleeve": False},
+            {"sid": "S_ZZS", "run_id": "rs", "status": "approved", "sleeve": True}]
+    searches = [("S_ZZA", "ra", None),          # searched on the current run
+                ("S_ZZB", "old", "rb"),         # applied: created the current run
+                ("S_ZZC", "old", None)]         # searched an older run only
+    assert cli.param_backlog(prim, searches) == ["S_ZZC", "S_ZZP"]
+
+
+def test_param_backlog_sql_reads_live_param_rows_only():
+    cli = _load_cli()
+    sql = " ".join(cli._SQL_PARAM_SEARCHES.split())
+    assert "stage = 'param'" in sql and "NOT superseded" in sql
+    assert sql.upper().startswith("SELECT")
+
+
+def test_param_backlog_mode_selection(penv, capsys):
+    cli, calls, state = penv
+    state["p_searches"] = [("S_ZZA", "ra", None)]
+    assert cli.main(["--param-search-backlog", "--no-apply"]) == 0
+    # S_ZZA done; sleeve / deprecated out; pending_approval S_ZZC in
+    assert [s for s, _ in calls["p_search"]] == ["S_ZZB", "S_ZZC"]
+    assert calls["p_elig"] == ["S_ZZB", "S_ZZC"]
+    assert calls["p_confirm"] == []
+    assert calls["p_record"] == [("S_ZZB", "candidate"), ("S_ZZC", "candidate")]
+    assert "candidate=2" in _param_line(capsys.readouterr().out)
+
+
+def test_param_backlog_approved_allow_live_false(penv, capsys):
+    cli, calls, state = penv
+    state["p_status"] = {"S_ZZA": "approved", "S_ZZB": "approved"}
+    state["p_apply"] = {"S_ZZC": True}
+    assert cli.main(["--param-search-backlog"]) == 0
+    assert calls["p_confirm"] == [("S_ZZA", False, False), ("S_ZZB", False, False),
+                                  ("S_ZZC", False, False)]
+    assert calls["p_record"][:2] == [("S_ZZA", "candidate"), ("S_ZZB", "candidate")]
+    rows = calls["p_record_rows"]
+    assert rows[0]["apply_reason"] == "live_requires_explicit" and not rows[0].get("superseded")
+    line = _param_line(capsys.readouterr().out)
+    assert "candidate=3 applied=1" in line
+
+
+def test_param_explicit_allow_live_true_and_applied_digest(penv, capsys):
+    cli, calls, state = penv
+    state["p_status"] = {"S_ZZA": "approved"}
+    state["p_apply"] = {"S_ZZA": True}
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    assert calls["p_confirm"] == [("S_ZZA", False, True)]
+    assert calls["compute"] == ["S_ZZA"]               # verdict for the new primary run
+    assert calls["p_record"] == [("S_ZZA", "applied")]
+    line = _param_line(capsys.readouterr().out)
+    assert "candidate=1 applied=1 unjudged=0" in line
+    summary, lines = calls["digest"][-1]
+    assert summary.startswith("[MC param] mc_param_search:")
+    app = [l for l in lines if l.startswith("S_ZZA:")][0]
+    assert '{"lb": 20} -> {"lb": 40}' in app and "defaults 0.500->winner 0.900" in app
+    assert (Path(cli.LOG_DIR) / ".mc_validation.lock").exists()   # main lock was taken
+
+
+def test_param_main_lock_released_after_verdict(penv, monkeypatch):
+    cli, calls, state = penv
+    state["p_apply"] = {"S_ZZA": True, "S_ZZB": True}
+    monkeypatch.setattr(cli, "MAIN_LOCK_WAIT_S", 0.0)
+    handles, real = [], cli.acquire_lock
+
+    def tracking(path=None):
+        fh = real(path)
+        handles.append((Path(path or cli.LOCK_PATH).name, fh))
+        return fh
+    monkeypatch.setattr(cli, "acquire_lock", tracking)
+    main_free_during_search = []
+    orig_search = cli.param_search.search_strategy
+
+    def search(conn, sid, **kw):
+        fh = real(cli.LOCK_PATH)                        # main lock never held while searching
+        main_free_during_search.append(fh is not None)
+        if fh:
+            fh.close()
+        return orig_search(conn, sid, **kw)
+    monkeypatch.setattr(cli.param_search, "search_strategy", search)
+    held = []
+    orig_judge = cli._judge_new_run
+
+    def judge(conn, res, **kw):
+        held.append(real(cli.LOCK_PATH) is None)        # main lock held during the verdict
+        return orig_judge(conn, res, **kw)
+    monkeypatch.setattr(cli, "_judge_new_run", judge)
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB"]) == 0
+    assert main_free_during_search == [True, True] and held == [True, True]
+    mains = [fh for name, fh in handles if name == ".mc_validation.lock"]
+    assert len(mains) == 2 and all(fh.closed for fh in mains)
+
+
+def test_param_main_lock_timeout_applied_unjudged(penv, capsys, monkeypatch):
+    cli, calls, state = penv
+    state["p_apply"] = {"S_ZZA": True}
+    monkeypatch.setattr(cli, "MAIN_LOCK_WAIT_S", 0.0)
+    held = cli.acquire_lock()                           # a fleet run holds the main lock
+    try:
+        assert cli.main(["--param-search", "S_ZZA"]) == 0
+    finally:
+        held.close()
+    assert calls["compute"] == []
+    assert calls["p_record"] == [("S_ZZA", "applied_unjudged")]
+    row = calls["p_record_rows"][0]
+    assert row["applied"] is True and "busy" in row["new_run_verdict"]
+    line = _param_line(capsys.readouterr().out)
+    assert "applied=0 unjudged=1" in line
+    assert any("UNJUDGED" in l and "S_ZZA" in l for l in calls["digest"][-1][1])
+
+
+def test_param_main_lock_bounded_wait_polls(penv, monkeypatch):
+    cli, calls, state = penv
+    tries = {"n": 0}
+    real = cli.acquire_lock
+
+    def flaky(path=None):
+        tries["n"] += 1
+        return None if tries["n"] < 3 else real(path)
+    monkeypatch.setattr(cli, "acquire_lock", flaky)
+    fh = cli._acquire_main_lock_bounded(wait_s=60, poll_s=0)
+    assert fh is not None and tries["n"] == 3
+    fh.close()
+
+
+def test_param_interrupted_during_search_rc5_superseded(penv, capsys):
+    cli, calls, state = penv
+    state["p_interrupt"] = {"S_ZZA"}
+    state["clock"] = [datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 19, 0, tzinfo=timezone.utc)]
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB"]) == 5
+    assert [s for s, _ in calls["p_search"]] == ["S_ZZA"]
+    assert calls["p_record"] == [("S_ZZA", "interrupted")]
+    assert calls["p_record_rows"][0]["superseded"] is True
+    assert "interrupted=1" in _param_line(capsys.readouterr().out)
+
+
+def test_param_interrupted_before_confirm_rc5(penv, capsys):
+    cli, calls, state = penv
+    state["p_confirm_window"] = True
+    state["clock"] = [datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)]   # options window lead
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB"]) == 5
+    assert calls["p_record"] == [("S_ZZA", "interrupted")]
+    row = calls["p_record_rows"][0]
+    assert row["superseded"] is True and row["apply_reason"] == "window"
+    out = capsys.readouterr().out
+    assert "50-min lead" in out and "interrupted=1" in _param_line(out)
+
+
+def test_param_inside_window_rc5_nothing_run(penv):
+    cli, calls, state = penv
+    state["clock"] = [datetime(2026, 12, 7, 19, 0, tzinfo=timezone.utc)]   # 45 min before 19:45Z
+    assert cli.main(["--param-search-backlog"]) == 5
+    assert calls["p_search"] == [] and calls["p_record"] == []
+
+
+def test_param_force_window_runs(penv):
+    cli, calls, state = penv
+    state["clock"] = [datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)]
+    assert cli.main(["--param-search", "S_ZZA", "--force-window", "--no-apply"]) == 0
+    assert [s for s, _ in calls["p_search"]] == ["S_ZZA"]
+
+
+def test_param_lock_held_rc6(penv):
+    cli, calls, state = penv
+    held = cli.acquire_lock(Path(cli.LOG_DIR) / ".mc_param_search.lock")
+    try:
+        assert cli.main(["--param-search-backlog"]) == 6
+        assert cli.main(["--param-search", "S_ZZA"]) == 6
+        assert calls["p_search"] == []
+    finally:
+        held.close()
+
+
+def test_param_own_lock_independent_of_main_lock(penv):
+    cli, calls, state = penv
+    held = cli.acquire_lock()                           # main lock held: search still runs
+    try:
+        assert cli.main(["--param-search", "S_ZZA", "--no-apply"]) == 0
+        assert [s for s, _ in calls["p_search"]] == ["S_ZZA"]
+    finally:
+        held.close()
+
+
+def test_param_dry_run_plans_only_writes_nothing(penv, capsys):
+    cli, calls, state = penv
+    assert cli.main(["--param-search-backlog", "--dry-run"]) == 0
+    assert [p[0] for p in calls["p_plan"]] == ["S_ZZA", "S_ZZB", "S_ZZC"]
+    assert calls["p_search"] == [] and calls["p_confirm"] == [] and calls["p_record"] == []
+    assert calls["compute"] == [] and calls["persist"] == [] and calls["digest"] == []
+    assert not (Path(cli.LOG_DIR) / ".mc_validation.lock").exists()
+    out = capsys.readouterr().out
+    assert "S_ZZA: plan base_run=r-S_ZZA n_planned=6" in out and '  v00 {"lb": 20}' in out
+    assert "est_search_min=7" in out
+    assert "strategies=3" in _param_line(out)
+
+
+def test_param_budget_env_and_batch_stop(penv, capsys, monkeypatch):
+    cli, calls, state = penv
+    monkeypatch.setenv("OPENCLAW_MC_PARAM_VARIANTS", "8")
+    monkeypatch.setenv("OPENCLAW_MC_PARAM_BUDGET_MINS", "100")
+    state["p_est"] = 15.0                              # (6 + 1) × 15 = 105 min > 100 left
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB", "--no-apply"]) == 0
+    assert calls["p_search"] == [("S_ZZA", {"n_variants": 8, "budget_mins": 100})]
+    out = capsys.readouterr().out
+    assert "budget:" in out and "strategies=1" in _param_line(out)
+
+
+def test_param_budget_defaults(penv):
+    cli, calls, state = penv
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB", "--no-apply"]) == 0
+    assert [c for _, c in calls["p_search"]] == [{"n_variants": 16, "budget_mins": 300}] * 2
+
+
+def test_param_ineligible_counted_no_row(penv, capsys):
+    cli, calls, state = penv
+    state["p_ineligible"] = {"S_ZZA": "empty_param_space"}
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB", "--no-apply"]) == 0
+    assert [s for s, _ in calls["p_search"]] == ["S_ZZB"]
+    assert [r[0] for r in calls["p_record"]] == ["S_ZZB"]
+    out = capsys.readouterr().out
+    assert "S_ZZA: ineligible (empty_param_space)" in out
+    assert "ineligible=1" in _param_line(out)
+
+
+def test_param_decision_folding_and_errors(penv, capsys):
+    cli, calls, state = penv
+    state["p_decision"] = {"S_ZZB": "keep_defaults", "S_ZZC": "insufficient_budget"}
+    state["p_raise"] = {"S_ZZA"}
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB",
+                     "--param-search", "S_ZZC", "--param-search", "S_ZZDEP"]) == 0
+    assert calls["p_record"][:3] == [("S_ZZA", "error"), ("S_ZZB", "keep_defaults"),
+                                     ("S_ZZC", "insufficient_budget")]
+    assert calls["p_record_rows"][0]["superseded"] is True
+    line = _param_line(capsys.readouterr().out)
+    assert "keep_defaults=2" in line              # S_ZZDEP: confirm_rejected folds in
+    assert "insufficient=1" in line and "errors=1" in line and "strategies=4" in line
+
+
+def test_param_confirm_rejected_folds_into_keep_defaults(penv, capsys):
+    cli, calls, state = penv
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    assert calls["p_record"] == [("S_ZZA", "confirm_rejected")]
+    assert "candidate=1 applied=0 unjudged=0 regressed=0 keep_defaults=1" in \
+        _param_line(capsys.readouterr().out)
+
+
+def test_param_no_critical_p_refuses_before_confirm(penv, capsys):
+    cli, calls, state = penv
+    state["cfg"]["bh_critical_p"] = None
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    assert calls["p_confirm"] == []
+    row = calls["p_record_rows"][0]
+    assert row["apply_reason"] == "no_critical_p" and row["superseded"] is True
+
+
+def test_param_regressed_verdict_stays_applied(penv, capsys):
+    cli, calls, state = penv
+    state["p_apply"] = {"S_ZZA": True}
+    state["p"] = 0.5                                    # verdict computed but not pass
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    assert calls["p_record"] == [("S_ZZA", "applied_verdict_regressed")]
+    assert "applied=0 unjudged=0 regressed=1" in _param_line(capsys.readouterr().out)
+
+
+def test_param_summary_regex_matches_builder():
+    cli = _load_cli()
+    line = cli.param_summary_line({k: 0 for k in cli.PARAM_COUNT_KEYS}, 0, 1.23)
+    assert PARAM_RE.match(line) and line.endswith("elapsed_s=1.2")
+
+
+def test_param_unit_files_documented_not_installed():
+    svc = (ROOT / "docs/systemd/openclaw-mc-param-search.service").read_text()
+    tmr = (ROOT / "docs/systemd/openclaw-mc-param-search.timer").read_text()
+    assert "Type=oneshot" in svc
+    assert ("ExecStart=/usr/bin/python3 scripts/run_mc_validation.py --param-search-backlog"
+            in svc)
+    for k in ("WorkingDirectory=/root/openclaw", "Nice=19", "MemoryMax=5G",
+              "TimeoutStartSec=21600",
+              "Environment=PYTHONPATH=src PYTHONHASHSEED=0 NUMEXPR_MAX_THREADS=1"):
+        assert k in svc, k
+    assert "OnCalendar=Sun *-*-* 00:30:00 America/New_York" in tmr
+    assert "Persistent=false" in tmr
+    readme = (ROOT / "docs/systemd/README.md").read_text()
+    assert "openclaw-mc-param-search" in readme and "not installed" in readme

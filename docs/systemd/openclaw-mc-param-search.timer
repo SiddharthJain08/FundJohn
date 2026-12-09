@@ -1,0 +1,11 @@
+# DOCUMENTED ONLY — not installed, not enabled (Monte Carlo Stage 3, 2026-12-09).
+[Unit]
+Description=OpenClaw MC param-search backlog — Sundays 00:30 America/New_York
+
+[Timer]
+OnCalendar=Sun *-*-* 00:30:00 America/New_York
+Persistent=false
+Unit=openclaw-mc-param-search.service
+
+[Install]
+WantedBy=timers.target

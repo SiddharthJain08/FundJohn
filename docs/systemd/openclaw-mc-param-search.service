@@ -1,0 +1,19 @@
+# DOCUMENTED ONLY — not installed, not enabled (Monte Carlo Stage 3, 2026-12-09).
+# Installing / enabling it is an operator decision.
+[Unit]
+Description=OpenClaw — Monte Carlo Stage 3 signal-parameter search backlog (weekly)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/openclaw
+Environment=PYTHONPATH=src PYTHONHASHSEED=0 NUMEXPR_MAX_THREADS=1
+Nice=19
+MemoryMax=5G
+TimeoutStartSec=21600
+ExecStart=/usr/bin/python3 scripts/run_mc_validation.py --param-search-backlog
+StandardOutput=journal
+StandardError=journal
+# rc 5 = guarded window reached (row recorded superseded, resumes next run);
+# rc 6 = another param search holds logs/.mc_param_search.lock.
+SuccessExitStatus=5 6

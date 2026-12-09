@@ -53,6 +53,8 @@ installed only in-process cron rows exist; the `scheduled_jobs_overdue` system
 check (`src/system_checks/checks/scheduled_jobs.py`) judges whatever it sees.
 Mode-gated crons (registration gated in `cron-schedule.js`) keep WARNing for up to 30 days after a mode flip, until their last row ages out; this is expected.
 
+`openclaw-mc-param-search.service` / `.timer` (Monte Carlo Stage 3 param-search backlog, Sundays 00:30 ET) are documented here but not installed or enabled — operator decision.
+
 ## Crypto flow tick (in-process cron, not a systemd unit)
 `crypto-flow-tick` (`*/15 * * * *` UTC) is registered in `src/engine/cron-schedule.js` and runs only when
 `OPENCLAW_CRYPTO_FLOWS=1`; it spawns `timeout 840 python3 scripts/run_crypto_flow_tick.py` inside a

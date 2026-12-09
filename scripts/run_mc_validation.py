@@ -9,6 +9,36 @@
   run_mc_validation.py --resurrect SID --actor operator:<name>
   run_mc_validation.py (--exit-search SID ... | --exit-search-backlog)
                        [--no-apply] [--dry-run] [--limit N] [--force-window]
+  run_mc_validation.py (--param-search SID ... | --param-search-backlog)
+                       [--no-apply] [--dry-run] [--limit N] [--force-window]
+
+--param-search / --param-search-backlog (Stage 3): per strategy —
+            param_search.eligible (else `ineligible`, no row) → search_strategy
+            (variant backtests in capped worker processes, cached) → a
+            `candidate` gets ONE deferred-commit confirming run
+            (param_search.confirm_and_apply) → applied ⇒ the new primary run's
+            verdict through the single-strategy path, under the MAIN
+            validation lock taken with a bounded wait (MAIN_LOCK_WAIT_S, 10
+            min; timeout ⇒ `applied_unjudged`) and released right after →
+            a strategy_mc_searches row (stage='param'). Explicit
+            --param-search may apply to approved strategies; the backlog
+            (approved / pending_approval non-sleeve strategies whose current
+            primary run has no live param row as base_run_id or new_run_id)
+            applies to non-approved strategies only (an approved candidate is
+            recorded `candidate`, live_requires_explicit). Own lock
+            logs/.mc_param_search.lock (held ⇒ rc=6), so primary-run verdict
+            hooks keep running during a multi-hour search. Windows: both
+            exit-search windows, 50-min lead before each strategy, each
+            variant and the confirming run; an interruption is recorded
+            `interrupted` (superseded) ⇒ rc=5. Budget:
+            OPENCLAW_MC_PARAM_VARIANTS (16) per search,
+            OPENCLAW_MC_PARAM_BUDGET_MINS (300): no further strategy starts
+            once the remaining budget is under one estimated search
+            ((variants + 1) × est minutes per run). No usable stored critical
+            p ⇒ no confirm (`no_critical_p`, superseded). --dry-run runs only
+            eligible + plan (prints the variants and the estimate; no
+            backtest, no row, no digest). Summary `mc_param_search: …`,
+            digest `[MC param]` to #botjohn-log.
 
 --exit-search / --exit-search-backlog (Stage 2): per strategy — eligible
             (registry approved, not a sleeve, enforced MC verdict pass; else
@@ -135,7 +165,7 @@ for _p in (str(ROOT / "src"), str(ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from montecarlo import exit_search, gate, selfproof, verdict  # noqa: E402
+from montecarlo import exit_search, gate, param_search, selfproof, verdict  # noqa: E402
 
 LOG_DIR = ROOT / "logs"
 LOCK_PATH = LOG_DIR / ".mc_validation.lock"
@@ -153,11 +183,24 @@ EXIT_COUNT_KEYS = ("candidate", "at_edge", "applied", "unjudged", "regressed", "
                    "insufficient", "unsupported",
                    "ineligible", "errors")
 KEPT_LABEL = "error (kept previous verdict)"
+PARAM_LOCK_NAME = ".mc_param_search.lock"
+PARAM_LEAD_MIN = param_search.WINDOW_LEAD_MIN   # 50: before each strategy / variant / confirm
+PARAM_COUNT_KEYS = ("candidate", "applied", "unjudged", "regressed", "keep_defaults",
+                    "insufficient", "interrupted", "ineligible", "errors")
+PARAM_VARIANTS_ENV, PARAM_BUDGET_ENV = "OPENCLAW_MC_PARAM_VARIANTS", "OPENCLAW_MC_PARAM_BUDGET_MINS"
+PARAM_VARIANTS_DEFAULT, PARAM_BUDGET_DEFAULT = 16, 300
+MAIN_LOCK_WAIT_S, MAIN_LOCK_POLL_S = 600.0, 10.0
 
 _SQL_EXIT_SEARCHES = """
 SELECT strategy_id, base_run_id::text, new_run_id::text
   FROM strategy_mc_searches
  WHERE stage = 'exit' AND NOT superseded
+"""
+
+_SQL_PARAM_SEARCHES = """
+SELECT strategy_id, base_run_id::text, new_run_id::text
+  FROM strategy_mc_searches
+ WHERE stage = 'param' AND NOT superseded
 """
 
 _SQL_PRIMARY = """
@@ -240,6 +283,20 @@ def _exit_search_rows(conn) -> list:
         return [tuple(r) for r in cur.fetchall()]
     finally:
         cur.close()
+
+
+def _param_search_rows(conn) -> list:
+    """[(sid, base_run_id, new_run_id)] of every live (non-superseded) param search."""
+    cur = conn.cursor()
+    try:
+        cur.execute(_SQL_PARAM_SEARCHES)
+        return [tuple(r) for r in cur.fetchall()]
+    finally:
+        cur.close()
+
+
+def _sleep(s: float) -> None:
+    time.sleep(s)
 
 
 def _store_critical_p(conn, critical: float) -> None:
@@ -1115,6 +1172,284 @@ def run_exit_search(args) -> int:
         lock.close()
 
 
+def param_backlog(primary_rows: list, search_rows: list) -> list:
+    """Approved / pending_approval non-sleeve strategies whose CURRENT primary
+    run has no live param-search row (as base run, or as the run an applied
+    search created). param_search.eligible is checked per strategy afterwards."""
+    done = {}
+    for sid, base, new in search_rows:
+        done.setdefault(sid, set()).update(x for x in (base, new) if x)
+    return sorted(r["sid"] for r in primary_rows
+                  if r.get("status") in TARGET_STATUSES and not r.get("sleeve")
+                  and r.get("run_id") and str(r["run_id"]) not in done.get(r["sid"], set()))
+
+
+def param_summary_line(counts: dict, n: int, elapsed: float) -> str:
+    return ("mc_param_search: strategies=%d " % n
+            + " ".join(f"{k}={int(counts.get(k, 0))}" for k in PARAM_COUNT_KEYS)
+            + f" elapsed_s={elapsed:.1f}")
+
+
+def _canon_params(d) -> str:
+    return json.dumps(d, sort_keys=True, default=str) if d is not None else "-"
+
+
+def _param_line(res: dict) -> str:
+    bits = [f"{res['strategy_id']}: decision={res.get('decision')}",
+            f"variants={res.get('n_usable')}/{res.get('n_variants')}",
+            f"pbo={_f(res.get('pbo'), '.3f')}",
+            f"p_improve={_f(res.get('p_improve'), '.3f')}",
+            f"p_reality={_f(res.get('p_reality'), '.4f')}",
+            f"sharpe defaults {_f(res.get('defaults_sharpe'), '.3f')}->winner "
+            f"{_f(res.get('candidate_sharpe'), '.3f')}"]
+    if res.get("candidate"):
+        old = res.get("params_before") or res.get("defaults")
+        bits.append(f"params {_canon_params(old)} -> {_canon_params(res['candidate'])}")
+    if res.get("confirm_sharpe") is not None:
+        bits.append(f"confirm {_f(res.get('confirm_sharpe'), '.3f')} "
+                    f"n={res.get('confirm_n_trades')}")
+    if res.get("apply_reason"):
+        bits.append(f"apply={res['apply_reason']}")
+    if res.get("reasons"):
+        bits.append("(" + "; ".join(map(str, res["reasons"])) + ")")
+    return " ".join(bits)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name) or default)
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _acquire_main_lock_bounded(wait_s: float = None, poll_s: float = None):
+    """The main validation lock, polled until wait_s elapses (None = timeout)."""
+    wait_s = MAIN_LOCK_WAIT_S if wait_s is None else wait_s
+    poll_s = MAIN_LOCK_POLL_S if poll_s is None else poll_s
+    deadline = time.monotonic() + float(wait_s)
+    while True:
+        fh = acquire_lock(LOCK_PATH)
+        if fh is not None:
+            return fh
+        if time.monotonic() >= deadline:
+            return None
+        _sleep(max(0.0, min(float(poll_s), deadline - time.monotonic())))
+
+
+def _judge_param_run(conn, res: dict, *, args, cfg: dict, gate_mode: str) -> None:
+    """Verdict of the applied run, under the MAIN validation lock (bounded
+    wait, released right after). Lock timeout ⇒ `applied_unjudged`."""
+    main_lock = _acquire_main_lock_bounded()
+    if main_lock is None:
+        res["new_run_verdict"] = (f"error: main validation lock {LOCK_PATH} busy "
+                                  f"> {MAIN_LOCK_WAIT_S:.0f}s")
+        res["decision"] = "applied_unjudged"
+        res.setdefault("reasons", []).append(f"new_run_verdict={res['new_run_verdict']}")
+        return
+    try:
+        _judge_new_run(conn, res, args=args, cfg=cfg, gate_mode=gate_mode)
+    finally:
+        main_lock.close()
+
+
+def _count_param(counts: dict, dec) -> None:
+    key = {"applied": "applied", "applied_unjudged": "unjudged",
+           "applied_verdict_regressed": "regressed", "keep_defaults": "keep_defaults",
+           "confirm_rejected": "keep_defaults", "insufficient": "insufficient",
+           "insufficient_budget": "insufficient", "interrupted": "interrupted",
+           "ineligible": "ineligible", "error": "errors"}.get(dec)
+    if key:
+        counts[key] += 1
+
+
+def _param_dry_run(conn, sid: str, *, n_variants: int, budget_mins: int, counts: dict) -> str:
+    p = param_search.plan(conn, sid, n_variants=n_variants, budget_mins=budget_mins)
+    est_search = (len(p["variants"]) + 1) * float(p["est_minutes_per_run"])
+    print(f"{sid}: plan base_run={p['base_run_id']} n_planned={p['n_planned']} "
+          f"est_min_per_run={p['est_minutes_per_run']:g} est_search_min={est_search:g} "
+          f"universe_cap={p['universe_cap']} end_date={p['end_date']} "
+          f"decision={p['decision'] or 'search'}"
+          + (" (" + "; ".join(map(str, p["reasons"])) + ")" if p["reasons"] else ""),
+          flush=True)
+    for i, v in enumerate(p["variants"]):
+        print(f"  v{i:02d} {_canon_params(v)}", flush=True)
+    if p["decision"] == "insufficient_budget":
+        counts["insufficient"] += 1
+    return p["decision"] or "planned"
+
+
+def run_param_search(args) -> int:
+    """Stage 3 signal-parameter search: eligible → search (variant backtests,
+    capped workers) → (candidate) confirm + apply → record → (applied) verdict
+    of the new primary run under the main lock. Own lock (rc=6), windows
+    (rc=5), batch budget. --no-apply records the search only; --dry-run plans
+    only (no backtest, no row, no digest)."""
+    t0 = time.monotonic()
+    counts = {k: 0 for k in PARAM_COUNT_KEYS}
+    if _exit_window_hit(args, PARAM_LEAD_MIN):
+        _log(f"refusing to start inside the {EXIT_WINDOWS} "
+             f"({PARAM_LEAD_MIN}-min lead; use --force-window to override)")
+        print(param_summary_line(counts, 0, time.monotonic() - t0), flush=True)
+        return RC_WINDOW
+    lock_path = LOG_DIR / PARAM_LOCK_NAME
+    lock = acquire_lock(lock_path)
+    if lock is None:
+        _log(f"another param search holds {lock_path}; refusing (rc={RC_LOCKED})")
+        return RC_LOCKED
+    conn = _connect()
+    rc, done, lines, hit_lead = RC_OK, 0, [], []
+    try:
+        n_variants = _env_int(PARAM_VARIANTS_ENV, PARAM_VARIANTS_DEFAULT)
+        budget_mins = _env_int(PARAM_BUDGET_ENV, PARAM_BUDGET_DEFAULT)
+        cfg = verdict.load_cfg(conn)
+        gate_mode = resolve_gate_mode(conn, args)
+        backlog = bool(args.param_search_backlog)
+        if backlog:
+            sids = param_backlog(_primary_rows(conn), _param_search_rows(conn))
+            _log(f"backlog: {len(sids)} strategies without a param search for their "
+                 f"current primary run")
+        else:
+            sids = list(dict.fromkeys(args.param_search))
+        allow_live = not backlog
+        _log(f"budget {budget_mins} min, {n_variants} variants per search, "
+             f"allow_live={allow_live}")
+        scfg = {"n_variants": n_variants, "budget_mins": budget_mins}
+
+        def _hit(lead):
+            h = _exit_window_hit(args, lead)
+            if h:
+                hit_lead.append(lead)
+            return h
+
+        searched = 0
+        for sid in sids:
+            try:
+                ok, why = param_search.eligible(conn, sid)
+            except Exception as e:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                ok, why = False, f"eligibility lookup failed ({type(e).__name__}: {e})"
+            if not ok:
+                counts["ineligible"] += 1
+                done += 1
+                print(f"{sid}: ineligible ({why})", flush=True)
+                continue
+            if args.limit is not None and searched >= int(args.limit):
+                _log(f"--limit {args.limit} reached; remaining strategies not searched")
+                break
+            if args.dry_run:
+                searched += 1
+                done += 1
+                try:
+                    _param_dry_run(conn, sid, n_variants=n_variants, budget_mins=budget_mins,
+                                   counts=counts)
+                except Exception as e:  # noqa: BLE001
+                    counts["errors"] += 1
+                    print(f"{sid}: plan failed ({type(e).__name__}: {e})", flush=True)
+                continue
+            if _exit_window_hit(args, PARAM_LEAD_MIN):
+                _log(f"{EXIT_WINDOWS} ({PARAM_LEAD_MIN}-min lead) reached before {sid}: "
+                     f"stopping")
+                rc = RC_WINDOW
+                break
+            try:
+                p = param_search.plan(conn, sid, n_variants=n_variants, budget_mins=budget_mins)
+                est_search = ((len(p["variants"]) + 1) * float(p["est_minutes_per_run"])
+                              if p["variants"] else 0.0)
+            except Exception as e:  # noqa: BLE001 — search_strategy reports it as an error
+                est_search = 0.0
+                _log(f"{sid}: budget estimate unavailable ({type(e).__name__}: {e})")
+            remaining = budget_mins - (time.monotonic() - t0) / 60.0
+            if searched and remaining < est_search:
+                _log(f"budget: {remaining:.0f} min left < one estimated search "
+                     f"({est_search:.0f} min) before {sid}: stopping")
+                break
+            ts = time.monotonic()
+            searched += 1
+            res = None
+            try:
+                res = param_search.search_strategy(conn, sid, cfg=scfg, window_hit=_hit)
+                if res.get("decision") == "candidate":
+                    counts["candidate"] += 1
+                    if not args.no_apply:
+                        if not verdict.usable_critical_p(cfg.get("bh_critical_p")):
+                            res.update(decision="confirm_rejected", apply_reason="no_critical_p",
+                                       superseded=True, applied=False)
+                        else:
+                            res = param_search.confirm_and_apply(
+                                conn, res, dry_run=False, allow_live=allow_live,
+                                window_hit=_hit)
+                dec = res.get("decision")
+                if dec == "applied":
+                    _judge_param_run(conn, res, args=args, cfg=cfg, gate_mode=gate_mode)
+                    dec = res["decision"]
+                _count_param(counts, dec)
+                if dec == "interrupted":
+                    res["superseded"] = True
+                    rc = RC_WINDOW
+                if dec != "ineligible":
+                    param_search.record(conn, res)
+            except Exception as e:  # noqa: BLE001 — one strategy never aborts the batch
+                msg = f"{type(e).__name__}: {e}"[:500]
+                _log(f"{sid}: param search failed ({msg})")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                counts["errors"] += 1
+                err = {"strategy_id": sid, "decision": "error", "reasons": [msg]}
+                if res:          # keep what is known (an apply may already be committed)
+                    err.update({k: res.get(k) for k in res if k not in ("decision", "reasons")})
+                    err["decision"] = "error"
+                    err["reasons"] = list(res.get("reasons") or []) + [msg]
+                if not err.get("applied"):
+                    err["superseded"] = True      # a non-applied error never blocks the backlog
+                res = err
+                try:
+                    param_search.record(conn, res)
+                except Exception as e2:  # noqa: BLE001
+                    _log(f"{sid}: error row not recorded ({e2})")
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+            done += 1
+            ln = _param_line(res)
+            lines.append(ln)
+            print(ln + f" [{time.monotonic() - ts:.1f}s]", flush=True)
+            gc.collect()
+            if rc == RC_WINDOW:
+                lead_s = f"{hit_lead[-1]}-min lead" if hit_lead else "lead unknown"
+                _log(f"{EXIT_WINDOWS} ({lead_s}) reached during the param search of {sid}: "
+                     f"stopping (row recorded superseded)")
+                break
+        line = param_summary_line(counts, done, time.monotonic() - t0)
+        print(line, flush=True)
+        if not args.dry_run and done:
+            def _names(dec):
+                return [l.split(":", 1)[0] for l in lines if f"decision={dec} " in l + " "]
+            head = []
+            if _names("applied_unjudged"):
+                head.append("UNJUDGED (applied, new run has no verdict): "
+                            + ", ".join(_names("applied_unjudged")))
+            if _names("applied_verdict_regressed"):
+                head.append("REGRESSED (applied, new run's MC verdict is not pass): "
+                            + ", ".join(_names("applied_verdict_regressed")))
+            applied = [l for l in lines if "decision=applied" in l]
+            others = [l for l in lines if "decision=applied" not in l]
+            _post_digest("[MC param] " + line, head + applied + others)
+        return rc
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        lock.close()
+
+
 def run_resurrect(args) -> int:
     actor = args.actor or ""
     if not actor.startswith("operator:"):
@@ -1148,6 +1483,12 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--exit-search-backlog", action="store_true",
                       help="exit search every eligible strategy whose current primary run "
                            "has no live exit-search row")
+    mode.add_argument("--param-search", action="append", metavar="SID",
+                      help="Stage 3 signal-parameter search for SID (repeatable); always "
+                           "re-searches and may apply, approved strategies included")
+    mode.add_argument("--param-search-backlog", action="store_true",
+                      help="param search every eligible strategy whose current primary run "
+                           "has no live param-search row; applies to non-approved only")
     ap.add_argument("--actor", default=None, help="operator:<name> (required by --resurrect)")
     ap.add_argument("--no-gate", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -1180,6 +1521,8 @@ def main(argv=None) -> int:
         return run_all(args)
     if args.exit_search or args.exit_search_backlog:
         return run_exit_search(args)
+    if args.param_search or args.param_search_backlog:
+        return run_param_search(args)
     return run_strategies(args)
 
 
