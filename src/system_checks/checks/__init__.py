@@ -36,3 +36,4 @@ from . import activation_bench  # noqa: F401
 from . import mc_verdict_coverage  # noqa: F401
 from . import mc_exit_search_coverage  # noqa: F401
 from . import tuned_params_consistency  # noqa: F401
+from . import snapshot_bars_stale  # noqa: F401
