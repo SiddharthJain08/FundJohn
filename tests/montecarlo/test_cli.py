@@ -1678,7 +1678,9 @@ def test_param_budget_env_and_batch_stop(penv, capsys, monkeypatch):
     monkeypatch.setenv("OPENCLAW_MC_PARAM_BUDGET_MINS", "100")
     state["p_est"] = 15.0                              # (6 + 1) × 15 = 105 min > 100 left
     assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB", "--no-apply"]) == 0
-    assert calls["p_search"] == [("S_ZZA", {"n_variants": 8, "budget_mins": 100})]
+    assert [(sid, {k: c[k] for k in ("n_variants", "budget_mins")})
+            for sid, c in calls["p_search"]] == [("S_ZZA", {"n_variants": 8, "budget_mins": 100})]
+    assert calls["p_search"][0][1]["deadline"] > 0
     out = capsys.readouterr().out
     assert "budget:" in out and "strategies=1" in _param_line(out)
 
@@ -1686,7 +1688,10 @@ def test_param_budget_env_and_batch_stop(penv, capsys, monkeypatch):
 def test_param_budget_defaults(penv):
     cli, calls, state = penv
     assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB", "--no-apply"]) == 0
-    assert [c for _, c in calls["p_search"]] == [{"n_variants": 16, "budget_mins": 300}] * 2
+    assert [{k: c[k] for k in ("n_variants", "budget_mins")} for _, c in calls["p_search"]] \
+        == [{"n_variants": 16, "budget_mins": 300}] * 2
+    d = [c["deadline"] for _, c in calls["p_search"]]
+    assert d[0] == d[1]                                # one batch deadline
 
 
 def test_param_ineligible_counted_no_row(penv, capsys):

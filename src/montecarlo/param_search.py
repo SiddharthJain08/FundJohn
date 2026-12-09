@@ -289,6 +289,8 @@ VARIANT_TIMEOUT_S = 2700
 VARIANT_MEMORY_MAX = "4500M"
 WINDOW_LEAD_MIN = 50
 CACHE_DIR_ENV = "OPENCLAW_MC_PARAM_CACHE_DIR"
+CONFIRM_LOCK_TIMEOUT_MS = 30000
+CONFIRM_REPRO_TOL = 0.05       # |confirm − candidate variant| engine Sharpe, same vintage
 _SQL_PRIMARY = ("SELECT run_id::text, total_sharpe, end_date, start_date, config_json "
                 "FROM strategy_backtest_runs WHERE strategy_id = %s AND primary_window "
                 "ORDER BY run_at DESC LIMIT 1")
@@ -298,9 +300,10 @@ _DURATION_KEYS = ("elapsed_s", "duration_s", "runtime_s")
 class SearchInterrupted(Exception):
     """A guarded window or the deadline came up before an uncached variant."""
 
-    def __init__(self, reason: str, done: int):
+    def __init__(self, reason: str, done: int, series: list = None):
         super().__init__(f"{reason} after {done} variant(s)")
         self.reason, self.done = reason, done
+        self.series = list(series or [])
 
 
 def _log(msg: str) -> None:
@@ -317,6 +320,43 @@ def default_cache_dir():
     import os
     from pathlib import Path
     return Path(os.environ.get(CACHE_DIR_ENV) or (_repo_root() / "data/cache/mc_param_search"))
+
+
+_HEAD_SHA = None
+
+
+def _head_sha() -> str:
+    """Repo HEAD sha, read once per process ('unknown' on failure)."""
+    global _HEAD_SHA
+    if _HEAD_SHA is None:
+        import subprocess
+        try:
+            r = subprocess.run(["git", "-C", str(_repo_root()), "rev-parse", "HEAD"],
+                               capture_output=True, text=True, timeout=10)
+            _HEAD_SHA = (r.stdout or "").strip() if r.returncode == 0 else ""
+        except Exception:
+            _HEAD_SHA = ""
+        _HEAD_SHA = _HEAD_SHA or "unknown"
+    return _HEAD_SHA
+
+
+def code_identity(strategy_id: str) -> dict:
+    """{'code_sha': the strategy file's sha as config_json records it,
+    'head_sha': repo HEAD} — part of the variant cache key, so a cached
+    variant is never reused across code versions."""
+    from backtest import unified_backtest as ub
+    fp = ub.find_strategy_file(strategy_id)
+    try:
+        code = ub._code_sha(fp) if fp else "unknown"
+    except Exception:
+        code = "unknown"
+    return {"code_sha": code or "unknown", "head_sha": _head_sha()}
+
+
+def cache_fingerprint(space_fp: str, identity: dict) -> str:
+    payload = {"space": space_fp, "code_sha": identity.get("code_sha"),
+               "head_sha": identity.get("head_sha")}
+    return hashlib.sha1(_canon(payload).encode()).hexdigest()
 
 
 def _seed(base_run_id) -> int:
@@ -422,12 +462,15 @@ def plan(conn, strategy_id: str, *, n_variants: int, budget_mins: int) -> dict:
         raise ValueError(f"{strategy_id}: PARAM_SPACE problem {problems[0]}")
     defaults = cls().default_parameters()
     est = _est_minutes(pr["config"])
+    ident = code_identity(strategy_id)
+    sfp = space_fingerprint(space, defaults)
     n = int(min(int(n_variants), math.floor(float(budget_mins) / est)))
     out = {"strategy_id": strategy_id, "base_run_id": pr["run_id"], "space": space,
            "defaults": {k: defaults[k] for k in sorted(space)}, "variants": [],
            "universe_cap": _universe_cap(pr["config"]), "end_date": pr["end_date"],
            "start_date": pr["start_date"], "est_minutes_per_run": est,
-           "fingerprint": space_fingerprint(space, defaults), "n_planned": n,
+           "fingerprint": sfp, "cache_fingerprint": cache_fingerprint(sfp, ident),
+           "code_identity": ident, "n_planned": n,
            "decision": None, "reasons": []}
     if n < MIN_VARIANTS:
         out["decision"] = "insufficient_budget"
@@ -441,12 +484,13 @@ def plan(conn, strategy_id: str, *, n_variants: int, budget_mins: int) -> dict:
 def cache_path(plan: dict, params: dict, cache_dir):
     from pathlib import Path
     return (Path(cache_dir) / plan["strategy_id"] / str(plan["base_run_id"])
-            / plan["fingerprint"] / f"{variant_key(params)}.npz")
+            / plan["cache_fingerprint"] / f"{variant_key(params)}.npz")
 
 
 def load_cached(path, params: dict):
     """The series dict of a cached variant, or None (absent / unreadable /
-    written for different parameters)."""
+    written for different parameters / written before engine_sharpe,
+    parity_ok and status were stored)."""
     import os
     if not os.path.exists(path):
         return None
@@ -454,11 +498,17 @@ def load_cached(path, params: dict):
         with np.load(path, allow_pickle=False) as z:
             if str(z["params_json"]) != _canon(params):
                 return None
-            sh = float(z["sharpe"])
+            if not all(k in z.files for k in ("engine_sharpe", "parity_ok", "status")):
+                return None
+            sh, esh = float(z["sharpe"]), float(z["engine_sharpe"])
+            par = str(z["parity_ok"])
             return {"dates": z["dates"].astype("datetime64[D]"),
                     "returns": np.asarray(z["returns"], dtype=float),
                     "n_trades": int(z["n_trades"]),
                     "sharpe": sh if math.isfinite(sh) else None,
+                    "engine_sharpe": esh if math.isfinite(esh) else None,
+                    "parity_ok": {"true": True, "false": False}.get(par),
+                    "status": str(z["status"]) or None,
                     "elapsed_s": float(z["elapsed_s"])}
     except Exception as e:  # noqa: BLE001
         _log(f"cache {path} unreadable ({type(e).__name__}: {e}); re-running")
@@ -529,11 +579,14 @@ def default_runner(plan: dict, params: dict, out_path, *, timeout_s: int = VARIA
 
 def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadline=None) -> list:
     """One series dict (or None) per plan variant, serially. Cached variants
-    are loaded; before each uncached variant a window_hit(WINDOW_LEAD_MIN) or
-    a passed deadline (time.monotonic() seconds) raises SearchInterrupted —
-    finished variants stay cached for the retry."""
+    are loaded. Before each uncached variant: window_hit(WINDOW_LEAD_MIN) ⇒
+    SearchInterrupted('window'); less than one est_minutes_per_run left
+    before `deadline` (time.monotonic() seconds) ⇒ SearchInterrupted
+    ('deadline'). Either carries the finished series; finished variants stay
+    cached for the retry."""
     import time
     runner = runner or default_runner
+    est_s = float(plan.get("est_minutes_per_run") or DEFAULT_EST_MINUTES) * 60.0
     out = []
     for i, params in enumerate(plan["variants"]):
         path = cache_path(plan, params, cache_dir)
@@ -542,9 +595,9 @@ def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadlin
             out.append(s)
             continue
         if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
-            raise SearchInterrupted("window", i)
-        if deadline is not None and time.monotonic() >= deadline:
-            raise SearchInterrupted("deadline", i)
+            raise SearchInterrupted("window", i, out)
+        if deadline is not None and deadline - time.monotonic() < est_s:
+            raise SearchInterrupted("deadline", i, out)
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             ok = runner(plan, params, path, timeout_s=VARIANT_TIMEOUT_S)
@@ -558,12 +611,30 @@ def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadlin
     return out
 
 
+def _representative(s) -> bool:
+    """The rebuilt series stands for the engine run: parity not failed and
+    the row is not unsupported."""
+    return s is not None and s.get("parity_ok") is not False and s.get("status") != "unsupported"
+
+
+def _usable(s) -> bool:
+    return s is not None and int(s.get("n_trades") or 0) >= MIN_VARIANT_TRADES
+
+
 def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hit=None) -> dict:
-    """eligible → plan → run_variants → select. An interruption is returned
-    as decision 'interrupted' with superseded=True (never raised)."""
+    """eligible → plan → run_variants → select. A window hit is returned as
+    decision 'interrupted' with superseded=True (never raised). The wall
+    clock is capped at cfg['deadline'] (time.monotonic()) or start +
+    budget_mins·60: a truncated search selects on what finished when ≥
+    MIN_VARIANTS usable variants exist (reason budget_truncated), else
+    'insufficient_budget'."""
     import time
     t0 = time.monotonic()
     cfg = cfg or {}
+    budget_mins = int(cfg.get("budget_mins") or 300)
+    deadline = cfg.get("deadline")
+    if deadline is None:
+        deadline = t0 + budget_mins * 60.0
     base = {"strategy_id": strategy_id, "base_run_id": None, "n_variants": 0, "n_usable": 0,
             "fingerprint": None, "candidate": None, "grid": [], "pbo": None, "reasons": []}
 
@@ -575,26 +646,54 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
     if not ok:
         return _done({**base, "decision": "ineligible", "reasons": [why]})
     p = plan(conn, strategy_id, n_variants=int(cfg.get("n_variants") or 16),
-             budget_mins=int(cfg.get("budget_mins") or 300))
+             budget_mins=budget_mins)
     meta = {"base_run_id": p["base_run_id"], "fingerprint": p["fingerprint"],
+            "cache_fingerprint": p.get("cache_fingerprint"),
+            "code_identity": p.get("code_identity"),
             "n_variants": len(p["variants"]), "universe_cap": p["universe_cap"],
             "end_date": p["end_date"], "start_date": p["start_date"],
             "defaults": p["defaults"], "space": {k: list(v) for k, v in p["space"].items()},
             "est_minutes_per_run": p["est_minutes_per_run"]}
     if p["decision"]:
         return _done({**base, **meta, "decision": p["decision"], "reasons": list(p["reasons"])})
+    variants, extra = p["variants"], []
     try:
         series = run_variants(p, cache_dir=cfg.get("cache_dir") or default_cache_dir(),
-                              runner=runner, window_hit=window_hit, deadline=cfg.get("deadline"))
+                              runner=runner, window_hit=window_hit, deadline=deadline)
     except SearchInterrupted as e:
-        return _done({**base, **meta, "decision": "interrupted", "superseded": True,
-                      "reasons": [f"interrupted:{e.reason} after {e.done} variant(s)"]})
-    res = select(p["variants"], series, seed=_seed(p["base_run_id"]),
+        if e.reason == "window":
+            return _done({**base, **meta, "decision": "interrupted", "superseded": True,
+                          "reasons": [f"interrupted:window after {e.done} variant(s)"]})
+        series, variants = e.series, variants[:e.done]
+        n_ok = sum(1 for x in series if _usable(x) and _representative(x))
+        if n_ok < MIN_VARIANTS:
+            return _done({**base, **meta, "decision": "insufficient_budget",
+                          "n_variants": len(variants), "n_usable": n_ok,
+                          "reasons": [f"budget_truncated after {e.done} variant(s): "
+                                      f"{n_ok} usable < {MIN_VARIANTS}"]})
+        extra.append(f"budget_truncated after {e.done} of {len(p['variants'])} variant(s)")
+    meta["n_variants"] = len(variants)
+    eng = [None if x is None else x.get("engine_sharpe") for x in series]
+    meta["variant_sharpes_engine"] = eng
+    meta["variant_sharpes_rebuilt"] = [None if x is None else x.get("sharpe") for x in series]
+    meta["defaults_engine_sharpe"] = eng[0] if eng else None
+    if series and series[0] is not None and not _representative(series[0]):
+        return _done({**base, **meta, "decision": "insufficient",
+                      "reasons": extra + [f"series_unrepresentative parity_ok="
+                                          f"{series[0].get('parity_ok')} "
+                                          f"status={series[0].get('status')}"]})
+    excluded = [i for i, x in enumerate(series) if i and x is not None and not _representative(x)]
+    if excluded:
+        extra.append(f"excluded_unrepresentative={excluded}")
+    cols = [None if i in excluded else x for i, x in enumerate(series)]
+    res = select(variants, cols, seed=_seed(p["base_run_id"]),
                  n_bootstrap=int(cfg.get("n_bootstrap") or 5000),
                  n_reality=int(cfg.get("n_reality") or 2000), space=p["space"])
+    res["reasons"] = extra + list(res.get("reasons") or [])
     res = {**base, **res, **meta}
+    ci = res.get("candidate_idx")
+    res["candidate_engine_sharpe"] = eng[ci] if ci is not None and ci < len(eng) else None
     res["n_usable"] = int(sum(1 for g in res.get("grid") or [] if g.get("usable")))
-    res["variant_sharpes_engine"] = [None if s is None else s.get("sharpe") for s in series]
     return _done(res)
 
 
@@ -613,7 +712,8 @@ def _confirm_backtest(strategy_id: str, *, strategy_params: dict, universe_cap=N
     import os
     import psycopg2
     from backtest import unified_backtest as ub
-    c = psycopg2.connect(os.environ["POSTGRES_URI"])
+    c = psycopg2.connect(os.environ["POSTGRES_URI"],
+                         options=f"-c lock_timeout={CONFIRM_LOCK_TIMEOUT_MS}")
     try:
         run_id, metrics = ub.run_backtest(
             strategy_id, conn=c, commit=False, return_metrics=True,
@@ -631,11 +731,14 @@ def _confirm_backtest(strategy_id: str, *, strategy_params: dict, universe_cap=N
 def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, backtest=None,
                       window_hit=None) -> dict:
     """Candidate only. ONE deferred-commit confirming run with the candidate
-    parameters (same universe cap / end date as the variants); accepted iff
-    confirm Sharpe − defaults Sharpe ≥ APPLY_MIN_DELTA on ≥ MIN_VARIANT_TRADES
-    trades ⇒ the tuned row is written on the SAME connection and committed
-    with the new primary run (atomic). Reject / exception ⇒ rollback,
-    nothing written."""
+    parameters (same universe cap / end date as the variants). Every Sharpe
+    compared here is the ENGINE's (run_backtest metrics) of the same data
+    vintage: the confirm must reproduce the candidate variant (|Δ| ≤
+    CONFIRM_REPRO_TOL, else confirm_not_reproducible) and beat variant 0 by
+    ≥ APPLY_MIN_DELTA on ≥ MIN_VARIANT_TRADES trades ⇒ the tuned row is
+    written on the SAME connection and committed with the new primary run
+    (atomic). Reject / exception ⇒ rollback, nothing written. The new run
+    keeps the base run's end date by design (base_end_date in its notes)."""
     from execution import backtest_coupled_recs as bcr
     from montecarlo import exit_search as es
     from montecarlo import gate
@@ -644,7 +747,8 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     out = dict(result)
     out["reasons"] = list(out.get("reasons") or [])
     out.update({"applied": False, "new_run_id": None, "confirm_sharpe": None,
-                "apply_reason": None})
+                "confirm_vs_variant_delta": None, "apply_reason": None,
+                "base_end_date": out.get("end_date")})
     if out.get("decision") != "candidate":
         out["apply_reason"] = "not_candidate"
         return out
@@ -672,10 +776,12 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
         out["superseded"] = True
         return _refuse("window", decision="interrupted")
-    base = out.get("defaults_sharpe")
+    base, cand_eng = out.get("defaults_engine_sharpe"), out.get("candidate_engine_sharpe")
     if base is None:
-        return _refuse("no_defaults_sharpe")
-    base = float(base)
+        return _refuse("no_defaults_engine_sharpe")
+    if cand_eng is None:
+        return _refuse("no_candidate_engine_sharpe")
+    base, cand_eng = float(base), float(cand_eng)
 
     backtest = backtest or _confirm_backtest
     c, run_id = None, None
@@ -687,12 +793,20 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
         cs = None if cs is None else float(cs)
         n = int((metrics or {}).get("total_trades") or 0)
         out["confirm_sharpe"], out["confirm_n_trades"] = cs, n
-        if cs is None or not (cs - base >= APPLY_MIN_DELTA and n >= MIN_VARIANT_TRADES):
+        if cs is None:
+            c.rollback()
+            return _refuse("confirm_not_better")
+        out["confirm_vs_variant_delta"] = dv = cs - cand_eng
+        if abs(dv) > CONFIRM_REPRO_TOL:
+            c.rollback()
+            _log(f"{sid}: confirm {cs:.3f} vs candidate variant {cand_eng:.3f} -> not reproducible")
+            return _refuse("confirm_not_reproducible")
+        if not (cs - base >= APPLY_MIN_DELTA and n >= MIN_VARIANT_TRADES):
             c.rollback()
             _log(f"{sid}: confirm {base:.3f}->{cs} n={n} -> reject")
             return _refuse("confirm_not_better")
         note = (f"mc param search: {_canon(cand)} confirm {base:.3f}->{cs:.3f} n={n} "
-                f"(base run {out.get('base_run_id')})")
+                f"(base run {out.get('base_run_id')}, base_end_date {out.get('base_end_date')})")
         cur = c.cursor()
         try:
             prior = tuned_params.set_params(cur, sid, cand, actor=ACTOR, reason=note,
@@ -708,7 +822,6 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
         if c is not None:
             _rollback(c)
         _log(f"{sid}: confirm/apply failed ({msg}); rolled back")
-        out["superseded"] = True
         return _refuse(f"confirm_error: {msg}", decision="error")
     finally:
         if c is not None:
@@ -733,7 +846,10 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     return out
 
 
-_CHOSEN_KEYS = ("candidate_idx", "defaults_sharpe", "candidate_sharpe", "p_improve",
+_CHOSEN_KEYS = ("candidate_idx", "defaults_sharpe", "candidate_sharpe",
+                "defaults_engine_sharpe", "candidate_engine_sharpe", "confirm_vs_variant_delta",
+                "base_end_date", "cache_fingerprint", "code_identity",
+                "variant_sharpes_rebuilt", "p_improve",
                 "p_reality", "n_variants", "n_usable", "fingerprint", "universe_cap",
                 "end_date", "start_date", "est_minutes_per_run", "elapsed_s", "space",
                 "confirm_sharpe", "confirm_n_trades", "apply_reason", "new_run_verdict",

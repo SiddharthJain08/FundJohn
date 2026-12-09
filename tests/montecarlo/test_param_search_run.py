@@ -83,10 +83,11 @@ def worker():
     return _load_worker()
 
 
-def _ss(run_id, n=40):
+def _ss(run_id, n=40, parity_ok=True, status=None):
     dates = [f"2026-01-{d:02d}" for d in range(1, 21)]
     row = types.SimpleNamespace(trades=[{}] * n, dates=dates,
-                                returns=np.linspace(-0.01, 0.02, 20), sharpe=1.25)
+                                returns=np.linspace(-0.01, 0.02, 20), sharpe=1.25,
+                                parity_ok=parity_ok, status=status)
     return types.SimpleNamespace(run_id=run_id, rows={"ALL": row})
 
 
@@ -125,6 +126,8 @@ def test_worker_success_rolls_back_never_commits_and_npz_roundtrips(worker, wenv
     assert [x[0] for x in wenv["calls"]] == ["run_backtest", "series"]
     s = ps.load_cached(out, params)
     assert s["n_trades"] == 40 and s["sharpe"] == pytest.approx(1.25)
+    assert s["engine_sharpe"] == pytest.approx(1.2)          # run_backtest's own metric
+    assert s["parity_ok"] is True and s["status"] is None
     assert s["dates"].dtype == np.dtype("datetime64[D]") and len(s["dates"]) == 20
     np.testing.assert_allclose(s["returns"], np.linspace(-0.01, 0.02, 20))
     assert ps.load_cached(out, {"a": 4, "b": 0.5}) is None      # other params: miss
@@ -156,7 +159,8 @@ def test_worker_series_of_another_run_fails(worker, wenv, tmp_path):
 
 # ── run_variants ───────────────────────────────────────────────────────────
 def _plan(fp="f1", base=BASE, n=4):
-    return {"strategy_id": SID, "base_run_id": base, "fingerprint": fp,
+    return {"strategy_id": SID, "base_run_id": base, "fingerprint": "space-fp",
+            "cache_fingerprint": fp, "est_minutes_per_run": 15.0,
             "variants": [{"a": i} for i in range(1, n + 1)], "universe_cap": None,
             "end_date": "2026-11-30"}
 
@@ -167,7 +171,8 @@ def _writer(worker, calls, fail=()):
         if params["a"] in fail:
             return False
         worker.write_npz(out_path, dates=["2026-01-02", "2026-01-05"], returns=[0.01, -0.02],
-                         n_trades=50, sharpe=0.3, elapsed_s=1.0, params=params)
+                         n_trades=50, sharpe=0.3, elapsed_s=1.0, params=params,
+                         engine_sharpe=0.31, parity_ok=True, status=None)
         return True
     return runner
 
@@ -295,6 +300,7 @@ def penv(monkeypatch):
           "verdict_kw": None}
     monkeypatch.setattr(ps, "_primary_run", lambda conn, sid: st["primary"])
     monkeypatch.setattr(ps, "strategy_class", lambda sid: st["cls"])
+    monkeypatch.setattr(ps, "code_identity", lambda sid: {"code_sha": "c1", "head_sha": "h1"})
     monkeypatch.setattr(gate, "_registry", lambda conn, sid: st["registry"])
 
     def sv(conn, sid, **kw):
@@ -389,7 +395,8 @@ def test_search_strategy_passes_space_and_seed(penv, monkeypatch, tmp_path, work
 def _writer_any(worker):
     def runner(plan, params, out_path, timeout_s=None):
         worker.write_npz(out_path, dates=["2026-01-02"], returns=[0.0], n_trades=50,
-                         sharpe=0.1, elapsed_s=1.0, params=params)
+                         sharpe=0.1, elapsed_s=1.0, params=params,
+                         engine_sharpe=0.1 + params["a"] / 100.0, parity_ok=True, status=None)
         return True
     return runner
 
@@ -416,6 +423,7 @@ def cand(**kw):
     r = {"strategy_id": SID, "base_run_id": BASE, "decision": "candidate", "reasons": [],
          "candidate": {"a": 9, "b": 0.3}, "defaults": {"a": 5, "b": 0.5},
          "defaults_sharpe": 0.5, "candidate_sharpe": 0.9, "universe_cap": "tier_liquid",
+         "defaults_engine_sharpe": 0.5, "candidate_engine_sharpe": 0.72,
          "end_date": "2026-11-30", "grid": [], "pbo": 0.1}
     r.update(kw)
     return r
@@ -477,13 +485,13 @@ def test_confirm_accept_reassigns_chosen_tier(aenv):
     assert res["applied"] and aenv["reassign"] == [SID] and res["reassign_rc"] == 0
 
 
-@pytest.mark.parametrize("metrics", [{"sharpe": 0.59, "total_trades": 200},
-                                     {"sharpe": 0.9, "total_trades": 29},
-                                     {"sharpe": None, "total_trades": 200}])
-def test_confirm_reject_rolls_back_no_set_params(aenv, metrics):
+@pytest.mark.parametrize("metrics,cand_eng", [({"sharpe": 0.59, "total_trades": 200}, 0.58),
+                                              ({"sharpe": 0.72, "total_trades": 29}, 0.72),
+                                              ({"sharpe": None, "total_trades": 200}, 0.72)])
+def test_confirm_reject_rolls_back_no_set_params(aenv, metrics, cand_eng):
     aenv["metrics"] = metrics
-    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
-                               backtest=aenv["backtest"])
+    res = ps.confirm_and_apply(FakeConn(), cand(candidate_engine_sharpe=cand_eng),
+                               dry_run=False, allow_live=False, backtest=aenv["backtest"])
     assert res["applied"] is False and res["decision"] == "confirm_rejected"
     assert res["apply_reason"] == "confirm_not_better"
     assert not [e for e in aenv["events"] if not isinstance(e, str)]
@@ -498,6 +506,7 @@ def test_confirm_backtest_raising_recorded(aenv):
                                backtest=aenv["backtest"])
     assert res["decision"] == "error" and res["applied"] is False
     assert "OOM" in res["apply_reason"] and aenv["events"] == []
+    assert not res.get("superseded")          # a deterministic error is not retried forever
 
 
 def test_confirm_set_params_raising_rolls_back(aenv):
@@ -599,3 +608,256 @@ def test_param_record_interrupted_touches_no_other_row():
     ps.record(conn, cand(decision="interrupted", superseded=True))
     assert len(conn.sql) == 1 and conn.sql[0][0].startswith("INSERT INTO strategy_mc_searches")
     assert conn.sql[0][1][-2] is True
+
+
+# ── fix round 1 ────────────────────────────────────────────────────────────
+def test_worker_stores_parity_and_status(worker, wenv, tmp_path, monkeypatch):
+    monkeypatch.setattr(worker.series, "load_strategy_series",
+                        lambda conn, sid, **kw: _ss("run-v", parity_ok=False, status="unsupported"))
+    out = tmp_path / "v.npz"
+    assert worker.run(SID, {"a": 1}, out) == 0
+    s = ps.load_cached(out, {"a": 1})
+    assert s["parity_ok"] is False and s["status"] == "unsupported"
+
+
+def test_old_npz_without_engine_fields_is_a_miss(tmp_path):
+    out = tmp_path / "old.npz"
+    with open(out, "wb") as fh:
+        np.savez(fh, dates=np.array(["2026-01-02"], dtype="datetime64[D]"),
+                 returns=np.array([0.0]), n_trades=np.int64(50), sharpe=np.float64(0.1),
+                 elapsed_s=np.float64(1.0), params_json=np.array(ps._canon({"a": 1})))
+    assert ps.load_cached(out, {"a": 1}) is None
+
+
+def test_cache_fingerprint_covers_code_and_head(monkeypatch, tmp_path, worker):
+    a = ps.cache_fingerprint("sfp", {"code_sha": "c1", "head_sha": "h1"})
+    assert a != ps.cache_fingerprint("sfp", {"code_sha": "c2", "head_sha": "h1"})
+    assert a != ps.cache_fingerprint("sfp", {"code_sha": "c1", "head_sha": "h2"})
+    assert a == ps.cache_fingerprint("sfp", {"code_sha": "c1", "head_sha": "h1"})
+    calls = []
+    ps.run_variants(_plan(fp=a), cache_dir=tmp_path, runner=_writer(worker, calls))
+    b = ps.cache_fingerprint("sfp", {"code_sha": "c2", "head_sha": "h1"})
+    ps.run_variants(_plan(fp=b), cache_dir=tmp_path, runner=_writer(worker, calls))
+    assert calls == [1, 2, 3, 4] * 2
+
+
+def test_code_identity_uses_engine_code_sha(monkeypatch):
+    from backtest import unified_backtest as ub
+    monkeypatch.setattr(ub, "find_strategy_file", lambda sid: "/x/S_ZZT1.py")
+    monkeypatch.setattr(ub, "_code_sha", lambda fp: "sha-of-" + fp)
+    monkeypatch.setattr(ps, "_HEAD_SHA", "headsha")
+    assert ps.code_identity(SID) == {"code_sha": "sha-of-/x/S_ZZT1.py", "head_sha": "headsha"}
+
+
+def test_plan_cache_fingerprint_and_pure_space_fp(penv, monkeypatch):
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    sp, _ = ps.parse_space(penv["cls"])
+    assert p["fingerprint"] == ps.space_fingerprint(sp, penv["cls"]().default_parameters())
+    assert p["cache_fingerprint"] == ps.cache_fingerprint(p["fingerprint"],
+                                                          {"code_sha": "c1", "head_sha": "h1"})
+    monkeypatch.setattr(ps, "code_identity", lambda sid: {"code_sha": "c9", "head_sha": "h1"})
+    q = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    assert q["fingerprint"] == p["fingerprint"] and q["cache_fingerprint"] != p["cache_fingerprint"]
+
+
+def _series_writer(worker, per):
+    """per(i_param_a) -> dict overrides (parity_ok/status/n_trades/engine_sharpe)."""
+    def runner(plan, params, out_path, timeout_s=None):
+        kw = dict(n_trades=50, sharpe=0.1, engine_sharpe=0.2, parity_ok=True, status=None)
+        kw.update(per(params) or {})
+        worker.write_npz(out_path, dates=["2026-01-02"], returns=[0.0], elapsed_s=1.0,
+                         params=params, **kw)
+        return True
+    return runner
+
+
+def _cap_select(monkeypatch, seen):
+    def sel(variants, series, *, seed, n_bootstrap, n_reality, space):
+        seen.update(variants=variants, series=series)
+        return {"decision": "keep_defaults", "reasons": ["defaults_are_best"],
+                "candidate": None, "candidate_idx": None,
+                "grid": [{"usable": s is not None} for s in series], "pbo": 0.5}
+    monkeypatch.setattr(ps, "select", sel)
+
+
+def test_search_defaults_unrepresentative_is_insufficient(penv, monkeypatch, tmp_path, worker):
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    p0 = ps.plan(FakeConn(), SID, n_variants=6, budget_mins=300)["variants"][0]
+    runner = _series_writer(worker, lambda pr: {"parity_ok": False} if pr == p0 else None)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6},
+                             runner=runner)
+    assert res["decision"] == "insufficient" and "series_unrepresentative" in res["reasons"][0]
+    assert seen == {} and not res.get("superseded")
+
+
+def test_search_unsupported_defaults_is_insufficient(penv, monkeypatch, tmp_path, worker):
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    runner = _series_writer(worker, lambda pr: {"status": "unsupported"})
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6},
+                             runner=runner)
+    assert res["decision"] == "insufficient" and seen == {}
+
+
+def test_search_unrepresentative_variant_excluded(penv, monkeypatch, tmp_path, worker):
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    vs = ps.plan(FakeConn(), SID, n_variants=7, budget_mins=300)["variants"]
+    runner = _series_writer(worker, lambda pr: {"parity_ok": False} if pr == vs[3] else None)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 7},
+                             runner=runner)
+    assert seen["series"][3] is None
+    assert all(seen["series"][i] is not None for i in (0, 1, 2, 4, 5, 6))
+    assert any(r.startswith("excluded_unrepresentative=[3]") for r in res["reasons"])
+    assert res["variant_sharpes_engine"][3] == 0.2      # still recorded
+
+
+def test_search_engine_sharpes_carried(penv, monkeypatch, tmp_path, worker):
+    vs = ps.plan(FakeConn(), SID, n_variants=6, budget_mins=300)["variants"]
+
+    def sel(variants, series, **kw):
+        return {"decision": "candidate", "reasons": [], "candidate": variants[2],
+                "candidate_idx": 2, "grid": [{"usable": True}] * 6, "pbo": 0.1,
+                "defaults_sharpe": 0.4, "candidate_sharpe": 0.9}
+    monkeypatch.setattr(ps, "select", sel)
+    eng = {ps.variant_key(v): 0.3 + i / 10 for i, v in enumerate(vs)}
+    runner = _series_writer(worker, lambda pr: {"engine_sharpe": eng[ps.variant_key(pr)]})
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6},
+                             runner=runner)
+    assert res["defaults_engine_sharpe"] == pytest.approx(0.3)
+    assert res["candidate_engine_sharpe"] == pytest.approx(0.5)
+
+
+def test_confirm_not_reproducible(aenv):
+    aenv["metrics"] = {"sharpe": 0.8, "total_trades": 200}       # candidate variant 0.72
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "confirm_rejected"
+    assert res["apply_reason"] == "confirm_not_reproducible"
+    assert res["confirm_vs_variant_delta"] == pytest.approx(0.08)
+    assert aenv["cconn"].commits == 0 and aenv["cconn"].rollbacks >= 1
+    assert not [e for e in aenv["events"] if not isinstance(e, str)]
+
+
+def test_confirm_uses_engine_sharpes_not_rebuilt(aenv):
+    # rebuilt defaults_sharpe would allow it (0.7 − 0.3), the engine one does not (0.7 − 0.65)
+    aenv["metrics"] = {"sharpe": 0.7, "total_trades": 200}
+    res = ps.confirm_and_apply(FakeConn(), cand(defaults_sharpe=0.3, defaults_engine_sharpe=0.65),
+                               dry_run=False, allow_live=False, backtest=aenv["backtest"])
+    assert res["apply_reason"] == "confirm_not_better" and res["applied"] is False
+
+
+def test_confirm_missing_engine_sharpe_refused(aenv):
+    res = ps.confirm_and_apply(FakeConn(), cand(defaults_engine_sharpe=None), dry_run=False,
+                               allow_live=False, backtest=aenv["backtest"])
+    assert res["apply_reason"] == "no_defaults_engine_sharpe" and aenv["bt"] == []
+
+
+def test_confirm_notes_and_chosen_carry_base_end_date(aenv):
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["applied"] and res["base_end_date"] == "2026-11-30"
+    note_sql = [p for q, p in aenv["cconn"].sql if q.startswith("UPDATE strategy_backtest_runs")]
+    assert "base_end_date 2026-11-30" in note_sql[0][0]
+    assert "base_end_date 2026-11-30" in aenv["events"][0][3]["reason"]
+    conn = FakeConn(results=[[], [(1,)]])
+    ps.record(conn, res)
+    ch = conn.sql[1][1][5].adapted
+    assert ch["base_end_date"] == "2026-11-30" and ch["confirm_vs_variant_delta"] is not None
+    assert ch["defaults_engine_sharpe"] == 0.5 and ch["candidate_engine_sharpe"] == 0.72
+
+
+def test_confirm_connection_lock_timeout(monkeypatch):
+    import psycopg2
+    from backtest import unified_backtest as ub
+    seen = {}
+
+    def connect(uri, **kw):
+        seen.update(kw)
+        return FakeConn()
+    monkeypatch.setenv("POSTGRES_URI", "postgresql://fake/none")
+    monkeypatch.setattr(psycopg2, "connect", connect)
+    monkeypatch.setattr(ub, "run_backtest", lambda sid, **kw: ("r", {"sharpe": 1.0}))
+    c, rid, m = ps._confirm_backtest(SID, strategy_params={"a": 1})
+    assert "lock_timeout=30000" in seen["options"] and rid == "r"
+
+
+def test_worker_connection_options(worker, monkeypatch):
+    import psycopg2
+    seen = {}
+    monkeypatch.setenv("POSTGRES_URI", "postgresql://fake/none")
+    monkeypatch.setattr(psycopg2, "connect", lambda uri, **kw: seen.update(kw) or FakeConn())
+    worker._connect()
+    assert "lock_timeout=30000" in seen["options"]
+    assert "idle_in_transaction_session_timeout=600000" in seen["options"]
+
+
+def test_run_variants_deadline_needs_one_run_left(worker, tmp_path, monkeypatch):
+    import time
+    calls = []
+    now = time.monotonic()
+    with pytest.raises(ps.SearchInterrupted) as ei:        # 10 min left < 15 min per run
+        ps.run_variants(_plan(), cache_dir=tmp_path, runner=_writer(worker, calls),
+                        deadline=now + 600)
+    assert ei.value.reason == "deadline" and calls == [] and ei.value.series == []
+
+
+def _clock(monkeypatch, step_s):
+    """time.monotonic advancing step_s per runner call."""
+    import time
+    t = {"now": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: t["now"])
+    return t
+
+
+def test_search_budget_truncated_selects_on_finished(penv, monkeypatch, tmp_path, worker):
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    t = _clock(monkeypatch, 0)
+    base = _series_writer(worker, lambda pr: None)
+
+    def runner(plan, params, out_path, timeout_s=None):
+        t["now"] += 15 * 60                                   # one estimated run each
+        return base(plan, params, out_path)
+    # 16 planned, deadline = start + 100 min ⇒ 6 variants fit (6 × 15 = 90, 10 min left < 15)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 16,
+                                                   "budget_mins": 300,
+                                                   "deadline": 1000.0 + 100 * 60},
+                             runner=runner)
+    assert len(seen["variants"]) == 6 and len(seen["series"]) == 6
+    assert res["n_variants"] == 6 and res["decision"] == "keep_defaults"
+    assert res["reasons"][0].startswith("budget_truncated after 6 of 16")
+    assert not res.get("superseded")
+
+
+def test_search_budget_truncated_too_few_is_insufficient_budget(penv, monkeypatch, tmp_path,
+                                                                 worker):
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    t = _clock(monkeypatch, 0)
+    base = _series_writer(worker, lambda pr: None)
+
+    def runner(plan, params, out_path, timeout_s=None):
+        t["now"] += 15 * 60
+        return base(plan, params, out_path)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 16,
+                                                   "budget_mins": 300,
+                                                   "deadline": 1000.0 + 50 * 60},
+                             runner=runner)
+    assert res["decision"] == "insufficient_budget" and seen == {}
+    assert "budget_truncated after 3" in res["reasons"][0] and not res.get("superseded")
+
+
+def test_search_default_deadline_is_budget(penv, monkeypatch, tmp_path):
+    import time
+    seen = {}
+
+    def rv(plan, *, cache_dir, runner, window_hit, deadline):
+        seen["deadline"] = deadline
+        raise ps.SearchInterrupted("window", 0, [])
+    monkeypatch.setattr(ps, "run_variants", rv)
+    t0 = time.monotonic()
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "budget_mins": 120})
+    assert res["decision"] == "interrupted" and res["superseded"] is True
+    assert t0 + 120 * 60 - 5 <= seen["deadline"] <= time.monotonic() + 120 * 60

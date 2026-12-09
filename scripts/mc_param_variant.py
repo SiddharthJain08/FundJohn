@@ -9,7 +9,9 @@ read back on the SAME (uncommitted) connection, then ROLLED BACK.
 Never commits. The series is read before anything can roll back, and its
 run_id must equal the run_id run_backtest returned (else the variant fails:
 the series would belong to another run). Writes PATH atomically as .npz
-(dates datetime64[D], returns, n_trades, sharpe, elapsed_s, params_json).
+(dates datetime64[D], returns, n_trades, sharpe = Sharpe of the series REBUILT
+from daily closes, engine_sharpe = run_backtest's own metrics['sharpe'],
+parity_ok / status of the ALL row, elapsed_s, params_json).
 Exit 0 on success, non-zero otherwise.
 """
 from __future__ import annotations
@@ -33,6 +35,7 @@ from backtest import unified_backtest as ub  # noqa: E402
 from montecarlo import series  # noqa: E402
 
 LOCK_TIMEOUT_MS = 30000
+IDLE_IN_TXN_TIMEOUT_MS = 600000
 
 
 def _log(msg: str) -> None:
@@ -49,7 +52,9 @@ def _connect():
     # lock_timeout as a session option: a SET statement would open the
     # transaction before the simulation (idle-in-transaction for its length).
     return psycopg2.connect(os.environ["POSTGRES_URI"],
-                            options=f"-c lock_timeout={int(LOCK_TIMEOUT_MS)}")
+                            options=(f"-c lock_timeout={int(LOCK_TIMEOUT_MS)} "
+                                     f"-c idle_in_transaction_session_timeout="
+                                     f"{int(IDLE_IN_TXN_TIMEOUT_MS)}"))
 
 
 def _canon(params: dict) -> str:
@@ -57,7 +62,8 @@ def _canon(params: dict) -> str:
     return c(params)
 
 
-def write_npz(path, *, dates, returns, n_trades, sharpe, elapsed_s, params) -> None:
+def write_npz(path, *, dates, returns, n_trades, sharpe, elapsed_s, params,
+              engine_sharpe=None, parity_ok=None, status=None) -> None:
     """tmp (non-.npz name, so a crashed write never looks like a cache hit) + os.replace."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,6 +74,9 @@ def write_npz(path, *, dates, returns, n_trades, sharpe, elapsed_s, params) -> N
         np.savez(fh, dates=d, returns=np.asarray(returns, dtype=float),
                  n_trades=np.int64(n_trades),
                  sharpe=np.float64(np.nan if sharpe is None else sharpe),
+                 engine_sharpe=np.float64(np.nan if engine_sharpe is None else engine_sharpe),
+                 parity_ok=np.array("none" if parity_ok is None else str(bool(parity_ok)).lower()),
+                 status=np.array("" if status is None else str(status)),
                  elapsed_s=np.float64(elapsed_s), params_json=np.array(_canon(params)))
     os.replace(tmp, path)
 
@@ -76,7 +85,7 @@ def run(strategy_id: str, params: dict, out, *, universe_cap=None, end_date=None
     t0 = time.monotonic()
     c = _connect()
     try:
-        run_id, _metrics = ub.run_backtest(
+        run_id, metrics = ub.run_backtest(
             strategy_id, conn=c, commit=False, return_metrics=True,
             strategy_params=dict(params), universe_cap=universe_cap, end_date=end_date,
             generate_tearsheet=False)
@@ -88,6 +97,8 @@ def run(strategy_id: str, params: dict, out, *, universe_cap=None, end_date=None
         row = ss.rows["ALL"]
         dates, rets = list(row.dates), np.asarray(row.returns, dtype=float)
         n_trades, sharpe = len(row.trades), row.sharpe
+        engine_sharpe = (metrics or {}).get("sharpe")
+        parity_ok, status = row.parity_ok, row.status
         del ss
     finally:
         try:
@@ -98,8 +109,11 @@ def run(strategy_id: str, params: dict, out, *, universe_cap=None, end_date=None
             except Exception:
                 pass
     write_npz(out, dates=dates, returns=rets, n_trades=n_trades, sharpe=sharpe,
-              elapsed_s=time.monotonic() - t0, params=params)
+              elapsed_s=time.monotonic() - t0, params=params, engine_sharpe=engine_sharpe,
+              parity_ok=parity_ok, status=status)
     _log(f"{strategy_id}: run {run_id} rolled back; n_trades={n_trades} sharpe={sharpe} "
+         f"engine_sharpe={engine_sharpe} "
+         f"parity_ok={parity_ok} status={status} "
          f"-> {out}")
     return 0
 

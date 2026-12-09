@@ -1314,7 +1314,8 @@ def run_param_search(args) -> int:
         allow_live = not backlog
         _log(f"budget {budget_mins} min, {n_variants} variants per search, "
              f"allow_live={allow_live}")
-        scfg = {"n_variants": n_variants, "budget_mins": budget_mins}
+        scfg = {"n_variants": n_variants, "budget_mins": budget_mins,
+                "deadline": t0 + budget_mins * 60.0}      # one wall clock for the batch
 
         def _hit(lead):
             h = _exit_window_hit(args, lead)
