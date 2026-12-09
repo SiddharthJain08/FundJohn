@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { mapExitSearchRow, loadExitSearches } = require('../src/lib/mc_exit_search_api');
+const { mapExitSearchRow, loadExitSearches, mapTunedRow, loadTunedParams } = require('../src/lib/mc_exit_search_api');
 
 test('maps chosen JSONB metrics and columns', () => {
   const r = mapExitSearchRow({ strategy_id: 'ZZT1', decision: 'apply', applied: true, pbo: '0.12',
@@ -49,4 +49,28 @@ test('param stage: parameterised stage, winner params and search metrics mapped'
   await loadExitSearches(async (_s, a) => { args = a; return { rows: [] }; }, 30, "x'; DROP");
   assert.deepStrictEqual(args, [30, 'exit']);
   assert.strictEqual(mapExitSearchRow({ strategy_id: 'Z', chosen: { params: [1] } }).params, null);
+});
+
+test('tuned params loader: non-empty rows only, mapped, fails open', async () => {
+  let sql = '';
+  const rows = await loadTunedParams(async (s) => { sql = s; return { rows: [
+    { strategy_id: 'ZZT1', params: '{"a": 2}', set_by: 'mc_param_search:operator:t', set_at: '2026-12-09', run_id: 'r1', n_trials: '16' },
+    { strategy_id: 'ZZT2', params: {}, set_by: 'x', set_at: null, run_id: null, n_trials: null },
+  ] }; });
+  assert.ok(/params <> '\{\}'::jsonb/.test(sql) && /n_trials/.test(sql));
+  assert.strictEqual(rows.length, 1);
+  assert.deepStrictEqual(rows[0], { strategy_id: 'ZZT1', params: { a: 2 }, set_by: 'mc_param_search:operator:t', set_at: '2026-12-09', run_id: 'r1', n_trials: 16 });
+  assert.strictEqual(mapTunedRow({ strategy_id: 'Z', params: 'junk' }).n_trials, null);
+  const w = console.warn; console.warn = () => {};
+  try { assert.deepStrictEqual(await loadTunedParams(async () => { throw new Error('x'); }), []); }
+  finally { console.warn = w; }
+});
+test('dashboard: tuned-params route + escaped table hidden when empty', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const srv = fs.readFileSync(path.join(__dirname, '../src/channels/api/server.js'), 'utf8');
+  assert.ok(srv.includes("app.get('/api/mc/tuned-params'"));
+  assert.ok(srv.indexOf('id="mc-tp-table"') < srv.indexOf('id="mc-ps-table"'));
+  assert.ok(srv.includes('<div id="mc-tp-wrap" style="display:none">'));
+  assert.ok(/function _mcRenderTunedParams[\s\S]*?wrap\.style\.display = 'none'/.test(srv));
 });

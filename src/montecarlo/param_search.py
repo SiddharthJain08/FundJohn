@@ -715,7 +715,7 @@ def _rollback(conn) -> None:
 
 
 def _confirm_backtest(strategy_id: str, *, strategy_params: dict, universe_cap=None,
-                      end_date=None):
+                      end_date=None, start_date=None):
     """Deferred-commit run on its own connection -> (conn, run_id, metrics);
     the caller commits or rolls back, then closes. On failure the connection
     is cleaned up here and the error propagates."""
@@ -724,11 +724,12 @@ def _confirm_backtest(strategy_id: str, *, strategy_params: dict, universe_cap=N
     from backtest import unified_backtest as ub
     c = psycopg2.connect(os.environ["POSTGRES_URI"],
                          options=f"-c lock_timeout={CONFIRM_LOCK_TIMEOUT_MS}")
+    kw = {"start_date": str(start_date)} if start_date else {}
     try:
         run_id, metrics = ub.run_backtest(
             strategy_id, conn=c, commit=False, return_metrics=True,
             strategy_params=dict(strategy_params), universe_cap=universe_cap,
-            end_date=end_date, generate_tearsheet=False)
+            end_date=end_date, generate_tearsheet=False, **kw)
     except Exception:
         try:
             c.rollback()
@@ -749,7 +750,6 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     written on the SAME connection and committed with the new primary run
     (atomic). Reject / exception ⇒ rollback, nothing written. The new run
     keeps the base run's end date by design (base_end_date in its notes)."""
-    from execution import backtest_coupled_recs as bcr
     from montecarlo import exit_search as es
     from montecarlo import gate
     from strategies import tuned_params
@@ -843,6 +843,15 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     out.update({"applied": True, "decision": "applied", "new_run_id": str(run_id),
                 "apply_reason": "confirm_better"})
     _log(f"{sid}: APPLIED {note} new run {run_id}")
+    _after_commit(sid, out)
+    return out
+
+
+def _after_commit(sid: str, out: dict) -> None:
+    """Panel rebuild + reassign of the chosen tier after a committed apply /
+    revert (best-effort; failures are noted in reasons)."""
+    from execution import backtest_coupled_recs as bcr
+    from montecarlo import exit_search as es
     try:
         es._rebuild_panel(sid)
     except Exception as e:  # noqa: BLE001
@@ -853,6 +862,85 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
             out["reassign_rc"] = es._reassign(sid)
     except Exception as e:  # noqa: BLE001
         out["reasons"].append(f"reassign_skipped: {e}"[:200])
+
+
+def revert(conn, strategy_id: str, *, actor: str, backtest=None, window_hit=None) -> dict:
+    """Operator revert to the coded defaults: ONE deferred-commit backtest
+    with strategy_params={} (config_json identical to a defaults run) on its
+    own connection; on success the tuned row is emptied (set_params None,
+    reason 'revert', n_trials kept) and committed in the SAME transaction as
+    the new primary run. No (or an empty) tuned row ⇒ decision
+    'no_tuned_row', nothing run."""
+    from strategies import tuned_params
+    sid = strategy_id
+    out = {"strategy_id": sid, "decision": None, "reasons": [], "applied": False,
+           "new_run_id": None, "candidate": None, "params_before": None,
+           "reverted_to_defaults": True, "actor": actor}
+    if not actor:
+        raise ValueError("revert requires an actor")
+    cur = conn.cursor()
+    try:
+        row = tuned_params.load_row(cur, sid)
+        pr = _primary_run(conn, sid)
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        _rollback(conn)
+    if not row or not row.get("params"):
+        out["decision"] = "no_tuned_row"
+        return out
+    out["params_before"] = dict(row["params"])
+    if pr is None:
+        out["decision"] = "error"
+        out["reasons"].append("no primary run")
+        out["superseded"] = True
+        return out
+    out.update({"base_run_id": pr["run_id"], "universe_cap": _universe_cap(pr["config"]),
+                "end_date": pr["end_date"], "start_date": pr["start_date"],
+                "base_end_date": pr["end_date"]})
+    if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
+        out.update(decision="interrupted", superseded=True, apply_reason="window")
+        out["reasons"].append("interrupted:window before the revert backtest")
+        return out
+    backtest = backtest or _confirm_backtest
+    c, run_id = None, None
+    try:
+        c, run_id, metrics = backtest(sid, strategy_params={},
+                                      universe_cap=out["universe_cap"],
+                                      end_date=out["end_date"], start_date=out["start_date"])
+        out["confirm_sharpe"] = _fin_or_none((metrics or {}).get("sharpe"))
+        out["confirm_n_trades"] = int((metrics or {}).get("total_trades") or 0)
+        note = (f"mc param revert by {actor}: {_canon(out['params_before'])} -> defaults "
+                f"(base run {pr['run_id']}, base_end_date {pr['end_date']})")
+        cur = c.cursor()
+        try:
+            tuned_params.set_params(cur, sid, None, actor=actor, reason="revert",
+                                    base_run_id=pr["run_id"], run_id=run_id)
+            cur.execute("UPDATE strategy_backtest_runs SET notes=%s WHERE run_id=%s",
+                        (note, run_id))
+        finally:
+            cur.close()
+        c.commit()
+    except Exception as e:  # noqa: BLE001 — nothing may stay half-applied
+        msg = f"{type(e).__name__}: {e}"[:300]
+        if c is not None:
+            _rollback(c)
+        _log(f"{sid}: revert failed ({msg}); rolled back")
+        out.update(decision="error", superseded=True, apply_reason=f"revert_error: {msg}")
+        out["reasons"].append(f"revert_error: {msg}")
+        return out
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+    out.update({"applied": True, "decision": "reverted", "new_run_id": str(run_id),
+                "apply_reason": "revert"})
+    _log(f"{sid}: REVERTED {note} new run {run_id}")
+    _after_commit(sid, out)
     return out
 
 
@@ -863,7 +951,8 @@ _CHOSEN_KEYS = ("candidate_idx", "defaults_sharpe", "candidate_sharpe",
                 "p_reality", "n_variants", "n_usable", "fingerprint", "universe_cap",
                 "end_date", "start_date", "est_minutes_per_run", "elapsed_s", "space",
                 "confirm_sharpe", "confirm_n_trades", "apply_reason", "new_run_verdict",
-                "registry_status", "params_before", "variant_sharpes_engine")
+                "registry_status", "params_before", "variant_sharpes_engine",
+                "reverted_to_defaults", "actor")
 
 
 def record(conn, result: dict) -> int:

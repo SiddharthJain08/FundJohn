@@ -442,10 +442,10 @@ def aenv(monkeypatch):
     monkeypatch.setattr(bcr, "_chosen_resolver", lambda sid: st["resolver"])
 
     def set_params(cur, sid, params, **kw):
-        st["events"].append(("set_params", sid, dict(params), kw))
+        st["events"].append(("set_params", sid, dict(params or {}), kw))
         if st["set_raise"]:
             raise st["set_raise"]
-        return {"before": {}, "after": dict(params)}
+        return {"before": {}, "after": dict(params or {})}
     monkeypatch.setattr(tuned_params, "set_params", set_params)
 
     def backtest(sid, **kw):
@@ -1005,3 +1005,59 @@ def test_real_select_candidate_after_truncation(real_select_env, tmp_path, worke
     ci = res["candidate_idx"]
     assert ci is not None and ci < 10 and res["candidate"] == vs[ci]
     assert res["candidate_engine_sharpe"] == pytest.approx(vs[ci]["a"] / 1000.0)
+
+
+# ── F1: revert ─────────────────────────────────────────────────────────────
+@pytest.fixture
+def renv(aenv, monkeypatch):
+    aenv["row"] = {"strategy_id": SID, "params": {"a": 9}, "n_trials": 16}
+    aenv["pr"] = {"run_id": BASE, "total_sharpe": 0.8, "end_date": "2026-11-30",
+                  "start_date": "2016-04-11",
+                  "config": {"universe_bound_source": "cap", "universe_bound_tier": "tier_liquid"}}
+    monkeypatch.setattr(tuned_params, "load_row", lambda cur, sid: aenv["row"])
+    monkeypatch.setattr(ps, "_primary_run", lambda conn, sid: aenv["pr"])
+    return aenv
+
+
+def test_revert_no_row_runs_nothing(renv):
+    for row in (None, {"strategy_id": SID, "params": {}}):
+        renv["row"] = row
+        res = ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"])
+        assert res["decision"] == "no_tuned_row"
+    assert renv["bt"] == [] and not any(e[0] == "set_params" for e in renv["events"]
+                                        if not isinstance(e, str))
+
+
+def test_revert_defaults_backtest_then_empty_row_same_txn(renv):
+    res = ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"])
+    assert res["decision"] == "reverted" and res["applied"] and res["new_run_id"] == "new-run"
+    sid, kw = renv["bt"][0]
+    assert kw == {"strategy_params": {}, "universe_cap": "tier_liquid",
+                  "end_date": "2026-11-30", "start_date": "2016-04-11"}
+    sp = [e for e in renv["events"] if not isinstance(e, str) and e[0] == "set_params"][0]
+    assert sp[2] == {} and sp[3]["actor"] == "operator:t" and sp[3]["reason"] == "revert"
+    assert sp[3]["run_id"] == "new-run" and sp[3]["base_run_id"] == BASE
+    ev = [e if isinstance(e, str) else e[0] for e in renv["events"]]
+    assert ev.index("set_params") < ev.index("commit")
+    assert renv["cconn"].closed and res["params_before"] == {"a": 9}
+    assert renv["panel"] == [SID]
+
+
+def test_revert_set_params_none_passes_no_params(renv, monkeypatch):
+    seen = []
+    monkeypatch.setattr(tuned_params, "set_params",
+                        lambda cur, sid, params, **kw: seen.append(params) or {})
+    ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"])
+    assert seen == [None]
+
+
+def test_revert_backtest_failure_rolls_back(renv):
+    renv["bt_raise"] = RuntimeError("boom")
+    res = ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"])
+    assert res["decision"] == "error" and res["superseded"] and not res["applied"]
+
+
+def test_revert_window_interrupts_before_backtest(renv):
+    res = ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"],
+                    window_hit=lambda lead: True)
+    assert res["decision"] == "interrupted" and res["superseded"] and renv["bt"] == []

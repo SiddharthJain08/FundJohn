@@ -116,7 +116,7 @@ def test_set_params_upserts_and_audits_without_commit():
     cur = _FakeCursor(rows=[({'a': 1},)], conn=conn)
     out = tp.set_params(cur, 'S_x', {'a': 2}, actor='operator:t', reason='r',
                         base_run_id='11111111-1111-1111-1111-111111111111')
-    assert out == {'before': {'a': 1}, 'after': {'a': 2}}
+    assert out == {'before': {'a': 1}, 'after': {'a': 2}, 'n_trials': None}
     sqls = _sqls(cur)
     assert sum('INSERT INTO strategy_tuned_params' in s and 'ON CONFLICT' in s for s in sqls) == 1
     audits = [(s, p) for s, p in cur.executed if 'INSERT INTO strategy_tuned_param_changes' in s]
@@ -128,7 +128,7 @@ def test_set_params_upserts_and_audits_without_commit():
 def test_set_params_none_empties_row_and_audits():
     cur = _FakeCursor(rows=[({'a': 1},)])
     out = tp.set_params(cur, 'S_x', None, actor='operator:t')
-    assert out == {'before': {'a': 1}, 'after': {}}
+    assert out == {'before': {'a': 1}, 'after': {}, 'n_trials': None}
     upserts = [(s, p) for s, p in cur.executed if 'INSERT INTO strategy_tuned_params' in s]
     assert len(upserts) == 1
     assert upserts[0][1][1] == '{}'
@@ -238,3 +238,49 @@ def test_load_failure_logs_one_warning(caplog):
     with caplog.at_level(logging.WARNING):
         assert tp.load(_FakeCursor(raise_on='strategy_tuned_params'), 'S_x') == {}
     assert len([r for r in caplog.records if 'tuned' in r.getMessage()]) == 1
+
+
+# ── mig 176: provenance + load_row ─────────────────────────────────────────
+
+def _upsert(cur):
+    return [p for s, p in cur.executed if 'INSERT INTO strategy_tuned_params' in s][0]
+
+
+def test_set_params_n_trials_cumulative_and_provenance():
+    cur = _FakeCursor(rows=[({'a': 1}, 16)])
+    out = tp.set_params(cur, 'S_x', {'a': 2}, actor='mc_param_search', n_trials=12,
+                        code_sha='abc', space_fingerprint='fp1')
+    assert out['n_trials'] == 28
+    p = _upsert(cur)
+    assert p[5:] == (28, 'abc', 'fp1')
+    assert 'FOR UPDATE' in _sqls(cur)[0] and 'n_trials' in _sqls(cur)[0]
+
+
+def test_set_params_first_row_n_trials_is_this_search():
+    cur = _FakeCursor(rows=[])
+    assert tp.set_params(cur, 'S_x', {'a': 2}, actor='a', n_trials=16)['n_trials'] == 16
+
+
+def test_set_params_revert_keeps_n_trials_and_provenance():
+    cur = _FakeCursor(rows=[({'a': 1}, 16)])
+    out = tp.set_params(cur, 'S_x', None, actor='operator:t', reason='revert')
+    assert out['after'] == {} and out['n_trials'] == 16
+    p = _upsert(cur)
+    assert p[1] == '{}' and p[5:] == (16, None, None)
+    sql = [s for s in _sqls(cur) if 'INSERT INTO strategy_tuned_params' in s][0]
+    assert 'COALESCE(EXCLUDED.code_sha' in sql and 'COALESCE(EXCLUDED.space_fingerprint' in sql
+
+
+def test_load_row_whole_row_and_none():
+    row = ('S_x', '{"a": 2}', 'b1', 'r1', 'operator:t', '2026-12-01', 16, 'abc', 'fp1')
+    got = tp.load_row(_FakeCursor(rows=[row]), 'S_x')
+    assert got['params'] == {'a': 2} and got['n_trials'] == 16 and got['code_sha'] == 'abc'
+    assert got['space_fingerprint'] == 'fp1' and got['set_by'] == 'operator:t'
+    assert tp.load_row(_FakeCursor(rows=[]), 'S_x') is None
+
+
+def test_load_row_raises_after_savepoint_restore():
+    cur = _FakeCursor(raise_on='FROM strategy_tuned_params')
+    with pytest.raises(RuntimeError):
+        tp.load_row(cur, 'S_x')
+    assert any('ROLLBACK TO SAVEPOINT' in s for s in _sqls(cur))

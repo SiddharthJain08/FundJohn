@@ -2085,6 +2085,16 @@ app.get('/api/mc/param-searches', async (req, res) => {
   }
 });
 
+// Monte Carlo Stage 3 tuned parameters currently in force (non-empty rows; fails open to []).
+app.get('/api/mc/tuned-params', async (req, res) => {
+  try {
+    const rows = await require('../../lib/mc_exit_search_api').loadTunedParams(dbQuery);
+    res.json({ tuned: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Current-regime strategy similarity matrix (operator 2026-07-27): powers the
 // expanded panel's "Similar Active Strategies" ordering + pairwise-ρ column.
 // Same store the sizer's corr/tangency S_adj reads (strategy_similarity_matrix,
@@ -5057,6 +5067,22 @@ body.rs-chat-locked{overflow:hidden}
         </thead>
         <tbody></tbody>
       </table>
+      <div id="mc-tp-wrap" style="display:none">
+      <div class="st-sub-label" style="margin:4px 0">Tuned parameters in force <span class="st-sub-label" id="mc-tp-count">—</span></div>
+      <table id="mc-tp-table" style="border-collapse:collapse;width:100%;font-size:12px">
+        <thead>
+          <tr style="text-align:left;color:var(--muted);font-size:11px">
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Strategy</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Parameters</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Set by</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">Trials</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Run</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">When</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      </div>
       <div class="st-sub-label" style="margin:4px 0">Parameter search (30d) <span class="st-sub-label" id="mc-ps-count">—</span></div>
       <table id="mc-ps-table" style="border-collapse:collapse;width:100%;font-size:12px">
         <thead>
@@ -9655,7 +9681,7 @@ function _actRenderPreview(data, host) {
 
 async function loadStrategies() {
   try {
-    const [rows, jobs, failures, dataUsage, driftResp, appliedResp, exitResp, paramResp, simResp] = await Promise.all([
+    const [rows, jobs, failures, dataUsage, driftResp, appliedResp, exitResp, paramResp, tunedResp, simResp] = await Promise.all([
       _safeFetch('/api/strategies',                  [], { critical: true, label: 'strategies list' }),
       _safeFetch('/api/approvals/active',            [], { label: 'active approvals' }),
       _safeFetch('/api/approvals/recent-failures',   [], { label: 'recent failures' }),
@@ -9664,6 +9690,7 @@ async function loadStrategies() {
       _safeFetch('/api/regime-proposals/applied?days=7', { applied: [] }, { label: 'applied adjustments' }),
       _safeFetch('/api/mc/exit-searches?days=30', { searches: [] }, { label: 'exit searches' }),
       _safeFetch('/api/mc/param-searches?days=30', { searches: [] }, { label: 'param searches' }),
+      _safeFetch('/api/mc/tuned-params', { tuned: [] }, { label: 'tuned params' }),
       _safeFetch('/api/strategy-similarity',         { regime: null, matrix: {} }, { label: 'similarity matrix' }),
     ]);
     _stSimMatrix = (simResp && simResp.matrix) ? simResp.matrix : {};
@@ -9675,6 +9702,7 @@ async function loadStrategies() {
     _loadActivationTradesCard();
     _mcRenderExitSearches(exitResp?.searches || []);
     _mcRenderParamSearches(paramResp?.searches || []);
+    _mcRenderTunedParams(tunedResp?.tuned || []);
     _saRenderApplied(appliedResp?.applied || []);
     // 2026-05-19: calibration-addenda panel removed (operator no longer
     // edits Mastermind's weekly prompt — research-page-only entry).
@@ -10152,6 +10180,32 @@ function _mcRenderExitSearches(rows) {
       '<td style="' + td + ';text-align:right">' + e(f(r.dsr, 2)) + '</td>' +
       '<td style="' + td + ';text-align:right">' + e(f(r.confirm_sharpe, 2)) + '</td>' +
       '<td style="' + td + ';color:var(--muted);font-size:11px">' + e(r.computed_at ? String(r.computed_at).slice(0, 10) : '—') + '</td>';
+    tbody.appendChild(tr);
+  }
+}
+
+function _mcRenderTunedParams(rows) {
+  const wrap = document.getElementById('mc-tp-wrap');
+  const tbody = document.querySelector('#mc-tp-table tbody');
+  const countEl = document.getElementById('mc-tp-count');
+  if (!wrap || !tbody) return;
+  tbody.innerHTML = '';
+  if (!rows.length) { wrap.style.display = 'none'; return; }
+  wrap.style.display = '';
+  if (countEl) countEl.textContent = '(' + rows.length + ')';
+  const e = (v) => _escStr(escapeHtml(String(v == null ? '' : v)));
+  const td = 'padding:5px 8px;border-bottom:1px solid var(--border2)';
+  for (const r of rows) {
+    const p = r.params || {};
+    const params = Object.keys(p).sort().map((k) => k + '=' + JSON.stringify(p[k])).join(', ');
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td style="' + td + ';font-family:ui-monospace,Menlo,monospace;font-size:11px">' + e(r.strategy_id) + '</td>' +
+      '<td style="' + td + ';font-family:ui-monospace,Menlo,monospace;font-size:11px">' + e(params) + '</td>' +
+      '<td style="' + td + ';font-size:11px">' + e(r.set_by || '—') + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(r.n_trials == null ? '—' : r.n_trials) + '</td>' +
+      '<td style="' + td + ';font-family:ui-monospace,Menlo,monospace;font-size:11px">' + e(r.run_id ? String(r.run_id).slice(0, 8) : '—') + '</td>' +
+      '<td style="' + td + ';color:var(--muted);font-size:11px">' + e(r.set_at ? String(r.set_at).slice(0, 10) : '—') + '</td>';
     tbody.appendChild(tr);
   }
 }

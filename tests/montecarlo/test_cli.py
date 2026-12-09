@@ -1860,3 +1860,88 @@ def test_param_deadline_passed_as_batch_wall_clock(penv, monkeypatch):
     assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB", "--no-apply"]) == 0
     d = [c["deadline"] for _, c in calls["p_search"]]
     assert len(set(d)) == 1                              # one deadline for the whole batch
+
+
+# ── F1: --param-revert ─────────────────────────────────────────────────────
+@pytest.fixture
+def renv(penv, monkeypatch):
+    cli, calls, state = penv
+    calls["p_revert"] = []
+    calls["hook"] = []
+    state["p_revert_dec"] = "reverted"
+
+    def revert(conn, sid, *, actor, backtest=None, window_hit=None):
+        calls["p_revert"].append((sid, actor))
+        dec = state["p_revert_dec"]
+        if dec == "interrupted" or (window_hit is not None and state.get("p_revert_window")
+                                    and window_hit(50)):
+            return {"strategy_id": sid, "decision": "interrupted", "superseded": True,
+                    "reasons": ["interrupted:window"]}
+        out = {"strategy_id": sid, "decision": dec, "reasons": [],
+               "params_before": {"lb": 40}, "base_run_id": "r-" + sid}
+        if dec == "reverted":
+            out.update(applied=True, new_run_id="new-" + sid)
+        return out
+    monkeypatch.setattr(cli.param_search, "revert", revert)
+    from montecarlo import hook
+    monkeypatch.setattr(hook, "spawn_on_primary_run",
+                        lambda sid, run_id=None, **k: calls["hook"].append((sid, run_id)) or True)
+    return cli, calls, state
+
+
+def test_param_revert_requires_operator_actor(renv):
+    cli, calls, _ = renv
+    assert cli.main(["--param-revert", "S_ZZA"]) == 2
+    assert cli.main(["--param-revert", "S_ZZA", "--actor", "bot"]) == 2
+    assert calls["p_revert"] == []
+
+
+def test_param_revert_no_tuned_row_rc0_nothing_recorded(renv):
+    cli, calls, state = renv
+    state["p_revert_dec"] = "no_tuned_row"
+    assert cli.main(["--param-revert", "S_ZZA", "--actor", "operator:t"]) == 0
+    assert calls["p_revert"] == [("S_ZZA", "operator:t")]
+    assert calls["p_record"] == [] and calls["compute"] == []
+
+
+def test_param_revert_judged_and_recorded_reverted(renv, capsys):
+    cli, calls, state = renv
+    assert cli.main(["--param-revert", "S_ZZA", "--actor", "operator:t"]) == 0
+    assert calls["compute"] == ["S_ZZA"]
+    assert calls["p_record"] == [("S_ZZA", "reverted")]
+    row = calls["p_record_rows"][-1]
+    assert row["new_run_id"] == "new-S_ZZA" and row.get("new_run_verdict")
+    assert calls["hook"] == []
+    assert "decision=reverted" in capsys.readouterr().out
+
+
+def test_param_revert_unjudged_spawns_hook(renv, monkeypatch):
+    cli, calls, state = renv
+    monkeypatch.setattr(cli, "MAIN_LOCK_WAIT_S", 0.0)
+    held = cli.acquire_lock(cli.LOCK_PATH)
+    try:
+        assert cli.main(["--param-revert", "S_ZZA", "--actor", "operator:t"]) == 0
+    finally:
+        held.close()
+    assert calls["hook"] == [("S_ZZA", "new-S_ZZA")]
+    assert calls["p_record"] == [("S_ZZA", "reverted")]
+
+
+def test_param_revert_window_rc5_and_lock(renv):
+    cli, calls, state = renv
+    state["clock"] = [datetime(2026, 12, 7, 19, 30, tzinfo=timezone.utc)]
+    assert cli.main(["--param-revert", "S_ZZA", "--actor", "operator:t"]) == 5
+    assert calls["p_revert"] == []
+    state["clock"] = [datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)]
+    held = cli.acquire_lock(Path(cli.LOG_DIR) / cli.PARAM_LOCK_NAME)
+    try:
+        assert cli.main(["--param-revert", "S_ZZA", "--actor", "operator:t"]) == 6
+    finally:
+        held.close()
+    assert calls["p_revert"] == []
+
+
+def test_param_revert_exclusive_with_search():
+    cli = _load_cli()
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["--param-revert", "S_ZZA", "--param-search", "S_ZZB"])

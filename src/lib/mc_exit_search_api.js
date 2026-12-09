@@ -53,4 +53,33 @@ async function loadExitSearches(dbQuery, days = 30, stage = 'exit') {
   }
 }
 
-module.exports = { mapExitSearchRow, loadExitSearches };
+// Stage 3: tuned parameter rows currently in force (strategy_tuned_params,
+// non-empty params only). Fail-open to [].
+let _warnedTuned = false;
+function mapTunedRow(r) {
+  const p = _obj(r && r.params);
+  return {
+    strategy_id: r.strategy_id,
+    params: Array.isArray(p) ? {} : p,
+    set_by: r.set_by == null ? null : String(r.set_by),
+    set_at: r.set_at || null,
+    run_id: r.run_id == null ? null : String(r.run_id),
+    n_trials: _num(r.n_trials),
+  };
+}
+
+async function loadTunedParams(dbQuery) {
+  try {
+    const r = await dbQuery(
+      `SELECT strategy_id, params, set_by, set_at, run_id::text AS run_id, n_trials
+         FROM strategy_tuned_params
+        WHERE params <> '{}'::jsonb
+        ORDER BY set_at DESC, strategy_id`);
+    return ((r && r.rows) || []).map(mapTunedRow).filter((x) => Object.keys(x.params).length);
+  } catch (e) {
+    if (!_warnedTuned) { _warnedTuned = true; console.warn(`[mc_exit_search_api] tuned params query failed (${e.message}); answering []`); }
+    return [];
+  }
+}
+
+module.exports = { mapExitSearchRow, loadExitSearches, mapTunedRow, loadTunedParams };

@@ -108,32 +108,73 @@ def resolve_strategy_params(cur, strategy_id: str, explicit) -> tuple:
     return (p, 'tuned') if p else ({}, 'defaults')
 
 
+_ROW_COLS = ('strategy_id', 'params', 'base_run_id', 'run_id', 'set_by', 'set_at',
+             'n_trials', 'code_sha', 'space_fingerprint')
+
+
+def load_row(cur, strategy_id: str):
+    """The whole tuned row (mig 175 + 176 columns) as a dict, params parsed;
+    None when there is no row. Raises on a DB error (the caller's transaction
+    is restored first)."""
+    rows = _guarded_read(
+        cur, f"SELECT {', '.join(_ROW_COLS)} FROM strategy_tuned_params WHERE strategy_id = %s",
+        (strategy_id,))
+    if not rows:
+        return None
+    r = rows[0]
+    out = {k: _cell(r, i, k) for i, k in enumerate(_ROW_COLS)}
+    out['params'] = _as_params(out['params'])
+    return out
+
+
 def set_params(cur, strategy_id: str, params, *, actor: str, reason: str = '',
-               base_run_id=None, run_id=None) -> dict:
+               base_run_id=None, run_id=None, n_trials=None, code_sha=None,
+               space_fingerprint=None) -> dict:
     """Upsert the tuned row (None ⇒ params '{}') and append one audit row.
-    Does NOT commit. Returns {'before', 'after'}."""
+    n_trials is CUMULATIVE: the stored value becomes the previous row's
+    n_trials + this call's n_trials (None ⇒ previous kept, e.g. a revert).
+    code_sha / space_fingerprint None ⇒ previous kept.
+    Does NOT commit. Returns {'before', 'after', 'n_trials'}."""
     if params is not None and not isinstance(params, dict):
         raise ValueError('params must be a dict or None')
     if not actor:
         raise ValueError('actor is required')
+    if n_trials is not None and int(n_trials) < 0:
+        raise ValueError('n_trials must be >= 0')
     after = dict(params or {})
     after_json = json.dumps(after, sort_keys=True)
-    cur.execute('SELECT params FROM strategy_tuned_params WHERE strategy_id = %s FOR UPDATE',
-                (strategy_id,))
+    cur.execute('SELECT params, n_trials FROM strategy_tuned_params WHERE strategy_id = %s '
+                'FOR UPDATE', (strategy_id,))
     row = cur.fetchone()
     before = _as_params(_cell(row, 0, 'params')) if row else {}
+    prev_n = None
+    if row is not None:
+        try:
+            prev_n = _cell(row, 1, 'n_trials')
+        except (IndexError, KeyError):
+            prev_n = None
+    if n_trials is None:
+        total = prev_n
+    else:
+        total = int(prev_n or 0) + int(n_trials)
     cur.execute(
         """INSERT INTO strategy_tuned_params
-             (strategy_id, params, base_run_id, run_id, set_by, set_at)
-           VALUES (%s, %s::jsonb, %s, %s, %s, now())
+             (strategy_id, params, base_run_id, run_id, set_by, set_at, n_trials, code_sha,
+              space_fingerprint)
+           VALUES (%s, %s::jsonb, %s, %s, %s, now(), %s, %s, %s)
            ON CONFLICT (strategy_id) DO UPDATE
              SET params = EXCLUDED.params, base_run_id = EXCLUDED.base_run_id,
-                 run_id = EXCLUDED.run_id, set_by = EXCLUDED.set_by, set_at = now()""",
-        (strategy_id, after_json, base_run_id, run_id, actor))
+                 run_id = EXCLUDED.run_id, set_by = EXCLUDED.set_by, set_at = now(),
+                 n_trials = EXCLUDED.n_trials,
+                 code_sha = COALESCE(EXCLUDED.code_sha, strategy_tuned_params.code_sha),
+                 space_fingerprint = COALESCE(EXCLUDED.space_fingerprint,
+                                              strategy_tuned_params.space_fingerprint)""",
+        (strategy_id, after_json, base_run_id, run_id, actor, total, code_sha,
+         space_fingerprint))
     cur.execute(
         """INSERT INTO strategy_tuned_param_changes
              (strategy_id, before_params, after_params, base_run_id, run_id, actor, reason)
            VALUES (%s, %s::jsonb, %s::jsonb, %s, %s, %s, %s)""",
         (strategy_id, json.dumps(before, sort_keys=True) if row else None, after_json,
          base_run_id, run_id, actor, reason or None))
-    return {'before': before, 'after': after}
+    return {'before': before, 'after': after, 'n_trials': total}

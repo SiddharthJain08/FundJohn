@@ -11,6 +11,14 @@
                        [--no-apply] [--dry-run] [--limit N] [--force-window]
   run_mc_validation.py (--param-search SID ... | --param-search-backlog)
                        [--no-apply] [--dry-run] [--limit N] [--force-window]
+  run_mc_validation.py --param-revert SID --actor operator:<name> [--force-window]
+
+--param-revert (Stage 3): one deferred-commit backtest of SID with the coded
+            defaults (strategy_params={}); on success the tuned row is emptied
+            (n_trials kept) in the SAME transaction as the new primary run;
+            then panel rebuild / reassign / verdict as an apply; row
+            stage='param' decision `reverted`. No tuned row ⇒ rc 0, nothing
+            run. Same windows (rc 5) and own lock (rc 6) as --param-search.
 
 --param-search / --param-search-backlog (Stage 3): per strategy —
             param_search.eligible (else `ineligible`, no row) → search_strategy
@@ -1474,6 +1482,89 @@ def run_param_search(args) -> int:
         lock.close()
 
 
+def run_param_revert(args) -> int:
+    """Operator revert of a strategy's tuned parameters to the coded defaults:
+    one deferred-commit backtest with strategy_params={}; the tuned row is
+    emptied in the same transaction as the new primary run; then panel /
+    reassign / verdict exactly as an apply; row stage='param' decision
+    `reverted`. No tuned row ⇒ rc 0, nothing run. Same windows / own lock as
+    --param-search."""
+    sid = args.param_revert
+    actor = args.actor or ""
+    if not actor.startswith("operator:"):
+        _log("--param-revert requires --actor operator:<name>")
+        return RC_USAGE
+    if args.dry_run:
+        _log(f"dry-run: would revert the tuned parameters of {sid} as {actor}")
+        return RC_OK
+    if _exit_window_hit(args, PARAM_LEAD_MIN):
+        _log(f"refusing to start inside the {EXIT_WINDOWS} "
+             f"({PARAM_LEAD_MIN}-min lead; use --force-window to override)")
+        return RC_WINDOW
+    lock_path = LOG_DIR / PARAM_LOCK_NAME
+    lock = acquire_lock(lock_path)
+    if lock is None:
+        _log(f"another param search holds {lock_path}; refusing (rc={RC_LOCKED})")
+        return RC_LOCKED
+    conn = _connect()
+    rc = RC_OK
+    try:
+        cfg = verdict.load_cfg(conn)
+        gate_mode = resolve_gate_mode(conn, args)
+
+        def _hit(lead):
+            return _exit_window_hit(args, lead)
+        res = param_search.revert(conn, sid, actor=actor, window_hit=_hit)
+        dec = res.get("decision")
+        if dec == "no_tuned_row":
+            _log(f"{sid}: no tuned parameters in force; nothing to revert")
+            return RC_OK
+        if dec == "reverted":
+            _judge_param_run(conn, res, args=args, cfg=cfg, gate_mode=gate_mode)
+            _spawn_unjudged(res)
+            res["decision"] = "reverted"
+        elif dec == "interrupted":
+            rc = RC_WINDOW
+        try:
+            param_search.record(conn, res)
+        except Exception as e:  # noqa: BLE001
+            _log(f"{sid}: revert row not recorded ({type(e).__name__}: {e})")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        ln = (f"{sid}: decision={dec} params {_canon_params(res.get('params_before'))} -> "
+              f"defaults new_run={res.get('new_run_id')} "
+              f"verdict={res.get('new_run_verdict')} actor={actor}"
+              + (" (" + "; ".join(map(str, res["reasons"])) + ")" if res.get("reasons") else ""))
+        print(ln, flush=True)
+        _post_digest(f"[MC param] revert {sid}: {dec}", [ln])
+        return rc
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        lock.close()
+
+
+def _spawn_unjudged(res: dict) -> None:
+    """applied but the verdict could not run under the main lock: hand the new
+    primary run to the detached primary-run hook (montecarlo.hook)."""
+    if not str(res.get("new_run_verdict") or "").startswith("error"):
+        return
+    if not res.get("new_run_id"):
+        return
+    try:
+        from montecarlo import hook
+        res["hook_spawned"] = bool(hook.spawn_on_primary_run(res["strategy_id"],
+                                                             res["new_run_id"]))
+    except Exception as e:  # noqa: BLE001
+        res["hook_spawned"] = False
+        _log(f"{res['strategy_id']}: verdict hook not spawned ({e})")
+    res.setdefault("reasons", []).append(f"hook_spawned={res['hook_spawned']}")
+
+
 def run_resurrect(args) -> int:
     actor = args.actor or ""
     if not actor.startswith("operator:"):
@@ -1513,7 +1604,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--param-search-backlog", action="store_true",
                       help="param search every eligible strategy whose current primary run "
                            "has no live param-search row; applies to non-approved only")
-    ap.add_argument("--actor", default=None, help="operator:<name> (required by --resurrect)")
+    mode.add_argument("--param-revert", metavar="SID",
+                      help="empty SID's tuned parameters (back to the coded defaults) with a "
+                           "new primary run; requires --actor operator:<name>")
+    ap.add_argument("--actor", default=None,
+                    help="operator:<name> (required by --resurrect and --param-revert)")
     ap.add_argument("--no-gate", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip-selfproof", action="store_true")
@@ -1545,6 +1640,8 @@ def main(argv=None) -> int:
         return run_all(args)
     if args.exit_search or args.exit_search_backlog:
         return run_exit_search(args)
+    if args.param_revert:
+        return run_param_revert(args)
     if args.param_search or args.param_search_backlog:
         return run_param_search(args)
     return run_strategies(args)
