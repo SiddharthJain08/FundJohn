@@ -193,11 +193,17 @@ def _space_from(variants: list) -> dict:
 
 
 def select(variants: list, series: list, *, seed: int, n_bootstrap: int = 5000,
-           n_reality: int = 2000, space: dict | None = None) -> dict:
+           n_reality: int = 2000, space: dict | None = None, baseline_idx: int = 0) -> dict:
+    """baseline_idx: the column every candidate is judged against (0 = the
+    coded defaults; a re-search passes the incumbent tuned set). Selection
+    ties break toward it, the paired bootstrap and the reality-check
+    differences are taken against it. The defaults (variant 0) are an
+    ordinary candidate when baseline_idx != 0."""
     n = len(variants)
+    bi = int(baseline_idx)
     out = {"decision": None, "reasons": [], "pbo": None, "p_improve": None, "p_reality": None,
            "candidate_idx": None, "candidate": None, "defaults_sharpe": None,
-           "candidate_sharpe": None, "grid": []}
+           "candidate_sharpe": None, "grid": [], "baseline_idx": bi, "baseline_sharpe": None}
     built = build_matrix(series)
     dates, M = built["dates"], built["M"]
     usable = np.array([bool(np.isfinite(M[:, j]).any()) for j in range(n)]) if n else np.array([], bool)
@@ -218,14 +224,18 @@ def select(variants: list, series: list, *, seed: int, n_bootstrap: int = 5000,
             out["grid"][i]["median_oos_rank"] = _fin(med[i])
             out["grid"][i]["score"] = _fin(score[i])
 
-    if n == 0 or not usable[0]:
+    base_name = "defaults" if bi == 0 else "incumbent"
+    if n == 0 or not 0 <= bi < n or not usable[bi]:
         out["decision"] = "insufficient"
-        out["reasons"].append("defaults_unusable")
+        out["reasons"].append(f"{base_name}_unusable")
+        _fill_grid()
         return out
-    out["defaults_sharpe"] = _fin(sh[0])
+    out["defaults_sharpe"] = _fin(sh[0]) if usable[0] else None
+    out["baseline_sharpe"] = _fin(sh[bi])
     if int(usable.sum()) < MIN_VARIANTS:
         out["decision"] = "insufficient"
         out["reasons"].append("too_few_variants")
+        _fill_grid()
         return out
 
     uidx = np.flatnonzero(usable)
@@ -234,9 +244,10 @@ def select(variants: list, series: list, *, seed: int, n_bootstrap: int = 5000,
     if cv["n_splits"]:
         med[uidx] = np.median(cv["oos_rank"], axis=0)
     ok_rank = [i for i in uidx if np.isfinite(med[i])]
-    if 0 not in ok_rank:
+    if bi not in ok_rank:
         out["decision"] = "keep_defaults"
         out["reasons"].append("no_rankable_variant")
+        _fill_grid()
         return out
 
     sp = space or _space_from(variants)
@@ -246,25 +257,25 @@ def select(variants: list, series: list, *, seed: int, n_bootstrap: int = 5000,
         score[i] = float(np.mean([med[i]] + [med[j] for j in nb]))
     _fill_grid()
 
-    cands = [i for i in ok_rank if i != 0]
+    cands = [i for i in ok_rank if i != bi]
     if not cands:
         out["decision"] = "insufficient"
         out["reasons"].append("too_few_variants")
         return out
-    d0 = {i: _dist(variants[i], variants[0], sp) for i in cands}
+    d0 = {i: _dist(variants[i], variants[bi], sp) for i in cands}
     c = min(cands, key=lambda i: (-round(score[i], 12), d0[i], i))
-    if round(score[0], 12) >= round(score[c], 12):
+    if round(score[bi], 12) >= round(score[c], 12):
         out["decision"] = "keep_defaults"
-        out["reasons"].append("defaults_are_best")
+        out["reasons"].append(f"{base_name}_are_best" if bi == 0 else f"{base_name}_is_best")
         return out
 
     out["candidate_idx"], out["candidate"] = int(c), variants[c]
     out["candidate_sharpe"] = _fin(sh[c])
-    bs = paired_bootstrap(dates, M[:, c], dates, M[:, 0], n=n_bootstrap,
+    bs = paired_bootstrap(dates, M[:, c], dates, M[:, bi], n=n_bootstrap,
                           seed=nulls._subseed(seed, "param_improve"))
     out["p_improve"] = pi = _fin(bs.get("p_beat_bench"))
-    rest = [j for j in uidx if j != 0]
-    rc = reality_check(M[:, rest] - M[:, [0]], rest.index(c), n=n_reality,
+    rest = [j for j in uidx if j != bi]
+    rc = reality_check(M[:, rest] - M[:, [bi]], rest.index(c), n=n_reality,
                        seed=nulls._subseed(seed, "param_reality"))
     out["p_reality"] = pr = _fin(rc["p_reality"])
 
@@ -355,9 +366,42 @@ def cache_fingerprint(space_fp: str, identity: dict) -> str:
     return hashlib.sha1(_canon({"space": space_fp, "code": identity}).encode()).hexdigest()
 
 
-def _seed(base_run_id) -> int:
+def _seed(strategy_id: str, space_fp: str) -> int:
+    """Variant draw + selection seed: the same strategy and PARAM_SPACE give
+    the same variants on every re-search (no fresh trial family per primary
+    run)."""
     import zlib
-    return zlib.crc32(f"{base_run_id}:param_search".encode())
+    return zlib.crc32(f"{strategy_id}:{space_fp}".encode())
+
+
+def _tuned_row(conn, strategy_id: str):
+    """The strategy's tuned row (tuned_params.load_row) or None. Raises on a
+    DB error: a search must not mistake an unreadable incumbent for none."""
+    from strategies import tuned_params
+    cur = conn.cursor()
+    try:
+        return tuned_params.load_row(cur, strategy_id)
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+
+
+def _with_incumbent(variants: list, space: dict, defaults: dict, tuned: dict, n: int) -> tuple:
+    """(variants, baseline_idx, incumbent|None). A non-empty tuned dict
+    (restricted to the space keys, merged over the defaults) becomes variant
+    1 — replacing a drawn slot, deduplicated — and the baseline; equal to the
+    defaults ⇒ baseline 0."""
+    if not tuned:
+        return variants, 0, None
+    base = {k: defaults[k] for k in sorted(space)}
+    inc = {**base, **{k: tuned[k] for k in sorted(space) if k in tuned}}
+    if variant_key(inc) == variant_key(base):
+        return variants, 0, inc
+    kk = variant_key(inc)
+    rest = [v for v in variants[1:] if variant_key(v) != kk]
+    return ([variants[0], inc] + rest)[:max(int(n), 2)], 1, inc
 
 
 def _primary_run(conn, strategy_id: str):
@@ -448,10 +492,12 @@ def eligible(conn, strategy_id: str) -> tuple:
 def plan(conn, strategy_id: str, *, n_variants: int, budget_mins: int) -> dict:
     try:
         pr = _primary_run(conn, strategy_id)
+        row = _tuned_row(conn, strategy_id) if pr is not None else None
     finally:
         _rollback(conn)
     if pr is None:
         raise ValueError(f"{strategy_id}: no primary run")
+    tuned = dict((row or {}).get("params") or {})
     cls = strategy_class(strategy_id)
     space, problems = parse_space(cls)
     if problems:
@@ -466,14 +512,18 @@ def plan(conn, strategy_id: str, *, n_variants: int, budget_mins: int) -> dict:
            "universe_cap": _universe_cap(pr["config"]), "end_date": pr["end_date"],
            "start_date": pr["start_date"], "est_minutes_per_run": est,
            "fingerprint": sfp, "cache_fingerprint": cache_fingerprint(sfp, ident),
-           "code_identity": ident, "n_planned": n,
+           "code_identity": ident, "n_planned": n, "budget_mins": budget_mins,
+           "baseline": "incumbent" if tuned else "defaults", "baseline_idx": 0,
+           "incumbent": None, "tuned_row": row,
            "decision": None, "reasons": []}
     if n < MIN_VARIANTS:
         out["decision"] = "insufficient_budget"
         out["reasons"].append(f"n={n}<{MIN_VARIANTS} (budget {budget_mins} min / "
                               f"{est:g} min per run)")
         return out
-    out["variants"] = draw_variants(space, defaults, n, _seed(pr["run_id"]))
+    drawn = draw_variants(space, defaults, n, _seed(strategy_id, sfp))
+    out["variants"], out["baseline_idx"], out["incumbent"] = _with_incumbent(
+        drawn, space, defaults, tuned, n)
     return out
 
 
@@ -649,7 +699,9 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
             "n_variants": len(p["variants"]), "universe_cap": p["universe_cap"],
             "end_date": p["end_date"], "start_date": p["start_date"],
             "defaults": p["defaults"], "space": {k: list(v) for k, v in p["space"].items()},
-            "est_minutes_per_run": p["est_minutes_per_run"]}
+            "est_minutes_per_run": p["est_minutes_per_run"],
+            "baseline": p.get("baseline", "defaults"), "baseline_idx": p.get("baseline_idx", 0),
+            "incumbent": p.get("incumbent")}
     if p["decision"]:
         return _done({**base, **meta, "decision": p["decision"], "reasons": list(p["reasons"])})
     variants, extra = p["variants"], []
@@ -676,21 +728,27 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
     meta["variant_sharpes_engine"] = eng
     meta["variant_sharpes_rebuilt"] = [None if x is None else x.get("sharpe") for x in series]
     meta["defaults_engine_sharpe"] = eng[0] if eng else None
-    if series and series[0] is not None and not _representative(series[0]):
+    bi = int(meta["baseline_idx"])
+    bname = "defaults" if bi == 0 else "incumbent"
+    sb = series[bi] if bi < len(series) else None
+    meta["baseline_engine_sharpe"] = eng[bi] if bi < len(eng) else None
+    if sb is not None and not _representative(sb):
         return _done({**base, **meta, "decision": "insufficient",
                       "reasons": extra + [f"series_unrepresentative parity_ok="
-                                          f"{series[0].get('parity_ok')} "
-                                          f"status={series[0].get('status')}"]})
-    if series and series[0] is not None and meta["defaults_engine_sharpe"] is None:
+                                          f"{sb.get('parity_ok')} "
+                                          f"status={sb.get('status')}"]})
+    if sb is not None and meta["baseline_engine_sharpe"] is None:
         return _done({**base, **meta, "decision": "insufficient",
-                      "reasons": extra + ["no_defaults_engine_sharpe"]})
-    excluded = [i for i, x in enumerate(series) if i and x is not None and not _representative(x)]
+                      "reasons": extra + [f"no_{bname}_engine_sharpe"]})
+    excluded = [i for i, x in enumerate(series)
+                if i != bi and x is not None and not _representative(x)]
     if excluded:
         extra.append(f"excluded_unrepresentative={excluded}")
     cols = [None if i in excluded else x for i, x in enumerate(series)]
-    res = select(variants, cols, seed=_seed(p["base_run_id"]),
+    res = select(variants, cols, seed=_seed(strategy_id, p["fingerprint"]),
                  n_bootstrap=int(cfg.get("n_bootstrap") or 5000),
-                 n_reality=int(cfg.get("n_reality") or 2000), space=p["space"])
+                 n_reality=int(cfg.get("n_reality") or 2000), space=p["space"],
+                 baseline_idx=bi if bi < len(variants) else 0)
     res["reasons"] = extra + list(res.get("reasons") or [])
     res = {**base, **res, **meta}
     ci = res.get("candidate_idx")
@@ -786,18 +844,22 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
         out["superseded"] = True
         return _refuse("window", decision="interrupted")
-    base, cand_eng = _fin_or_none(out.get("defaults_engine_sharpe")), \
+    bkey = "baseline_engine_sharpe" if "baseline_engine_sharpe" in out else "defaults_engine_sharpe"
+    bname = out.get("baseline") or "defaults"
+    base, cand_eng = _fin_or_none(out.get(bkey)), \
         _fin_or_none(out.get("candidate_engine_sharpe"))
     if base is None:
-        return _refuse("no_defaults_engine_sharpe")
+        return _refuse(f"no_{bname}_engine_sharpe")
     if cand_eng is None:
         return _refuse("no_candidate_engine_sharpe")
     base, cand_eng = float(base), float(cand_eng)
 
+    reverted = bool(out.get("baseline_idx")) and out.get("candidate_idx") == 0
+    out["reverted_to_defaults"] = reverted
     backtest = backtest or _confirm_backtest
     c, run_id = None, None
     try:
-        c, run_id, metrics = backtest(sid, strategy_params=cand,
+        c, run_id, metrics = backtest(sid, strategy_params={} if reverted else cand,
                                       universe_cap=out.get("universe_cap"),
                                       end_date=out.get("end_date"))
         cs = _fin_or_none((metrics or {}).get("sharpe"))
@@ -813,14 +875,17 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
             return _refuse("confirm_not_reproducible")
         if not (cs - base >= APPLY_MIN_DELTA and n >= MIN_VARIANT_TRADES):
             c.rollback()
-            _log(f"{sid}: confirm {base:.3f}->{cs} n={n} -> reject")
+            _log(f"{sid}: confirm {bname} {base:.3f}->{cs} n={n} -> reject")
             return _refuse("confirm_not_better")
-        note = (f"mc param search: {_canon(cand)} confirm {base:.3f}->{cs:.3f} n={n} "
+        note = (f"mc param search: {'defaults (row emptied)' if reverted else _canon(cand)} "
+                f"confirm {bname} {base:.3f}->{cs:.3f} n={n} "
                 f"(base run {out.get('base_run_id')}, base_end_date {out.get('base_end_date')})")
+        n_tr = int(out.get("n_variants") or 0) or None
         cur = c.cursor()
         try:
-            prior = tuned_params.set_params(cur, sid, cand, actor=ACTOR, reason=note,
-                                            base_run_id=out.get("base_run_id"), run_id=run_id)
+            prior = tuned_params.set_params(cur, sid, None if reverted else cand, actor=ACTOR,
+                                            reason=note, base_run_id=out.get("base_run_id"),
+                                            run_id=run_id, n_trials=n_tr)
             cur.execute("UPDATE strategy_backtest_runs SET notes=%s WHERE run_id=%s",
                         (note, run_id))
         finally:
@@ -952,7 +1017,8 @@ _CHOSEN_KEYS = ("candidate_idx", "defaults_sharpe", "candidate_sharpe",
                 "end_date", "start_date", "est_minutes_per_run", "elapsed_s", "space",
                 "confirm_sharpe", "confirm_n_trades", "apply_reason", "new_run_verdict",
                 "registry_status", "params_before", "variant_sharpes_engine",
-                "reverted_to_defaults", "actor")
+                "reverted_to_defaults", "actor", "baseline", "baseline_idx",
+                "baseline_sharpe", "baseline_engine_sharpe", "incumbent")
 
 
 def record(conn, result: dict) -> int:

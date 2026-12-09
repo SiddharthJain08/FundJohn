@@ -302,6 +302,8 @@ def penv(monkeypatch):
     monkeypatch.setattr(ps, "strategy_class", lambda sid: st["cls"])
     monkeypatch.setattr(ps, "code_identity", lambda sid: {"code_sha": "c1", "head_sha": "h1"})
     monkeypatch.setattr(gate, "_registry", lambda conn, sid: st["registry"])
+    st["tuned_row"] = None
+    monkeypatch.setattr(ps, "_tuned_row", lambda conn, sid: st["tuned_row"])
 
     def sv(conn, sid, **kw):
         st["verdict_kw"] = kw
@@ -376,8 +378,8 @@ def test_eligible_class_load_failure(penv, monkeypatch):
 def test_search_strategy_passes_space_and_seed(penv, monkeypatch, tmp_path, worker):
     seen = {}
 
-    def sel(variants, series, *, seed, n_bootstrap, n_reality, space):
-        seen.update(seed=seed, space=space, n=len(variants), nb=n_bootstrap)
+    def sel(variants, series, *, seed, n_bootstrap, n_reality, space, baseline_idx=0):
+        seen.update(seed=seed, space=space, n=len(variants), nb=n_bootstrap, bi=baseline_idx)
         return {"decision": "keep_defaults", "reasons": ["defaults_are_best"], "candidate": None,
                 "grid": [{"usable": True}] * len(variants), "pbo": 0.5,
                 "defaults_sharpe": 0.4}
@@ -386,7 +388,8 @@ def test_search_strategy_passes_space_and_seed(penv, monkeypatch, tmp_path, work
                                                    "budget_mins": 300, "n_bootstrap": 100},
                              runner=_writer_any(worker))
     assert seen["space"] == ps.parse_space(penv["cls"])[0] and seen["n"] == 6
-    assert seen["seed"] == ps._seed(BASE) and seen["nb"] == 100
+    assert seen["seed"] == ps._seed(SID, res["fingerprint"]) and seen["nb"] == 100
+    assert seen["bi"] == 0 and res["baseline"] == "defaults"
     assert res["decision"] == "keep_defaults" and res["strategy_id"] == SID
     assert res["base_run_id"] == BASE and res["n_variants"] == 6 and res["n_usable"] == 6
     assert res["fingerprint"] and "elapsed_s" in res
@@ -664,8 +667,8 @@ def _series_writer(worker, per):
 
 
 def _cap_select(monkeypatch, seen):
-    def sel(variants, series, *, seed, n_bootstrap, n_reality, space):
-        seen.update(variants=variants, series=series)
+    def sel(variants, series, *, seed, n_bootstrap, n_reality, space, baseline_idx=0):
+        seen.update(variants=variants, series=series, baseline_idx=baseline_idx)
         return {"decision": "keep_defaults", "reasons": ["defaults_are_best"],
                 "candidate": None, "candidate_idx": None,
                 "grid": [{"usable": s is not None} for s in series], "pbo": 0.5}
@@ -1061,3 +1064,82 @@ def test_revert_window_interrupts_before_backtest(renv):
     res = ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"],
                     window_hit=lambda lead: True)
     assert res["decision"] == "interrupted" and res["superseded"] and renv["bt"] == []
+
+
+# ── F2: incumbent-aware plan / search / apply ──────────────────────────────
+def test_plan_seed_is_strategy_and_space_not_base_run(penv):
+    p1 = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    penv["primary"] = dict(penv["primary"], run_id="22222222-2222-2222-2222-222222222222")
+    p2 = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    assert p1["variants"] == p2["variants"] and p1["baseline"] == "defaults"
+    assert p1["baseline_idx"] == 0 and p1["incumbent"] is None
+
+
+def test_plan_incumbent_is_variant_1_and_baseline(penv):
+    p0 = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    penv["tuned_row"] = {"params": {"a": 12, "zz_not_in_space": 1}, "n_trials": 16}
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    assert p["baseline"] == "incumbent" and p["baseline_idx"] == 1
+    assert p["variants"][0] == {"a": 5, "b": 0.5}
+    assert p["variants"][1] == {"a": 12, "b": 0.5} == p["incumbent"]
+    assert len(p["variants"]) == 16 and p["variants"][2:] == p0["variants"][1:15]
+
+
+def test_plan_incumbent_dedup_of_a_drawn_variant(penv):
+    p0 = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    penv["tuned_row"] = {"params": dict(p0["variants"][4])}
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    keys = [ps.variant_key(v) for v in p["variants"]]
+    assert len(set(keys)) == len(keys) == 16 and p["variants"][1] == p0["variants"][4]
+
+
+def test_plan_incumbent_equal_to_defaults_is_baseline_0(penv):
+    penv["tuned_row"] = {"params": {"a": 5}}
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    assert p["baseline"] == "incumbent" and p["baseline_idx"] == 0
+
+
+def test_plan_empty_tuned_row_is_defaults(penv):
+    penv["tuned_row"] = {"params": {}}
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    assert p["baseline"] == "defaults" and p["baseline_idx"] == 0
+
+
+def test_search_passes_incumbent_baseline(penv, monkeypatch, tmp_path, worker):
+    penv["tuned_row"] = {"params": {"a": 12}}
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6,
+                                                   "budget_mins": 300},
+                             runner=_writer_any(worker))
+    assert seen["baseline_idx"] == 1 and seen["variants"][1] == {"a": 12, "b": 0.5}
+    assert res["baseline"] == "incumbent" and res["baseline_idx"] == 1
+    assert "baseline_engine_sharpe" in res
+
+
+def test_confirm_accept_against_incumbent_engine(aenv):
+    r = cand(baseline="incumbent", baseline_idx=1, candidate_idx=3, baseline_engine_sharpe=0.65,
+             n_variants=16)
+    res = ps.confirm_and_apply(FakeConn(), r, dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "confirm_rejected" and res["apply_reason"] == "confirm_not_better"
+    r = cand(baseline="incumbent", baseline_idx=1, candidate_idx=3, baseline_engine_sharpe=0.55,
+             n_variants=16)
+    res = ps.confirm_and_apply(FakeConn(), r, dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "applied" and res["reverted_to_defaults"] is False
+    sp = [e for e in aenv["events"] if not isinstance(e, str) and e[0] == "set_params"][-1]
+    assert sp[2] == {"a": 9, "b": 0.3} and sp[3]["n_trials"] == 16
+
+
+def test_confirm_defaults_winning_empties_row(aenv, monkeypatch):
+    seen = []
+    monkeypatch.setattr(tuned_params, "set_params",
+                        lambda cur, sid, params, **kw: seen.append((params, kw)) or {"before": {"a": 9}})
+    r = cand(baseline="incumbent", baseline_idx=1, candidate_idx=0,
+             candidate={"a": 5, "b": 0.5}, baseline_engine_sharpe=0.55, n_variants=12)
+    res = ps.confirm_and_apply(FakeConn(), r, dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "applied" and res["reverted_to_defaults"] is True
+    assert aenv["bt"][-1][1]["strategy_params"] == {}
+    assert seen[0][0] is None and seen[0][1]["n_trials"] == 12

@@ -202,6 +202,7 @@ PARAM_COUNT_KEYS = ("candidate", "applied", "unjudged", "regressed", "keep_defau
 PARAM_VARIANTS_ENV, PARAM_BUDGET_ENV = "OPENCLAW_MC_PARAM_VARIANTS", "OPENCLAW_MC_PARAM_BUDGET_MINS"
 PARAM_VARIANTS_DEFAULT, PARAM_BUDGET_DEFAULT = 16, 300
 MAIN_LOCK_WAIT_S, MAIN_LOCK_POLL_S = 600.0, 10.0
+PARAM_COOLDOWN_ENV, PARAM_COOLDOWN_DEFAULT = "OPENCLAW_MC_PARAM_COOLDOWN_DAYS", 90
 
 _SQL_EXIT_SEARCHES = """
 SELECT strategy_id, base_run_id::text, new_run_id::text
@@ -305,6 +306,24 @@ def _param_search_rows(conn) -> list:
         return [tuple(r) for r in cur.fetchall()]
     finally:
         cur.close()
+
+
+def _tuned_set_at(conn) -> dict:
+    """{sid: set_at} of every tuned row (emptied rows included)."""
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT strategy_id, set_at FROM strategy_tuned_params")
+        return {r[0]: r[1] for r in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def _cooldown_days() -> float:
+    try:
+        v = float(os.environ.get(PARAM_COOLDOWN_ENV) or PARAM_COOLDOWN_DEFAULT)
+        return v if v >= 0 else float(PARAM_COOLDOWN_DEFAULT)
+    except (TypeError, ValueError):
+        return float(PARAM_COOLDOWN_DEFAULT)
 
 
 def _sleep(s: float) -> None:
@@ -1209,9 +1228,10 @@ def _canon_params(d) -> str:
 def _param_sharpes(res: dict) -> str:
     """The engine Sharpes the accept test uses (defaults engine → confirm,
     winner variant engine), else the selection Sharpes."""
-    de = res.get("defaults_engine_sharpe")
+    inc = res.get("baseline") == "incumbent" and res.get("baseline_engine_sharpe") is not None
+    de = res.get("baseline_engine_sharpe") if inc else res.get("defaults_engine_sharpe")
     if de is not None:
-        s = f"sharpe[engine] defaults {_f(de, '.3f')}"
+        s = f"sharpe[engine] {'incumbent' if inc else 'defaults'} {_f(de, '.3f')}"
         if res.get("confirm_sharpe") is not None:
             s += f"->confirm {_f(res.get('confirm_sharpe'), '.3f')}"
         return s + f" winner {_f(res.get('candidate_engine_sharpe'), '.3f')}"
@@ -1228,7 +1248,8 @@ def _param_line(res: dict) -> str:
             _param_sharpes(res)]
     if res.get("candidate"):
         old = res.get("params_before") or res.get("defaults")
-        bits.append(f"params {_canon_params(old)} -> {_canon_params(res['candidate'])}")
+        new = "defaults" if res.get("reverted_to_defaults") else _canon_params(res["candidate"])
+        bits.append(f"params {_canon_params(old)} -> {new}")
     if res.get("confirm_sharpe") is not None:
         bits.append(f"confirm_n={res.get('confirm_n_trades')}")
     if res.get("apply_reason"):
@@ -1336,6 +1357,29 @@ def run_param_search(args) -> int:
         else:
             sids = list(dict.fromkeys(args.param_search))
         allow_live = not backlog
+        cooling = {}
+        if backlog:
+            cd = _cooldown_days()
+            try:
+                now = _now_utc()
+                for k, at in _tuned_set_at(conn).items():
+                    if at is None:
+                        continue
+                    at = at if getattr(at, "tzinfo", None) else at.replace(tzinfo=timezone.utc)
+                    age = (now - at).total_seconds() / 86400.0
+                    if age < cd:
+                        cooling[k] = age
+            except Exception as e:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                _log(f"tuned-row cooldown lookup failed ({type(e).__name__}: {e}); "
+                     f"refusing the backlog (rc={RC_ERR})")
+                return RC_ERR
+            if cooling:
+                _log(f"cooldown {cd:g} d ({PARAM_COOLDOWN_ENV}): {len(cooling)} strategies "
+                     f"with a tuned row set inside it are skipped")
         _log(f"budget {budget_mins} min, {n_variants} variants per search, "
              f"allow_live={allow_live}")
         scfg = {"n_variants": n_variants, "budget_mins": budget_mins,
@@ -1349,6 +1393,12 @@ def run_param_search(args) -> int:
 
         searched = 0
         for sid in sids:
+            if sid in cooling:
+                counts["ineligible"] += 1
+                done += 1
+                print(f"{sid}: ineligible (cooldown: tuned row set {cooling[sid]:.1f} d ago "
+                      f"< {_cooldown_days():g} d)", flush=True)
+                continue
             try:
                 ok, why = param_search.eligible(conn, sid)
             except Exception as e:  # noqa: BLE001

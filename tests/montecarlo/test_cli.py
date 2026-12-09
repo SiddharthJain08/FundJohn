@@ -11,7 +11,7 @@ import importlib.util
 import json
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -1454,7 +1454,9 @@ def penv(env, monkeypatch):
         return len(calls["p_record"])
     monkeypatch.setattr(ps, "record", record)
     monkeypatch.setattr(cli, "_param_search_rows", lambda conn: list(state["p_searches"]))
+    monkeypatch.setattr(cli, "_tuned_set_at", lambda conn: dict(state.get("p_tuned_at", {})))
     monkeypatch.setattr(cli, "_sleep", lambda s: None)
+    monkeypatch.delenv("OPENCLAW_MC_PARAM_COOLDOWN_DAYS", raising=False)
     return cli, calls, state
 
 
@@ -1945,3 +1947,43 @@ def test_param_revert_exclusive_with_search():
     cli = _load_cli()
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["--param-revert", "S_ZZA", "--param-search", "S_ZZB"])
+
+
+# ── F2: cooldown ───────────────────────────────────────────────────────────
+def test_param_backlog_cooldown_skips_recent_tuned_rows(penv, capsys):
+    cli, calls, state = penv
+    now = state["clock"][0]
+    state["p_tuned_at"] = {"S_ZZA": now - timedelta(days=10), "S_ZZB": now - timedelta(days=120)}
+    assert cli.main(["--param-search-backlog"]) == 0
+    assert "S_ZZA" not in [s for s, _ in calls["p_search"]]
+    assert "S_ZZB" in [s for s, _ in calls["p_search"]]
+    assert "S_ZZA" not in calls["p_elig"]
+    assert all(r[0] != "S_ZZA" for r in calls["p_record"])
+    out = capsys.readouterr().out
+    assert "S_ZZA: ineligible (cooldown" in out
+
+
+def test_param_backlog_cooldown_env(penv, monkeypatch):
+    cli, calls, state = penv
+    now = state["clock"][0]
+    state["p_tuned_at"] = {"S_ZZA": now - timedelta(days=10)}
+    monkeypatch.setenv("OPENCLAW_MC_PARAM_COOLDOWN_DAYS", "5")
+    assert cli.main(["--param-search-backlog"]) == 0
+    assert "S_ZZA" in [s for s, _ in calls["p_search"]]
+
+
+def test_param_explicit_ignores_cooldown(penv):
+    cli, calls, state = penv
+    state["p_tuned_at"] = {"S_ZZA": state["clock"][0] - timedelta(days=1)}
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    assert [s for s, _ in calls["p_search"]] == ["S_ZZA"]
+
+
+def test_param_backlog_cooldown_lookup_failure_refuses(penv, monkeypatch):
+    cli, calls, state = penv
+
+    def boom(conn):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(cli, "_tuned_set_at", boom)
+    assert cli.main(["--param-search-backlog"]) == 1
+    assert calls["p_search"] == []

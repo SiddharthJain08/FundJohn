@@ -173,3 +173,51 @@ def test_select_defaults_best_keeps_defaults():
     r = ps.select(_vars(10), _line(10, rng, means), seed=2, n_bootstrap=100, n_reality=100)
     assert r["decision"] == "keep_defaults" and r["reasons"] == ["defaults_are_best"]
     assert r["candidate_idx"] is None
+
+
+# ── F2: incumbent-aware selection ──────────────────────────────────────────
+def test_select_incumbent_best_is_kept():
+    rng = np.random.default_rng(3)
+    means = [0.0] * 10
+    means[5], means[4], means[6] = 0.002, 0.0015, 0.0015
+    r = ps.select(_vars(10), _line(10, rng, means), seed=1, n_bootstrap=400, n_reality=300,
+                  baseline_idx=5)
+    assert r["decision"] == "keep_defaults" and r["reasons"] == ["incumbent_is_best"]
+    assert r["baseline_idx"] == 5 and r["candidate_idx"] is None
+
+
+def test_select_defaults_can_win_against_incumbent():
+    rng = np.random.default_rng(3)
+    means = [0.0] * 10
+    means[0], means[1], means[2] = 0.0022, 0.0018, 0.0018
+    vs = [{"a": 0.0}] + [{"a": 0.3 + 0.7 * i / 8} for i in range(9)]
+    r = ps.select(vs, _line(10, rng, means), seed=1, n_bootstrap=800, n_reality=500,
+                  baseline_idx=7)
+    assert r["candidate_idx"] == 0, r
+    assert r["decision"] == "candidate", r["reasons"]
+
+
+def test_select_judges_against_the_baseline_column(monkeypatch):
+    seen = {}
+    real = ps.paired_bootstrap
+
+    def spy(d1, r1, d2, r2, **kw):
+        seen["bench"] = np.asarray(r2)
+        return real(d1, r1, d2, r2, **kw)
+    monkeypatch.setattr(ps, "paired_bootstrap", spy)
+    rng = np.random.default_rng(3)
+    means = [0.0] * 10
+    means[5], means[4], means[6] = 0.002, 0.0015, 0.0015
+    ser = _line(10, rng, means)
+    r = ps.select(_vars(10), ser, seed=1, n_bootstrap=200, n_reality=200, baseline_idx=8)
+    assert r["candidate_idx"] == 5
+    assert np.allclose(seen["bench"], ser[8]["returns"])
+
+
+def test_select_incumbent_unusable_is_insufficient():
+    rng = np.random.default_rng(0)
+    ser = _line(8, rng, [0.0] * 8)
+    ser[1] = None
+    r = ps.select(_vars(8), ser, seed=1, n_bootstrap=100, n_reality=100, baseline_idx=1)
+    assert r["decision"] == "insufficient" and r["reasons"] == ["incumbent_unusable"]
+    assert all(g["median_oos_rank"] is None for g in r["grid"])
