@@ -81,3 +81,20 @@ test('a failed run leaves an earlier sentinel untouched (the reader binds on fin
   await assert.rejects(() => collector.runIntradaySnapshotPrices(['AAA']));
   assert.equal(fs.readFileSync(SENTINEL, 'utf8'), before);
 });
+
+// A ticker that has not traded today still returns a `dailyBar` — its LAST
+// session's bar (probed 2026-12-09: ALUB.WS t=2026-12-03, AIIA.U t=2026-12-07).
+// Stamping today's date on it fabricates a bar for a day with no trade, and no
+// final bar will ever exist to replace it (>= 3,009 such rows in the master).
+test('_snapshotToPriceRow drops a dailyBar that belongs to an earlier session', () => {
+  const f = collector._snapshotToPriceRow;
+  const bar = (t) => ({ o: 1, h: 2, l: 0.5, c: 1.5, v: 100, t });
+  assert.equal(f('ALUB-WS', { dailyBar: bar('2026-12-03T05:00:00Z') }, '2026-12-09'), null);
+  assert.deepEqual(f('SPY', { dailyBar: bar('2026-12-09T05:00:00Z') }, '2026-12-09'),
+    { ticker: 'SPY', date: '2026-12-09', open: 1, high: 2, low: 0.5, close: 1.5, volume: 100 });
+  // crypto bars are UTC days: the 12-10 UTC bar must not be filed under ET 12-09
+  assert.equal(f('BTC-USD', { dailyBar: bar('2026-12-10T00:00:00Z') }, '2026-12-09'), null);
+  // no timestamp on the bar (older payloads / fixtures) -> unchanged behaviour
+  assert.deepEqual(f('X', { dailyBar: { o: 1, h: 1, l: 1, c: 1, v: 1 } }, '2026-12-09'),
+    { ticker: 'X', date: '2026-12-09', open: 1, high: 1, low: 1, close: 1, volume: 1 });
+});

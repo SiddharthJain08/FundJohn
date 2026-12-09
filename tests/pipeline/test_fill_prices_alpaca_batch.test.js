@@ -60,7 +60,10 @@ function loadCollector(cliPath, stubs = {}) {
   delete require.cache[require.resolve('../../src/pipeline/collector')];
   const store = require('../../src/pipeline/store');
   Object.assign(store, stubs);
-  return { collector: require('../../src/pipeline/collector'), store };
+  const collector = require('../../src/pipeline/collector');
+  // Snapshot self-heal off for these wiring tests — and never a read of the real master.
+  collector._testHooks.snapshotKeys = async () => ({});
+  return { collector, store };
 }
 
 function upsertRecorder() {
