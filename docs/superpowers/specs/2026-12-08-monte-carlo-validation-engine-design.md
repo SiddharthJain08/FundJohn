@@ -583,3 +583,61 @@ this section wins.
    with eligible cells and ≥ 300 trades); its own backlog picks the strategy up.
 8. **Own lock** (`logs/.mc_param_search.lock`) so primary-run verdict hooks
    keep working during a multi-hour search.
+
+## 18. Stage 3 as built (2026-12-09)
+
+Plan `docs/superpowers/plans/2026-12-08-monte-carlo-stage3-param-search.md`;
+§17 amendments stand except where this section says otherwise.
+
+- **Store.** `strategy_tuned_params` (+ append-only
+  `strategy_tuned_param_changes`; migrations 175, 176 — `n_trials`,
+  `code_sha`, `space_fingerprint`). `run_backtest(strategy_params=None)` and
+  the live loader (`registry.get_approved_strategies(cur=)`, the engine's
+  on-demand exit-hook instance) merge the row over `default_parameters()`.
+  No row ⇒ byte-identical. `config_json` records `strategy_params` /
+  `strategy_params_source` only when non-empty. A failed tuned lookup ABORTS a
+  backtest (missing table still = defaults); live falls back to defaults and
+  logs `TUNED_PARAMS_LOOKUP_FAILED`.
+- **Declaration.** Class attribute `PARAM_SPACE = {name: (low, high) | [choices]}`
+  (tuple = bounds, list = choices, int bounds for int defaults, no bool,
+  default inside). Lint WARN kinds `param_space_missing`,
+  `param_space_unknown_key`, `param_space_malformed` (advisory); coder prompt
+  and skill require it. Worked example: `S24_52wk_high_proximity`.
+- **Search** (`src/montecarlo/param_search.py`, worker
+  `scripts/mc_param_variant.py`). ≤ `OPENCLAW_MC_PARAM_VARIANTS` (16) variants
+  by seeded Latin hypercube, seed = (strategy, space) so a re-search repeats
+  them; variant 0 = coded defaults; an existing tuned row is the INCUMBENT and
+  the baseline. Each variant: capped subprocess (4500M, 45 min, own
+  `oom_score_adj`), uncommitted backtest → series → rollback → npz cache keyed
+  by base run + space + content hashes of the strategy file / engine / worker /
+  series code. Eligible: non-empty valid space, registry pending/approved,
+  primary Sharpe > 0, enforced verdict not fail. Variant 0 must reproduce the
+  base run within 0.05 engine Sharpe. Gates as Stage 2 (PBO < 0.30, paired
+  bootstrap ≥ 0.90, reality check ≤ 0.05) against the baseline; plateau =
+  median OOS rank averaged with the 2 nearest neighbours.
+- **Apply.** One deferred-commit run of the candidate; it must reproduce the
+  candidate variant (±0.05) and beat the baseline's engine Sharpe by ≥ 0.10.
+  **The confirm is a reproduction, not independent validation** — the gates
+  and the in-sample delta are the evidence. Run + tuned row commit in one
+  transaction; registry status is re-read under `FOR SHARE` first. Never
+  applied: a budget-truncated selection; an approved strategy from the
+  backlog. Applying explicit runs need `--actor operator:<name>`.
+- **Stage 1 on a tuned run.** Luck p × cumulative `n_trials` before the
+  BH / critical-p comparison (`verdict.compute_strategy`); untuned runs
+  untouched.
+- **CLI.** `--param-search SID [--no-apply|--dry-run]`,
+  `--param-search-backlog` (90-day cooldown `OPENCLAW_MC_PARAM_COOLDOWN_DAYS`,
+  5 h budget `OPENCLAW_MC_PARAM_BUDGET_MINS`), `--param-revert SID --actor …`
+  (defaults run + emptied row in one transaction). Own lock
+  `logs/.mc_param_search.lock`; rc 5 = guarded window or another backtest
+  running (waits 10 min first), rc 6 = lock held. Unit files in
+  `docs/systemd/mc-param-search/` — NOT installed.
+- **Surfaces.** `/api/mc/param-searches`, `/api/mc/tuned-params`, dashboard
+  Validation section (tables "Tuned parameters in force", "Parameter search");
+  system check `tuned_params_consistency`.
+- **Known limits.** Searches the full/capped universe, not the chosen tier;
+  only luck p is trial-corrected; Stage 2 and Stage 3 each re-open on the
+  other's new primary run (cooldown only on Stage 3); OOM-killed variants
+  count toward the 2-attempt limit; `applied_unjudged` waits for the next
+  fleet run; `validate_strategy`, `auto_backtest`, `universe_grid_cli`, factor
+  screens still instantiate on defaults.

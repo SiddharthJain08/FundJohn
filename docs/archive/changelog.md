@@ -5,6 +5,20 @@ point-in-time: later entries supersede earlier ones (several early entries are
 explicitly corrected by the 2026-07-16 status-correction entry). For current
 architecture see /README.md and /ARCHITECTURE.md.
 
+## 2026-12-09 — Monte Carlo Stage 3 (signal-parameter search) + exit grid 7×7
+
+- Stage 3 merged (spec §17/§18): `strategy_tuned_params` (mig 175/176) read by
+  backtest AND live; `PARAM_SPACE` declaration + lint + coder prompt;
+  `src/montecarlo/param_search.py`, `scripts/mc_param_variant.py`; CLI
+  `--param-search SID`, `--param-search-backlog`, `--param-revert SID`;
+  Stage 1 luck p × n_trials on tuned runs; check `tuned_params_consistency`;
+  dashboard tables (need a johnbot restart). Unit files documented, not
+  installed. No tuned rows exist; nothing is eligible yet.
+- Exit-search grid widened to 0.25× (49 variants). Synthetic test bars and the
+  Stage 1 self-proof bars made Brownian-bridge consistent: sampled bars + level
+  fills gave every stop a ~0.25 % free gain (tight stops won on noise).
+- Measured: paper stop fills 24 ± 7 bp worse than modelled (n = 587).
+
 ## Recent Changes
 
 ### 2026-12-08 — Monte Carlo Stage 2 (exit search) built on `mc-stage2`
