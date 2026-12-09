@@ -885,7 +885,9 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
         try:
             prior = tuned_params.set_params(cur, sid, None if reverted else cand, actor=ACTOR,
                                             reason=note, base_run_id=out.get("base_run_id"),
-                                            run_id=run_id, n_trials=n_tr)
+                                            run_id=run_id, n_trials=n_tr,
+                                            code_sha=(out.get("code_identity") or {}).get("strategy"),
+                                            space_fingerprint=out.get("fingerprint"))
             cur.execute("UPDATE strategy_backtest_runs SET notes=%s WHERE run_id=%s",
                         (note, run_id))
         finally:

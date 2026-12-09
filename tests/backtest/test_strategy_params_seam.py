@@ -76,7 +76,7 @@ def _run(*, strategy_params=None, tuned=None, conn='mock'):
         st.enter_context(patch('backtest.unified_backtest.subprocess.run'))
         st.enter_context(patch('backtest.backtest_panel.rebuild', create=True))
         st.enter_context(patch('montecarlo.hook.spawn_on_primary_run', MagicMock()))
-        st.enter_context(patch.object(tp, 'load', side_effect=_fake_load))
+        st.enter_context(patch.object(tp, 'load_strict', side_effect=_fake_load))
         kwargs = {}
         if strategy_params is not None:
             kwargs['strategy_params'] = strategy_params
@@ -131,7 +131,7 @@ def test_conn_none_resolves_on_short_lived_connection(monkeypatch):
     monkeypatch.setattr(ub.psycopg2, 'connect', lambda uri: connects.append(uri) or fake_conn)
     monkeypatch.setenv('POSTGRES_URI', 'postgresql://zzt-fake/db')
     seen = []
-    monkeypatch.setattr(tp, 'load', lambda cur, sid: seen.append(sid) or {'b': 7})
+    monkeypatch.setattr(tp, 'load_strict', lambda cur, sid: seen.append(sid) or {'b': 7})
     assert ub._resolve_run_strategy_params('S_x', None, None) == ({'b': 7}, 'tuned')
     assert connects == ['postgresql://zzt-fake/db'] and seen == ['S_x']
     fake_conn.close.assert_called_once()
@@ -203,7 +203,7 @@ def test_idle_caller_connection_is_never_touched(monkeypatch):
     monkeypatch.setattr(ub.psycopg2, 'connect', lambda uri: short)
     monkeypatch.setenv('POSTGRES_URI', 'postgresql://zzt-fake/db')
     used = []
-    monkeypatch.setattr(tp, 'load', lambda cur, sid: used.append(cur) or {'b': 4})
+    monkeypatch.setattr(tp, 'load_strict', lambda cur, sid: used.append(cur) or {'b': 4})
     assert ub._resolve_run_strategy_params('S_x', None, caller) == ({'b': 4}, 'tuned')
     assert caller.cursors == []
     assert used == [short.cursor.return_value]
@@ -229,3 +229,42 @@ def test_mock_connection_without_status_keeps_caller_path(monkeypatch):
     conn = MagicMock()
     assert ub._resolve_run_strategy_params('S_x', None, conn) == ({}, 'defaults')
     conn.cursor.assert_called_once()
+
+
+# ── F4: a failed tuned-row query aborts the run ─────────────────────────────
+class _QErr(Exception):
+    pgcode = '57014'
+
+
+class _MissErr(Exception):
+    pgcode = '42P01'
+
+
+def test_resolve_query_error_on_short_connection_raises(monkeypatch):
+    import pytest as _pt
+    fake = MagicMock()
+    fake.cursor.return_value.execute.side_effect = lambda sql, *a: (_ for _ in ()).throw(_QErr()) \
+        if 'strategy_tuned_params' in sql else None
+    monkeypatch.setenv('POSTGRES_URI', 'postgresql://zz')
+    monkeypatch.setattr(ub.psycopg2, 'connect', lambda uri: fake)
+    with _pt.raises(_QErr):
+        ub._resolve_run_strategy_params('S_x', None, None)
+    assert fake.close.called
+
+
+def test_resolve_missing_table_on_short_connection_is_defaults(monkeypatch):
+    fake = MagicMock()
+    fake.cursor.return_value.execute.side_effect = lambda sql, *a: (_ for _ in ()).throw(_MissErr()) \
+        if 'strategy_tuned_params' in sql else None
+    monkeypatch.setenv('POSTGRES_URI', 'postgresql://zz')
+    monkeypatch.setattr(ub.psycopg2, 'connect', lambda uri: fake)
+    assert ub._resolve_run_strategy_params('S_x', None, None) == ({}, 'defaults')
+
+
+def test_resolve_connect_failure_still_defaults(monkeypatch):
+    monkeypatch.setenv('POSTGRES_URI', 'postgresql://zz')
+
+    def boom(uri):
+        raise OSError('refused')
+    monkeypatch.setattr(ub.psycopg2, 'connect', boom)
+    assert ub._resolve_run_strategy_params('S_x', None, None) == ({}, 'defaults')

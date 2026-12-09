@@ -284,3 +284,80 @@ def test_load_row_raises_after_savepoint_restore():
     with pytest.raises(RuntimeError):
         tp.load_row(cur, 'S_x')
     assert any('ROLLBACK TO SAVEPOINT' in s for s in _sqls(cur))
+
+
+# ── F4: strict lookups ─────────────────────────────────────────────────────
+class _PgErr(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.pgcode = code
+
+
+class _ErrCursor(_FakeCursor):
+    def __init__(self, exc):
+        super().__init__()
+        self.exc = exc
+
+    def execute(self, sql, params=None):
+        self.executed.append((sql.strip(), params))
+        if 'strategy_tuned_params' in sql:
+            raise self.exc
+
+
+def test_load_strict_raises_on_query_error():
+    with pytest.raises(_PgErr):
+        tp.load_strict(_ErrCursor(_PgErr('57014')), 'S_x')
+
+
+def test_load_strict_missing_table_is_empty():
+    assert tp.load_strict(_ErrCursor(_PgErr('42P01')), 'S_x') == {}
+
+
+def test_load_strict_row_and_no_row():
+    assert tp.load_strict(_FakeCursor(rows=[({'a': 2},)]), 'S_x') == {'a': 2}
+    assert tp.load_strict(_FakeCursor(rows=[]), 'S_x') == {}
+
+
+def test_resolve_strict_raises_non_strict_defaults():
+    with pytest.raises(_PgErr):
+        tp.resolve_strategy_params(_ErrCursor(_PgErr('57014')), 'S_x', None, strict=True)
+    assert tp.resolve_strategy_params(_ErrCursor(_PgErr('57014')), 'S_x', None) == ({}, 'defaults')
+
+
+def test_load_many_failure_logs_error_with_token(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert tp.load_many(_FakeCursor(raise_on='strategy_tuned_params'), ['S_x']) == {}
+    recs = [r for r in caplog.records if 'TUNED_PARAMS_LOOKUP_FAILED' in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.ERROR
+
+
+def test_registry_lookup_raising_logs_error_token(_stub_loader, monkeypatch, caplog):
+    monkeypatch.setattr(tp, 'load_many', lambda cur, ids: (_ for _ in ()).throw(RuntimeError('x')))
+    with caplog.at_level(logging.WARNING):
+        registry.get_approved_strategies(_rows(), cur=_FakeCursor())
+    recs = [r for r in caplog.records if 'TUNED_PARAMS_LOOKUP_FAILED' in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelno == logging.ERROR
+
+
+# ── F4: on-demand exit-hook instance reads the tuned row too ───────────────
+def test_engine_on_demand_instance_uses_tuned(monkeypatch):
+    from execution import engine
+    monkeypatch.setattr(tp, 'load', lambda cur, sid: {'b': 9})
+    inst = engine._instantiate_with_tuned(_StubStrat, 'S_x', _FakeCursor())
+    assert inst.parameters['b'] == 9
+
+
+def test_engine_on_demand_no_row_or_failure_is_plain_cls(monkeypatch):
+    from execution import engine
+    calls = []
+
+    class _Spy(_StubStrat):
+        def __init__(self, parameters=None):
+            calls.append(parameters)
+            super().__init__(parameters)
+    monkeypatch.setattr(tp, 'load', lambda cur, sid: {})
+    engine._instantiate_with_tuned(_Spy, 'S_x', _FakeCursor())
+    monkeypatch.setattr(tp, 'load', lambda cur, sid: (_ for _ in ()).throw(RuntimeError('x')))
+    engine._instantiate_with_tuned(_Spy, 'S_x', _FakeCursor())
+    engine._instantiate_with_tuned(_Spy, 'S_x', None)
+    assert calls == [None, None, None]

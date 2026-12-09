@@ -2891,6 +2891,24 @@ def detect_confluence(cur, strategy_results: dict, regime_state: str, run_date: 
 # 7. UPDATE P&L
 # ──────────────────────────────────────────────────────────
 
+
+def _instantiate_with_tuned(cls, sid, cur):
+    """On-demand exit-hook instance with the strategy's tuned parameters merged
+    over the coded defaults, as the live loader does (mc Stage 3). No row,
+    an empty row or any lookup/instantiation failure ⇒ cls() exactly as
+    before."""
+    try:
+        from strategies import tuned_params
+        tuned = tuned_params.load(cur, sid) if cur is not None else {}
+        if tuned:
+            inst = cls(parameters=tuned)
+            logger.info('[exit_hook] %s: tuned parameters applied %s', sid, sorted(tuned))
+            return inst
+    except Exception as _e:  # noqa: BLE001
+        logger.warning('[exit_hook] %s: tuned parameters not applied (%s); defaults', sid, _e)
+    return cls()
+
+
 def update_pnl(cur, prices: pd.DataFrame, run_date: date, *,
                strategies=None, regime=None, aux_data=None) -> tuple[int, list]:
     """Update unrealized P&L for all open signals. Close if stop/target hit.
@@ -2933,7 +2951,7 @@ def update_pnl(cur, prices: pd.DataFrame, run_date: date, *,
         try:
             from strategies.registry import load_strategy_class
             cls = load_strategy_class(sid)
-            inst = cls() if cls is not None else None
+            inst = _instantiate_with_tuned(cls, sid, cur) if cls is not None else None
             if inst is not None:
                 LAST_EXIT_HOOK_STATS['loaded_on_demand'] += 1
             else:

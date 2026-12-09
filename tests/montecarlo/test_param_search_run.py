@@ -1143,3 +1143,14 @@ def test_confirm_defaults_winning_empties_row(aenv, monkeypatch):
     assert res["decision"] == "applied" and res["reverted_to_defaults"] is True
     assert aenv["bt"][-1][1]["strategy_params"] == {}
     assert seen[0][0] is None and seen[0][1]["n_trials"] == 12
+
+
+# ── F4: provenance on the row ──────────────────────────────────────────────
+def test_confirm_stores_code_sha_and_space_fingerprint(aenv):
+    r = cand(code_identity={"strategy": "sha-strat", "src/x.py": "o"}, fingerprint="fp-space",
+             n_variants=16)
+    res = ps.confirm_and_apply(FakeConn(), r, dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "applied"
+    sp = [e for e in aenv["events"] if not isinstance(e, str) and e[0] == "set_params"][-1]
+    assert sp[3]["code_sha"] == "sha-strat" and sp[3]["space_fingerprint"] == "fp-space"

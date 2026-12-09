@@ -73,9 +73,33 @@ def load(cur, strategy_id: str) -> dict:
         return {}
 
 
+LOOKUP_FAILED_TOKEN = 'TUNED_PARAMS_LOOKUP_FAILED'
+
+
+def _table_missing(e: BaseException) -> bool:
+    """UndefinedTable (42P01): a fresh clone before mig 175 ⇒ no tuned rows."""
+    return getattr(e, 'pgcode', None) == '42P01' or type(e).__name__ == 'UndefinedTable'
+
+
+def load_strict(cur, strategy_id: str) -> dict:
+    """Tuned params for one strategy; {} on no row / non-object / missing
+    table. RAISES on any other DB error (an error is not "no row")."""
+    try:
+        rows = _guarded_read(
+            cur, 'SELECT params FROM strategy_tuned_params WHERE strategy_id = %s',
+            (strategy_id,))
+    except Exception as e:
+        if _table_missing(e):
+            return {}
+        raise
+    return _as_params(_cell(rows[0], 0, 'params')) if rows else {}
+
+
 def load_many(cur, strategy_ids: list) -> dict:
     """{sid: params} for ids carrying a non-empty tuned dict (one query).
-    Never raises: a lookup failure logs one warning and returns {}."""
+    Never raises: a lookup failure logs one ERROR line (token
+    TUNED_PARAMS_LOOKUP_FAILED) and returns {} (live keeps the registry
+    parameters)."""
     ids = [s for s in (strategy_ids or []) if s]
     if not ids:
         return {}
@@ -84,8 +108,8 @@ def load_many(cur, strategy_ids: list) -> dict:
             cur, 'SELECT strategy_id, params FROM strategy_tuned_params '
                  'WHERE strategy_id = ANY(%s)', (ids,))
     except Exception as e:
-        logger.warning(f'tuned params lookup failed ({type(e).__name__}: {e}); '
-                       f'using registry/default parameters')
+        logger.error(f'{LOOKUP_FAILED_TOKEN}: tuned params lookup failed '
+                     f'({type(e).__name__}: {e}); using registry/default parameters')
         return {}
     out = {}
     for r in rows:
@@ -95,16 +119,17 @@ def load_many(cur, strategy_ids: list) -> dict:
     return out
 
 
-def resolve_strategy_params(cur, strategy_id: str, explicit) -> tuple:
+def resolve_strategy_params(cur, strategy_id: str, explicit, *, strict: bool = False) -> tuple:
     """(params, source) for a backtest run. explicit dict ⇒ exactly that (no
-    DB read; {} ⇒ defaults); None ⇒ the tuned row (none ⇒ defaults)."""
+    DB read; {} ⇒ defaults); None ⇒ the tuned row (none ⇒ defaults).
+    strict ⇒ a lookup error raises (load_strict) instead of running defaults."""
     if explicit is not None:
         if not isinstance(explicit, dict):
             raise ValueError('strategy_params must be a dict')
         return (dict(explicit), 'explicit') if explicit else ({}, 'defaults')
     if cur is None:
         return {}, 'defaults'
-    p = load(cur, strategy_id)
+    p = load_strict(cur, strategy_id) if strict else load(cur, strategy_id)
     return (p, 'tuned') if p else ({}, 'defaults')
 
 

@@ -660,8 +660,8 @@ def get_approved_strategies(db_rows: List[dict], cur=None) -> List:
                 from strategies import tuned_params
                 tuned = tuned_params.load_many(cur, ids) or {}
             except Exception as e:
-                logger.warning(f'tuned params lookup failed ({type(e).__name__}: {e}); '
-                               f'using registry/default parameters')
+                logger.error(f'TUNED_PARAMS_LOOKUP_FAILED: tuned params lookup failed '
+                             f'({type(e).__name__}: {e}); using registry/default parameters')
                 tuned = {}
     instances = []
     for row in db_rows:

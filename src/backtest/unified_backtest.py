@@ -1522,7 +1522,10 @@ def _resolve_run_strategy_params(strategy_id: str, explicit, conn) -> tuple:
     strategies.tuned_params). An idle caller connection is never touched (a
     statement would open a transaction held across the simulation and pin
     run_at's NOW()); it and conn=None read on a short-lived autocommit
-    connection closed before the simulation. Lookup failure ⇒ defaults."""
+    connection closed before the simulation. A failed tuned-row QUERY raises
+    (the run is aborted rather than silently simulated on defaults); a
+    missing table (fresh clone) or no reachable DB (no URI / connect
+    failure) ⇒ defaults, as before."""
     from strategies import tuned_params
     if explicit is not None:
         out = tuned_params.resolve_strategy_params(None, strategy_id, explicit)
@@ -1536,7 +1539,7 @@ def _resolve_run_strategy_params(strategy_id: str, explicit, conn) -> tuple:
     if conn is not None:
         cur = conn.cursor()
         try:
-            return tuned_params.resolve_strategy_params(cur, strategy_id, None)
+            return tuned_params.resolve_strategy_params(cur, strategy_id, None, strict=True)
         finally:
             try:
                 cur.close()
@@ -1552,7 +1555,7 @@ def _resolve_run_strategy_params(strategy_id: str, explicit, conn) -> tuple:
         return {}, 'defaults'
     try:
         _c.autocommit = True
-        return tuned_params.resolve_strategy_params(_c.cursor(), strategy_id, None)
+        return tuned_params.resolve_strategy_params(_c.cursor(), strategy_id, None, strict=True)
     finally:
         try:
             _c.close()
