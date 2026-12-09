@@ -71,6 +71,14 @@ def _run_price_fill(date: str) -> int:
         return 125
 
 
+def _min_equity_frac() -> float:
+    try:
+        f = float(os.environ.get('OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC', '0.5'))
+    except ValueError:
+        return 0.5
+    return f if 0.0 <= f <= 1.0 else 0.5
+
+
 def _freshness_ok(date: str, not_before: dt.datetime | None = None) -> tuple[bool, int]:
     """True + durable-row-count when the snapshot sentinel says a snapshot for
     `date` landed. With `not_before` (the start of the calling run) a sentinel
@@ -79,13 +87,28 @@ def _freshness_ok(date: str, not_before: dt.datetime | None = None) -> tuple[boo
     gate, already bound to its episode's `done` status) any snapshot of `date`
     counts — the same meaning the old coverage test had.
 
-    Missing / unreadable / other-day / zero-row sentinel -> (False, 0).
+    Rows alone are not enough: the snapshot fetches equities, crypto and
+    index/forex separately and each class fails soft, so a run whose equity
+    call failed still writes a few crypto/index rows. The sentinel carries
+    per-class `requested` / `built` counts and the run is fresh only when at
+    least `OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC` (default 0.5) of the requested
+    equity tickers got a row (no equity requested -> rows > 0 suffices).
+
+    Missing / unreadable / other-day / zero-row / count-less / equity-starved
+    sentinel -> (False, 0).
     """
     try:
         import json
         s = json.loads(_sentinel_path().read_text())
         rows = int(s.get('rows') or 0)
         if s.get('date') != date or rows <= 0:
+            return (False, 0)
+        req = int((s.get('requested') or {})['equity'])
+        got = int((s.get('built') or {})['equity'])
+        need = _min_equity_frac() * req
+        if req > 0 and got < need:
+            print(f'[refetch] snapshot not fresh: equity rows {got}/{req} requested '
+                  f'(< {_min_equity_frac():.0%})')
             return (False, 0)
         if not_before is not None:
             fin = dt.datetime.fromisoformat(str(s.get('finished_at')).replace('Z', '+00:00'))
@@ -95,6 +118,9 @@ def _freshness_ok(date: str, not_before: dt.datetime | None = None) -> tuple[boo
                 return (False, 0)
         return (True, rows)
     except FileNotFoundError:
+        return (False, 0)
+    except (KeyError, TypeError):
+        print('[refetch] snapshot sentinel has no per-class counts — not fresh')
         return (False, 0)
     except Exception as e:
         print(f'[refetch] freshness check error: {e}')

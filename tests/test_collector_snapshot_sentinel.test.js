@@ -55,6 +55,8 @@ test('rows are buffered as alpaca-snapshot and a success sentinel is written aft
   assert.equal(s.date, collector._etParts().date);
   assert.equal(s.rows, 2);
   assert.equal(s.source, 'alpaca-snapshot');
+  assert.deepEqual(s.requested, { equity: 3, crypto: 0, index: 0, forex: 0 }, 'per-class requested counts');
+  assert.deepEqual(s.built, { equity: 2, crypto: 0, index: 0, forex: 0 }, 'per-class built counts');
   assert.ok(Date.parse(s.finished_at) >= t0 - 1000);
   assert.deepEqual(fs.readdirSync(path.dirname(SENTINEL)), ['intraday_snapshot_last.json'], 'atomic write leaves no tmp file');
 });
@@ -92,6 +94,11 @@ test('_snapshotToPriceRow drops a dailyBar that belongs to an earlier session', 
   assert.equal(f('ALUB-WS', { dailyBar: bar('2026-12-03T05:00:00Z') }, '2026-12-09'), null);
   assert.deepEqual(f('SPY', { dailyBar: bar('2026-12-09T05:00:00Z') }, '2026-12-09'),
     { ticker: 'SPY', date: '2026-12-09', open: 1, high: 2, low: 0.5, close: 1.5, volume: 100 });
+  // kill switch: the old behaviour (last session's bar filed under today)
+  process.env.OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR = '1';
+  try {
+    assert.equal(f('ALUB-WS', { dailyBar: bar('2026-12-03T05:00:00Z') }, '2026-12-09').date, '2026-12-09');
+  } finally { delete process.env.OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR; }
   // crypto bars are UTC days: the 12-10 UTC bar must not be filed under ET 12-09
   assert.equal(f('BTC-USD', { dailyBar: bar('2026-12-10T00:00:00Z') }, '2026-12-09'), null);
   // no timestamp on the bar (older payloads / fixtures) -> unchanged behaviour

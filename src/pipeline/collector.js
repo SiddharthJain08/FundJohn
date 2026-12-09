@@ -1432,7 +1432,18 @@ function _snapshotToPriceRow(ticker, snap, dateStr) {
   // under today's date fabricates a bar for a non-trading day that no final
   // bar can ever replace. `t` is the bar's session start (05:00Z/04:00Z for
   // equities, 00:00Z for crypto), so its UTC date is the bar's own date.
-  if (typeof db.t === 'string' && db.t.length >= 10 && db.t.slice(0, 10) !== dateStr) return null;
+  //
+  // Effect on the redeploy that reads this snapshot (traced 2026-12-09): the
+  // name has NO row today, exactly as on every non-snapshot day — the 15:00 ET
+  // compute's close proxy already rejects a stale print by the same rule
+  // (close_proxy_snapshot._price_from_snap: "only nodes stamped that date
+  // qualify") and engine.load_prices does no forward-fill. Marks and P&L use
+  // the last non-NaN close (same number the stale copy carried); a strategy
+  // that needs today's price emits no fresh signal for the name.
+  // OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR=1 restores the old behaviour (the
+  // last session's bar filed under today).
+  if (process.env.OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR !== '1'
+      && typeof db.t === 'string' && db.t.length >= 10 && db.t.slice(0, 10) !== dateStr) return null;
   return { ticker, date: dateStr, open: db.o, high: db.h, low: db.l, close: db.c, volume: db.v };
 }
 
@@ -1600,8 +1611,21 @@ async function runIntradaySnapshotPrices(tickers = null) {
   }
   if (durable > 0) {
     try {
+      // Per-class counts: the reader (scripts/refetch_prices.py) requires a
+      // minimum share of the requested EQUITY tickers before it calls the run
+      // fresh — a run where the equity call failed and only crypto/index rows
+      // landed must not open the redeploy gate. `built` = rows built from a
+      // provider answer dated today; `rows` = what the flush made durable.
+      const built = { equity: 0, crypto: 0, index: 0, forex: 0 };
+      for (const row of rows) {
+        const cls = _classifyMarketTicker(row.ticker);
+        const k = cls === 'etf' ? 'equity' : cls;
+        if (k in built) built[k]++;
+      }
       _writeSnapshotSentinel({
         date: dateStr, rows: durable, source: SNAPSHOT_SOURCE,
+        requested: { equity: buckets.etf.length, crypto: buckets.crypto.length, index: buckets.index.length, forex: buckets.forex.length },
+        built,
         finished_at: new Date().toISOString(), pid: process.pid,
       });
     } catch (err) {

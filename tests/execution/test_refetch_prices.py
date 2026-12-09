@@ -81,6 +81,8 @@ import json as _json
 def _sentinel(tmp_path, monkeypatch, **payload):
     f = tmp_path / 'intraday_snapshot_last.json'
     if payload:
+        payload.setdefault('requested', {'equity': 5000, 'crypto': 34, 'index': 11, 'forex': 3})
+        payload.setdefault('built', {'equity': 4950, 'crypto': 33, 'index': 11, 'forex': 3})
         f.write_text(_json.dumps(payload))
     monkeypatch.setenv('OPENCLAW_SNAPSHOT_SENTINEL', str(f))
     return f
@@ -136,6 +138,7 @@ def test_run_succeeds_on_a_sentinel_written_by_this_run(tmp_path, monkeypatch):
     def _fill(date):
         f.write_text(_json.dumps({
             'date': date, 'rows': 4969,
+            'requested': {'equity': 5000}, 'built': {'equity': 4930},
             'finished_at': _dt.datetime.now(_dt.timezone.utc).isoformat().replace('+00:00', 'Z')}))
         return 0
     monkeypatch.setattr(rp, '_run_price_fill', _fill)
@@ -150,3 +153,32 @@ def test_freshness_does_not_touch_the_database(tmp_path, monkeypatch):
               finished_at='2026-12-09T15:00:00Z')
     monkeypatch.setenv('POSTGRES_URI', 'postgresql://invalid.invalid:1/none')
     assert rp._freshness_ok('2026-12-09') == (True, 1)
+
+
+def test_freshness_needs_a_minimum_share_of_the_requested_equity_tickers(tmp_path, monkeypatch):
+    """The equity call failed soft and only crypto / index rows landed: rows > 0
+    but the redeploy must not size on it."""
+    base = dict(date='2026-12-09', rows=47, finished_at='2026-12-09T15:00:00Z')
+    f = _sentinel(tmp_path, monkeypatch, **base,
+                  requested={'equity': 5000, 'crypto': 34, 'index': 11, 'forex': 3},
+                  built={'equity': 0, 'crypto': 33, 'index': 11, 'forex': 3})
+    assert rp._freshness_ok('2026-12-09') == (False, 0)
+    w = lambda n, req=5000: f.write_text(_json.dumps(
+        dict(base, rows=n + 47, requested={'equity': req}, built={'equity': n})))
+    w(2499)
+    assert rp._freshness_ok('2026-12-09') == (False, 0)            # just under half
+    w(2500)
+    assert rp._freshness_ok('2026-12-09') == (True, 2547)          # exactly half
+    monkeypatch.setenv('OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC', '0.9')
+    assert rp._freshness_ok('2026-12-09') == (False, 0)
+    monkeypatch.setenv('OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC', 'junk')
+    assert rp._freshness_ok('2026-12-09') == (True, 2547)          # junk -> default 0.5
+    w(0, req=0)                                                    # crypto-only universe
+    assert rp._freshness_ok('2026-12-09') == (True, 47)
+
+
+def test_freshness_rejects_a_sentinel_without_per_class_counts(tmp_path, monkeypatch):
+    f = _sentinel(tmp_path, monkeypatch)
+    f.write_text(_json.dumps({'date': '2026-12-09', 'rows': 5002,
+                              'finished_at': '2026-12-09T15:00:00Z'}))
+    assert rp._freshness_ok('2026-12-09') == (False, 0)
