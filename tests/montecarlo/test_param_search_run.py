@@ -487,7 +487,7 @@ def test_confirm_accept_reassigns_chosen_tier(aenv):
 
 @pytest.mark.parametrize("metrics,cand_eng", [({"sharpe": 0.59, "total_trades": 200}, 0.58),
                                               ({"sharpe": 0.72, "total_trades": 29}, 0.72),
-                                              ({"sharpe": None, "total_trades": 200}, 0.72)])
+                                              ({"sharpe": 0.30, "total_trades": 200}, 0.31)])
 def test_confirm_reject_rolls_back_no_set_params(aenv, metrics, cand_eng):
     aenv["metrics"] = metrics
     res = ps.confirm_and_apply(FakeConn(), cand(candidate_engine_sharpe=cand_eng),
@@ -639,14 +639,6 @@ def test_cache_fingerprint_covers_code_and_head(monkeypatch, tmp_path, worker):
     b = ps.cache_fingerprint("sfp", {"code_sha": "c2", "head_sha": "h1"})
     ps.run_variants(_plan(fp=b), cache_dir=tmp_path, runner=_writer(worker, calls))
     assert calls == [1, 2, 3, 4] * 2
-
-
-def test_code_identity_uses_engine_code_sha(monkeypatch):
-    from backtest import unified_backtest as ub
-    monkeypatch.setattr(ub, "find_strategy_file", lambda sid: "/x/S_ZZT1.py")
-    monkeypatch.setattr(ub, "_code_sha", lambda fp: "sha-of-" + fp)
-    monkeypatch.setattr(ps, "_HEAD_SHA", "headsha")
-    assert ps.code_identity(SID) == {"code_sha": "sha-of-/x/S_ZZT1.py", "head_sha": "headsha"}
 
 
 def test_plan_cache_fingerprint_and_pure_space_fp(penv, monkeypatch):
@@ -846,7 +838,8 @@ def test_search_budget_truncated_too_few_is_insufficient_budget(penv, monkeypatc
                                                    "deadline": 1000.0 + 50 * 60},
                              runner=runner)
     assert res["decision"] == "insufficient_budget" and seen == {}
-    assert "budget_truncated after 3" in res["reasons"][0] and not res.get("superseded")
+    assert "budget_truncated after 3" in res["reasons"][0]
+    assert res["superseded"] is True          # variants cached: the backlog retries it
 
 
 def test_search_default_deadline_is_budget(penv, monkeypatch, tmp_path):
@@ -861,3 +854,154 @@ def test_search_default_deadline_is_budget(penv, monkeypatch, tmp_path):
     res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "budget_mins": 120})
     assert res["decision"] == "interrupted" and res["superseded"] is True
     assert t0 + 120 * 60 - 5 <= seen["deadline"] <= time.monotonic() + 120 * 60
+
+
+# ── fix round 2 ────────────────────────────────────────────────────────────
+def test_code_identity_content_hashes(monkeypatch, tmp_path):
+    from backtest import unified_backtest as ub
+    f = tmp_path / "S_ZZT1.py"
+    monkeypatch.setattr(ub, "find_strategy_file", lambda sid: str(f))
+    f.write_text("X = 1\n")
+    a = ps.code_identity(SID)
+    assert set(a) == {"strategy", *ps.CODE_FILES} and "head_sha" not in a
+    f.write_text("X = 2\n")
+    b = ps.code_identity(SID)
+    f.write_text("X = 1\n")
+    c = ps.code_identity(SID)
+    assert a["strategy"] != b["strategy"] and a == c
+    fa, fb, fc = (ps.cache_fingerprint("sfp", x) for x in (a, b, c))
+    assert fa != fb and fa == fc
+    p = dict(_plan(fp=fa))
+    assert ps.cache_path(p, {"a": 1}, tmp_path) != ps.cache_path(dict(p, cache_fingerprint=fb),
+                                                                 {"a": 1}, tmp_path)
+
+
+def test_code_identity_unreadable_raises(monkeypatch, tmp_path):
+    from backtest import unified_backtest as ub
+    monkeypatch.setattr(ub, "find_strategy_file", lambda sid: str(tmp_path / "missing.py"))
+    with pytest.raises(OSError):
+        ps.code_identity(SID)
+    monkeypatch.setattr(ub, "find_strategy_file", lambda sid: None)
+    with pytest.raises(FileNotFoundError):
+        ps.code_identity(SID)
+
+
+def test_code_identity_engine_file_change_changes_key(monkeypatch, tmp_path):
+    from backtest import unified_backtest as ub
+    f = tmp_path / "S_ZZT1.py"
+    f.write_text("X = 1\n")
+    monkeypatch.setattr(ub, "find_strategy_file", lambda sid: str(f))
+    for rel in ps.CODE_FILES:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("engine v1\n")
+    monkeypatch.setattr(ps, "_repo_root", lambda: tmp_path)
+    a = ps.code_identity(SID)
+    (tmp_path / "src/montecarlo/series.py").write_text("engine v2\n")
+    assert ps.cache_fingerprint("sfp", a) != ps.cache_fingerprint("sfp", ps.code_identity(SID))
+    (tmp_path / "scripts/mc_param_variant.py").unlink()
+    with pytest.raises(OSError):
+        ps.code_identity(SID)
+
+
+def test_plan_stage_insufficient_budget_not_superseded(penv, tmp_path):
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 16,
+                                                   "budget_mins": 60})
+    assert res["decision"] == "insufficient_budget" and not res.get("superseded")
+    assert not any("budget_truncated" in r for r in res["reasons"])
+
+
+def test_search_none_defaults_engine_sharpe_is_insufficient(penv, monkeypatch, tmp_path, worker):
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    p0 = ps.plan(FakeConn(), SID, n_variants=6, budget_mins=300)["variants"][0]
+    runner = _series_writer(worker, lambda pr: {"engine_sharpe": float("nan")} if pr == p0
+                            else None)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6},
+                             runner=runner)
+    assert res["decision"] == "insufficient" and res["reasons"] == ["no_defaults_engine_sharpe"]
+    assert seen == {}
+
+
+@pytest.mark.parametrize("cand_eng", [None, float("nan")])
+def test_confirm_none_or_nan_candidate_engine_refused(aenv, cand_eng):
+    res = ps.confirm_and_apply(FakeConn(), cand(candidate_engine_sharpe=cand_eng), dry_run=False,
+                               allow_live=False, backtest=aenv["backtest"])
+    assert res["apply_reason"] == "no_candidate_engine_sharpe" and aenv["bt"] == []
+
+
+@pytest.mark.parametrize("sh", [None, float("nan")])
+def test_confirm_none_or_nan_confirm_sharpe_refused(aenv, sh):
+    aenv["metrics"] = {"sharpe": sh, "total_trades": 200}
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["apply_reason"] == "no_confirm_sharpe" and res["applied"] is False
+    assert aenv["cconn"].commits == 0 and aenv["cconn"].rollbacks >= 1
+    assert not [e for e in aenv["events"] if not isinstance(e, str)]
+
+
+# real select on synthetic series: index bookkeeping with None columns / truncation
+@pytest.fixture
+def real_select_env(penv, monkeypatch):
+    from backtest import risk_free
+    monkeypatch.setenv("OPENCLAW_RF_SOURCE", "const")
+    risk_free.clear_cache()
+    penv["cls"] = _cls(space={"a": (1, 40)}, defaults={"a": 3})
+    yield penv
+    risk_free.clear_cache()
+
+
+def _planted_writer(worker, excluded_a=None):
+    """mean daily return peaks around a=30 (broad plateau); engine_sharpe
+    encodes the variant (a / 1000) so the bookkeeping is checkable."""
+    import pandas as pd
+    dates = pd.bdate_range("2019-01-01", periods=1500)
+
+    def runner(plan, params, out_path, timeout_s=None):
+        a = int(params["a"])
+        rng = np.random.default_rng(1000 + a)
+        mu = 0.0025 * np.exp(-((a - 30) / 8.0) ** 2)
+        r = mu + 0.006 * rng.standard_normal(len(dates))
+        worker.write_npz(out_path, dates=list(dates), returns=r, n_trades=400, sharpe=None,
+                         elapsed_s=1.0, params=params, engine_sharpe=a / 1000.0,
+                         parity_ok=(a != excluded_a), status=None)
+        return True
+    return runner
+
+
+def test_real_select_candidate_index_with_excluded_variant_before_it(real_select_env, tmp_path,
+                                                                    worker):
+    vs = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)["variants"]
+    ex = vs[1]["a"]
+    res = ps.search_strategy(FakeConn(), SID,
+                             cfg={"cache_dir": tmp_path, "n_variants": 16, "n_bootstrap": 300,
+                                  "n_reality": 300},
+                             runner=_planted_writer(worker, excluded_a=ex))
+    assert any(r.startswith("excluded_unrepresentative=[1]") for r in res["reasons"])
+    assert res["grid"][1]["usable"] is False
+    ci = res["candidate_idx"]
+    assert ci is not None and ci > 1
+    assert res["candidate"] == vs[ci]
+    assert res["candidate_engine_sharpe"] == pytest.approx(vs[ci]["a"] / 1000.0)
+    assert res["defaults_engine_sharpe"] == pytest.approx(0.003)
+    assert abs(vs[ci]["a"] - 30) <= 10                 # on the planted plateau
+
+
+def test_real_select_candidate_after_truncation(real_select_env, tmp_path, worker, monkeypatch):
+    import time
+    t = {"now": 5000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: t["now"])
+    base = _planted_writer(worker)
+
+    def runner(plan, params, out_path, timeout_s=None):
+        t["now"] += 15 * 60
+        return base(plan, params, out_path)
+    vs = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)["variants"]
+    res = ps.search_strategy(FakeConn(), SID,
+                             cfg={"cache_dir": tmp_path, "n_variants": 16, "n_bootstrap": 300,
+                                  "n_reality": 300, "deadline": 5000.0 + 160 * 60},
+                             runner=runner)
+    assert res["n_variants"] == 10 and len(res["grid"]) == 10
+    assert any("budget_truncated" in r for r in res["reasons"])
+    ci = res["candidate_idx"]
+    assert ci is not None and ci < 10 and res["candidate"] == vs[ci]
+    assert res["candidate_engine_sharpe"] == pytest.approx(vs[ci]["a"] / 1000.0)

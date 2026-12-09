@@ -322,41 +322,37 @@ def default_cache_dir():
     return Path(os.environ.get(CACHE_DIR_ENV) or (_repo_root() / "data/cache/mc_param_search"))
 
 
-_HEAD_SHA = None
+CODE_FILES = ("src/backtest/unified_backtest.py", "scripts/mc_param_variant.py",
+              "src/montecarlo/series.py")      # repo-relative; + the strategy file
 
 
-def _head_sha() -> str:
-    """Repo HEAD sha, read once per process ('unknown' on failure)."""
-    global _HEAD_SHA
-    if _HEAD_SHA is None:
-        import subprocess
-        try:
-            r = subprocess.run(["git", "-C", str(_repo_root()), "rev-parse", "HEAD"],
-                               capture_output=True, text=True, timeout=10)
-            _HEAD_SHA = (r.stdout or "").strip() if r.returncode == 0 else ""
-        except Exception:
-            _HEAD_SHA = ""
-        _HEAD_SHA = _HEAD_SHA or "unknown"
-    return _HEAD_SHA
+def _content_sha(path) -> str:
+    """sha1 of the file's bytes. Raises when the file cannot be read (never a
+    constant fallback: a key that ignores the code would mix versions)."""
+    with open(path, "rb") as fh:
+        return hashlib.sha1(fh.read()).hexdigest()
 
 
 def code_identity(strategy_id: str) -> dict:
-    """{'code_sha': the strategy file's sha as config_json records it,
-    'head_sha': repo HEAD} — part of the variant cache key, so a cached
-    variant is never reused across code versions."""
+    """{'strategy': sha1(strategy file bytes), '<CODE_FILES path>': sha1, …}:
+    the CONTENT of every file that shapes a variant's series. Part of the
+    variant cache key; independent of the repo HEAD, so commits elsewhere
+    keep the partial cache and uncommitted edits change the key."""
     from backtest import unified_backtest as ub
     fp = ub.find_strategy_file(strategy_id)
-    try:
-        code = ub._code_sha(fp) if fp else "unknown"
-    except Exception:
-        code = "unknown"
-    return {"code_sha": code or "unknown", "head_sha": _head_sha()}
+    if not fp:
+        raise FileNotFoundError(f"no implementation file for {strategy_id}")
+    out = {"strategy": _content_sha(fp)}
+    root = _repo_root()
+    for rel in CODE_FILES:
+        out[rel] = _content_sha(root / rel)
+    return out
 
 
 def cache_fingerprint(space_fp: str, identity: dict) -> str:
-    payload = {"space": space_fp, "code_sha": identity.get("code_sha"),
-               "head_sha": identity.get("head_sha")}
-    return hashlib.sha1(_canon(payload).encode()).hexdigest()
+    if not identity:
+        raise ValueError("cache_fingerprint needs a code identity")
+    return hashlib.sha1(_canon({"space": space_fp, "code": identity}).encode()).hexdigest()
 
 
 def _seed(base_run_id) -> int:
@@ -667,7 +663,10 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
         series, variants = e.series, variants[:e.done]
         n_ok = sum(1 for x in series if _usable(x) and _representative(x))
         if n_ok < MIN_VARIANTS:
+            # superseded: the finished variants are cached, the backlog retries
+            # (only the PLAN-stage insufficient_budget is a live row)
             return _done({**base, **meta, "decision": "insufficient_budget",
+                          "superseded": True,
                           "n_variants": len(variants), "n_usable": n_ok,
                           "reasons": [f"budget_truncated after {e.done} variant(s): "
                                       f"{n_ok} usable < {MIN_VARIANTS}"]})
@@ -682,6 +681,9 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
                       "reasons": extra + [f"series_unrepresentative parity_ok="
                                           f"{series[0].get('parity_ok')} "
                                           f"status={series[0].get('status')}"]})
+    if series and series[0] is not None and meta["defaults_engine_sharpe"] is None:
+        return _done({**base, **meta, "decision": "insufficient",
+                      "reasons": extra + ["no_defaults_engine_sharpe"]})
     excluded = [i for i, x in enumerate(series) if i and x is not None and not _representative(x)]
     if excluded:
         extra.append(f"excluded_unrepresentative={excluded}")
@@ -695,6 +697,14 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
     res["candidate_engine_sharpe"] = eng[ci] if ci is not None and ci < len(eng) else None
     res["n_usable"] = int(sum(1 for g in res.get("grid") or [] if g.get("usable")))
     return _done(res)
+
+
+def _fin_or_none(x):
+    """float(x) when finite, else None (None / NaN / inf / unparsable)."""
+    try:
+        return _fin(x)
+    except (TypeError, ValueError):
+        return None
 
 
 def _rollback(conn) -> None:
@@ -776,7 +786,8 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
         out["superseded"] = True
         return _refuse("window", decision="interrupted")
-    base, cand_eng = out.get("defaults_engine_sharpe"), out.get("candidate_engine_sharpe")
+    base, cand_eng = _fin_or_none(out.get("defaults_engine_sharpe")), \
+        _fin_or_none(out.get("candidate_engine_sharpe"))
     if base is None:
         return _refuse("no_defaults_engine_sharpe")
     if cand_eng is None:
@@ -789,13 +800,12 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
         c, run_id, metrics = backtest(sid, strategy_params=cand,
                                       universe_cap=out.get("universe_cap"),
                                       end_date=out.get("end_date"))
-        cs = (metrics or {}).get("sharpe")
-        cs = None if cs is None else float(cs)
+        cs = _fin_or_none((metrics or {}).get("sharpe"))
         n = int((metrics or {}).get("total_trades") or 0)
         out["confirm_sharpe"], out["confirm_n_trades"] = cs, n
         if cs is None:
             c.rollback()
-            return _refuse("confirm_not_better")
+            return _refuse("no_confirm_sharpe")
         out["confirm_vs_variant_delta"] = dv = cs - cand_eng
         if abs(dv) > CONFIRM_REPRO_TOL:
             c.rollback()
