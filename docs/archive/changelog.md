@@ -41,6 +41,8 @@ architecture see /README.md and /ARCHITECTURE.md.
   14 index/forex tickers), one flush per batch of dates, no deletes, report in
   `logs/snapshot_repair_<ts>.json`. Dry run by default.
 
+**Fix wave (same day, after review).** (C1) A bar fetched today with `--adjustment split` for a date before a later split's ex-date is on the post-split basis while its stored neighbours are not (`docs/reference/sp7-adjustment-convention.md` §4): the repair no longer selects keys with `key_date < ex_date <= today` (union of `corporate_actions.parquet` and `data/.pending_split_rebackfills.txt`; 1,221 keys / 46 tickers on the live master, listed as `split_held`), every fetched bar is checked against the stored snapshot it would replace (`basis_held`: range containment ±5 %, high/low bounds, close ±35 % unless the bar's range contains the snapshot's), and the EOD snapshot self-heal applies the same split exclusion. (I2) Keys that legitimately keep their snapshot row (`split_held` / `basis_held` / `no_bar`) are merged into `output/snapshot_bar_exceptions.json` (`OPENCLAW_SNAPSHOT_EXCEPTIONS`); `snapshot_bars_stale` subtracts them and reports them apart, the self-heal skips them. (M2) The snapshot sentinel carries per-class requested/built counts; `refetch_prices` needs ≥ `OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC` (0.5) of the requested equity tickers. (I3) The stale-`dailyBar` drop stays (kill switch `OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR=1`). Repair `--deadline` = next occurrence of HH:MM UTC (default 12:00), capped at the next 09:00 ET; `--apply` refuses to start Mon–Fri 09:00–17:45 ET without `--allow-rth`.
+
 ## 2026-12-09 — Monte Carlo Stage 3 (signal-parameter search) + exit grid 7×7
 
 - Stage 3 merged (spec §17/§18): `strategy_tuned_params` (mig 175/176) read by
