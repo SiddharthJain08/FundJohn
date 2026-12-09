@@ -22,7 +22,7 @@ test('loader maps rows, filters on stage/superseded, fails open', async () => {
   let sql = '';
   const rows = await loadExitSearches(async (s) => { sql = s; return { rows: [{ strategy_id: 'ZZT1', applied: false, chosen: { dsr: 0.2 } }] }; }, 7);
   assert.strictEqual(rows[0].dsr, 0.2);
-  assert.ok(/stage = 'exit'/.test(sql) && /NOT superseded/.test(sql));
+  assert.ok(/stage = \$2/.test(sql) && /NOT superseded/.test(sql));
   const w = console.warn; console.warn = () => {};
   try { assert.deepStrictEqual(await loadExitSearches(async () => { throw new Error('x'); }), []); }
   finally { console.warn = w; }
@@ -38,4 +38,15 @@ test('recent-changes route + render carry the stop/target scale deltas', () => {
   const srv = fs.readFileSync(path.join(__dirname, '../src/channels/api/server.js'), 'utf8');
   assert.ok(srv.includes("_delta('stop×',   a.stop_scale_before,   a.stop_scale_after"));
   assert.ok(srv.includes("_delta('target×', a.target_scale_before, a.target_scale_after"));
+});
+test('param stage: parameterised stage, winner params and search metrics mapped', async () => {
+  let args = null;
+  const rows = await loadExitSearches(async (_s, a) => { args = a; return { rows: [{ strategy_id: 'ZZT3', decision: 'candidate', pbo: 0.1,
+    chosen: { params: { n_long: 3 }, defaults_sharpe: 0.5, defaults_engine_sharpe: 0.4, candidate_engine_sharpe: 0.9, n_variants: 24, p_reality: 0.03, p_improve: 0.95 } }] }; }, 30, 'param');
+  assert.deepStrictEqual(args, [30, 'param']);
+  assert.deepStrictEqual([rows[0].params, rows[0].defaults_sharpe, rows[0].defaults_engine_sharpe, rows[0].candidate_engine_sharpe, rows[0].n_variants, rows[0].p_reality],
+    [{ n_long: 3 }, 0.5, 0.4, 0.9, 24, 0.03]);
+  await loadExitSearches(async (_s, a) => { args = a; return { rows: [] }; }, 30, "x'; DROP");
+  assert.deepStrictEqual(args, [30, 'exit']);
+  assert.strictEqual(mapExitSearchRow({ strategy_id: 'Z', chosen: { params: [1] } }).params, null);
 });

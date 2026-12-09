@@ -2075,6 +2075,16 @@ app.get('/api/mc/exit-searches', async (req, res) => {
   }
 });
 
+// Monte Carlo Stage 3 parameter-search results (same store, stage 'param').
+app.get('/api/mc/param-searches', async (req, res) => {
+  try {
+    const rows = await require('../../lib/mc_exit_search_api').loadExitSearches(dbQuery, req.query.days, 'param');
+    res.json({ searches: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Current-regime strategy similarity matrix (operator 2026-07-27): powers the
 // expanded panel's "Similar Active Strategies" ordering + pairwise-ρ column.
 // Same store the sizer's corr/tangency S_adj reads (strategy_similarity_matrix,
@@ -5042,6 +5052,22 @@ body.rs-chat-locked{overflow:hidden}
             <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">P(improve)</th>
             <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">DSR</th>
             <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">Confirm Sharpe</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">When</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <div class="st-sub-label" style="margin:4px 0">Parameter search (30d) <span class="st-sub-label" id="mc-ps-count">—</span></div>
+      <table id="mc-ps-table" style="border-collapse:collapse;width:100%;font-size:12px">
+        <thead>
+          <tr style="text-align:left;color:var(--muted);font-size:11px">
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Strategy</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Decision</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">Parameters</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">PBO</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">P(improve)</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">P(luck)</th>
+            <th style="padding:6px 8px;border-bottom:1px solid var(--border2);text-align:right">Sharpe defaults → winner</th>
             <th style="padding:6px 8px;border-bottom:1px solid var(--border2)">When</th>
           </tr>
         </thead>
@@ -9629,7 +9655,7 @@ function _actRenderPreview(data, host) {
 
 async function loadStrategies() {
   try {
-    const [rows, jobs, failures, dataUsage, driftResp, appliedResp, exitResp, simResp] = await Promise.all([
+    const [rows, jobs, failures, dataUsage, driftResp, appliedResp, exitResp, paramResp, simResp] = await Promise.all([
       _safeFetch('/api/strategies',                  [], { critical: true, label: 'strategies list' }),
       _safeFetch('/api/approvals/active',            [], { label: 'active approvals' }),
       _safeFetch('/api/approvals/recent-failures',   [], { label: 'recent failures' }),
@@ -9637,6 +9663,7 @@ async function loadStrategies() {
       _safeFetch('/api/regime-drift',                { signals: [] }, { label: 'regime drift' }),
       _safeFetch('/api/regime-proposals/applied?days=7', { applied: [] }, { label: 'applied adjustments' }),
       _safeFetch('/api/mc/exit-searches?days=30', { searches: [] }, { label: 'exit searches' }),
+      _safeFetch('/api/mc/param-searches?days=30', { searches: [] }, { label: 'param searches' }),
       _safeFetch('/api/strategy-similarity',         { regime: null, matrix: {} }, { label: 'similarity matrix' }),
     ]);
     _stSimMatrix = (simResp && simResp.matrix) ? simResp.matrix : {};
@@ -9647,6 +9674,7 @@ async function loadStrategies() {
     _loadActivationCard();
     _loadActivationTradesCard();
     _mcRenderExitSearches(exitResp?.searches || []);
+    _mcRenderParamSearches(paramResp?.searches || []);
     _saRenderApplied(appliedResp?.applied || []);
     // 2026-05-19: calibration-addenda panel removed (operator no longer
     // edits Mastermind's weekly prompt — research-page-only entry).
@@ -10123,6 +10151,39 @@ function _mcRenderExitSearches(rows) {
       '<td style="' + td + ';text-align:right">' + e(f(r.p_improve, 2)) + '</td>' +
       '<td style="' + td + ';text-align:right">' + e(f(r.dsr, 2)) + '</td>' +
       '<td style="' + td + ';text-align:right">' + e(f(r.confirm_sharpe, 2)) + '</td>' +
+      '<td style="' + td + ';color:var(--muted);font-size:11px">' + e(r.computed_at ? String(r.computed_at).slice(0, 10) : '—') + '</td>';
+    tbody.appendChild(tr);
+  }
+}
+
+function _mcRenderParamSearches(rows) {
+  const tbody = document.querySelector('#mc-ps-table tbody');
+  const countEl = document.getElementById('mc-ps-count');
+  if (!tbody) return;
+  if (countEl) countEl.textContent = rows.length ? '(' + rows.length + ')' : '(none)';
+  tbody.innerHTML = '';
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="8" style="padding:6px 8px;color:var(--muted)">No parameter searches in the last 30 days.</td></tr>';
+    return;
+  }
+  const e = (v) => _escStr(escapeHtml(String(v == null ? '' : v)));
+  const f = (v, d) => (v == null ? '—' : Number(v).toFixed(d));
+  const td = 'padding:5px 8px;border-bottom:1px solid var(--border2)';
+  for (const r of rows) {
+    const bg = r.applied ? '#2ea043' : '#57606a';
+    const label = (r.decision || '—') + (r.applied ? ' · applied' : '');
+    const params = r.params ? Object.keys(r.params).map((k) => k + '=' + r.params[k]).join(', ') : '—';
+    const d0 = r.defaults_engine_sharpe != null ? r.defaults_engine_sharpe : r.defaults_sharpe;
+    const w0 = r.candidate_engine_sharpe != null ? r.candidate_engine_sharpe : r.candidate_sharpe;
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td style="' + td + ';font-family:ui-monospace,Menlo,monospace;font-size:11px">' + e(r.strategy_id) + '</td>' +
+      '<td style="' + td + '" title="' + e((r.reasons || []).join('; ')) + '"><span style="padding:1px 6px;border-radius:3px;font-size:10px;background:' + bg + ';color:#fff">' + e(label) + '</span></td>' +
+      '<td style="' + td + ';font-family:ui-monospace,Menlo,monospace;font-size:11px">' + e(params) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.pbo, 2)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.p_improve, 2)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(r.p_reality, 3)) + '</td>' +
+      '<td style="' + td + ';text-align:right">' + e(f(d0, 2) + ' → ' + f(w0, 2)) + '</td>' +
       '<td style="' + td + ';color:var(--muted);font-size:11px">' + e(r.computed_at ? String(r.computed_at).slice(0, 10) : '—') + '</td>';
     tbody.appendChild(tr);
   }

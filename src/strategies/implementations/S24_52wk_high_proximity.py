@@ -21,6 +21,8 @@ class FiftyTwoWeekHighProximityStrategy(BaseStrategy):
     signal_frequency = 'monthly'
     min_lookback     = 260
     active_in_regimes = ['LOW_VOL', 'TRANSITIONING']
+    # Free choices only: lookback_days (52 weeks) is the paper's definition, hold_days is an exit knob.
+    PARAM_SPACE      = {'n_long': (1, 6), 'min_proximity': (0.80, 0.98)}
 
     def default_parameters(self):
         return {

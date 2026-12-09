@@ -304,6 +304,23 @@ class TestWarnRules(unittest.TestCase):
             with self.subTest(snippet=snippet):
                 self.assertEqual(sl.lint_warnings(OK_HEAD + snippet), [])
 
+    def test_param_space_rules(self):
+        cls = ("class S:\n    id = 'ZZT1'\n{attr}    def default_parameters(self):\n"
+               "        return {body}\n")
+        def kinds(attr='', body="{'a': 1, 'b': 2.0}"):
+            return [v.kind for v in sl.lint_warnings(OK_HEAD + cls.format(attr=attr, body=body))]
+        self.assertEqual(kinds(), ['param_space_missing'])
+        self.assertEqual(kinds("    PARAM_SPACE = {'a': (0, 5)}\n"), [])
+        self.assertEqual(kinds("    PARAM_SPACE: dict = {'b': [1.0, 2.0]}\n"), [])
+        self.assertEqual(kinds("    PARAM_SPACE = {'zz': (0, 5)}\n"), ['param_space_unknown_key'])
+        self.assertEqual(kinds("    PARAM_SPACE = {'a': (0, 5), 'zz': [1]}\n"), ['param_space_unknown_key'])
+        # cannot tell / nothing to tune -> silent
+        self.assertEqual(kinds(body='{}'), [])
+        self.assertEqual(kinds(body='dict(a=1)'), [])
+        self.assertEqual(kinds(body="{'a': 1, **other}"), [])
+        self.assertEqual(kinds("    PARAM_SPACE = SPACE\n"), [])
+        self.assertEqual(sl.lint_warnings(OK_HEAD + 'class T:\n    x = 1\n'), [])
+
     def test_main_block_findings_are_tagged(self):
         vs = sl.lint_warnings(OK_HEAD + "if __name__ == '__main__':\n    x = s.shift(-1)\n")
         self.assertEqual(len(vs), 1)

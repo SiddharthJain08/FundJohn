@@ -367,7 +367,8 @@ def format_violations(violations) -> list:
 # the exit code unless `--strict` is passed (nothing in the pipeline does).
 # Pure AST — `strategies.asof` is matched as an import STATEMENT, never imported.
 WARN_KINDS = ('negative_shift', 'unguarded_parquet_read',
-              'rolling_without_min_periods', 'raw_epsilon_literal')
+              'rolling_without_min_periods', 'raw_epsilon_literal',
+              'param_space_missing', 'param_space_unknown_key')
 
 _MAIN_TAG = ' [__main__]'
 
@@ -411,6 +412,46 @@ def _is_main_guard(node) -> bool:
             and any(isinstance(x, ast.Constant) and x.value == '__main__' for x in sides))
 
 
+def _default_params_keys(cls):
+    """Literal str keys of `default_parameters()`'s returned dict, else None (cannot tell)."""
+    for fn in cls.body:
+        if isinstance(fn, ast.FunctionDef) and fn.name == 'default_parameters':
+            dicts = [n.value for n in ast.walk(fn)
+                     if isinstance(n, ast.Return) and isinstance(n.value, ast.Dict)]
+            if len(dicts) != 1:
+                return None
+            keys = dicts[0].keys
+            if not all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in keys):
+                return None
+            return fn, [k.value for k in keys]
+    return None
+
+
+def _param_space_findings(tree):
+    for cls in ast.walk(tree):
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        got = _default_params_keys(cls)
+        if got is None:
+            continue
+        fn, keys = got
+        space = None
+        for st in cls.body:
+            tgt, val = (st.targets, st.value) if isinstance(st, ast.Assign) else \
+                       ([st.target], st.value) if isinstance(st, ast.AnnAssign) else ([], None)
+            if any(isinstance(t, ast.Name) and t.id == 'PARAM_SPACE' for t in tgt):
+                space = (st, val)
+        if space is None:
+            if keys:
+                yield fn, 'param_space_missing', 'default_parameters() has tunable keys but no class-level PARAM_SPACE'
+            continue
+        st, val = space
+        if isinstance(val, ast.Dict):
+            for k in val.keys:
+                if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value not in keys:
+                    yield st, 'param_space_unknown_key', f'PARAM_SPACE key {k.value!r} is not in default_parameters()'
+
+
 def lint_warnings(source: str, filename: str = '<candidate>') -> list:
     """WARN-channel findings (WARN_KINDS) for `source`. Syntax errors yield []."""
     try:
@@ -452,6 +493,8 @@ def lint_warnings(source: str, filename: str = '<candidate>') -> list:
         elif isinstance(node, ast.Constant) and type(node.value) is float \
                 and 1e-12 <= abs(node.value) <= 1e-6:
             add(node, 'raw_epsilon_literal', f'float literal {node.value!r} (use a named epsilon)')
+    for node, kind, detail in _param_space_findings(tree):
+        add(node, kind, detail)
     out.sort(key=lambda v: (v.line, v.kind, v.detail))
     return out
 

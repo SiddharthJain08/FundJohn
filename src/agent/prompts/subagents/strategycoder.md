@@ -150,6 +150,19 @@ Do **not** use `NEUTRAL`, `RISK_OFF`, `RISK_ON`, or any other label. Pick the 1�
 - Volatility / tail / crisis-alpha → `['TRANSITIONING', 'HIGH_VOL', 'CRISIS']`
 - All-weather / robust → all four
 
+### Tunable parameters — PARAM_SPACE
+
+Every numeric choice the paper leaves free goes in `default_parameters()` AND is read through `self.parameters[...]` — never a module constant. Declare the search space as a class attribute:
+
+```python
+PARAM_SPACE = {'n_long': (1, 6), 'min_proximity': (0.80, 0.98), 'rank_by': ['ret', 'sharpe']}
+```
+
+- Format: `{name: (low, high)}` for numeric bounds, `{name: [choices]}` for categorical.
+- List ONLY the free choices; values the paper fixes are not listed. 1–6 entries.
+- Bounds must be ones the paper or common practice supports, and the default must lie inside them.
+- No stop / target / hold-period knobs — exits are searched separately.
+
 ### Artifact 2 — Registry entry
 File: `src/strategies/registry.py`
 Add to `_IMPL_MAP`: `"strategy_id": YourStrategyClass`

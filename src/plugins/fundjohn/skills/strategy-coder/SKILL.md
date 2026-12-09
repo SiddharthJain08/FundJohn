@@ -60,6 +60,7 @@ class {ClassName}(BaseStrategy):
 - Call `self.position_scale(regime_state)` for regime-adjusted sizing
 - No naked imports inside method bodies
 - Maximum 200 lines total
+- Free numeric choices live in `default_parameters()`, are read via `self.parameters[...]`, and are declared in a class-level `PARAM_SPACE = {name: (low, high) | [choices]}` (only those, 1–6 entries, default inside the bounds; no stop/target/hold knobs)
 
 ### Signal dataclass fields — exact definition from `src/strategies/base.py`
 ```python

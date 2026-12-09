@@ -25,20 +25,27 @@ function mapExitSearchRow(r) {
     p_improve: _num(c.p_improve),
     dsr: _num(c.dsr),
     confirm_sharpe: _num(c.confirm_sharpe),
+    params: c.params && typeof c.params === 'object' && !Array.isArray(c.params) ? c.params : null,
+    defaults_sharpe: _num(c.defaults_sharpe),
+    defaults_engine_sharpe: _num(c.defaults_engine_sharpe),
+    candidate_engine_sharpe: _num(c.candidate_engine_sharpe),
+    n_variants: _num(c.n_variants),
+    p_reality: _num(c.p_reality),
     reasons: Array.isArray(reasons) ? reasons : [],
     computed_at: r.computed_at || null,
   };
 }
 
-async function loadExitSearches(dbQuery, days = 30) {
+async function loadExitSearches(dbQuery, days = 30, stage = 'exit') {
+  const st = stage === 'param' ? 'param' : 'exit';
   const d = Math.min(Math.max(parseInt(days, 10) || 30, 1), 365);
   try {
     const r = await dbQuery(
       `SELECT strategy_id, decision, applied, pbo, chosen, reasons, computed_at
          FROM strategy_mc_searches
-        WHERE stage = 'exit' AND NOT superseded
+        WHERE stage = $2 AND NOT superseded
           AND computed_at >= now() - ($1::int * interval '1 day')
-        ORDER BY computed_at DESC, id DESC`, [d]);
+        ORDER BY computed_at DESC, id DESC`, [d, st]);
     return ((r && r.rows) || []).map(mapExitSearchRow);
   } catch (e) {
     if (!_warned) { _warned = true; console.warn(`[mc_exit_search_api] query failed (${e.message}); answering []`); }
