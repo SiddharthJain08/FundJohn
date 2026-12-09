@@ -302,6 +302,7 @@ WINDOW_LEAD_MIN = 50
 CACHE_DIR_ENV = "OPENCLAW_MC_PARAM_CACHE_DIR"
 CONFIRM_LOCK_TIMEOUT_MS = 30000
 CONFIRM_REPRO_TOL = 0.05       # |confirm − candidate variant| engine Sharpe, same vintage
+BASE_REPRO_TOL = 0.05          # |variant 0 − base primary run total_sharpe| (no tuned row)
 _SQL_PRIMARY = ("SELECT run_id::text, total_sharpe, end_date, start_date, config_json "
                 "FROM strategy_backtest_runs WHERE strategy_id = %s AND primary_window "
                 "ORDER BY run_at DESC LIMIT 1")
@@ -513,6 +514,7 @@ def plan(conn, strategy_id: str, *, n_variants: int, budget_mins: int) -> dict:
            "start_date": pr["start_date"], "est_minutes_per_run": est,
            "fingerprint": sfp, "cache_fingerprint": cache_fingerprint(sfp, ident),
            "code_identity": ident, "n_planned": n, "budget_mins": budget_mins,
+           "base_total_sharpe": pr["total_sharpe"],
            "baseline": "incumbent" if tuned else "defaults", "baseline_idx": 0,
            "incumbent": None, "tuned_row": row,
            "decision": None, "reasons": []}
@@ -682,6 +684,8 @@ def variant_cmd(plan: dict, params: dict, out_path, *, scope: bool) -> tuple:
         argv += ["--universe-cap", str(plan["universe_cap"])]
     if plan.get("end_date"):
         argv += ["--end-date", str(plan["end_date"])]
+    if plan.get("start_date"):
+        argv += ["--start-date", str(plan["start_date"])]
     argv = ["nice", "-n", "19"] + argv
     if scope:
         argv = ["systemd-run", "--scope", "--quiet", "-p",
@@ -901,7 +905,7 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
             "defaults": p["defaults"], "space": {k: list(v) for k, v in p["space"].items()},
             "est_minutes_per_run": p["est_minutes_per_run"],
             "baseline": p.get("baseline", "defaults"), "baseline_idx": p.get("baseline_idx", 0),
-            "incumbent": p.get("incumbent")}
+            "incumbent": p.get("incumbent"), "base_total_sharpe": p.get("base_total_sharpe")}
     if p["decision"]:
         return _done({**base, **meta, "decision": p["decision"], "reasons": list(p["reasons"])})
     extra = []
@@ -962,6 +966,14 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
     if sb is not None and meta["baseline_engine_sharpe"] is None:
         return _done({**base, **meta, "decision": "insufficient",
                       "reasons": extra + [f"no_{bname}_engine_sharpe"]})
+    # no tuned row: variant 0 must reproduce the base primary run (same data /
+    # env vintage), else the search compares against a different world
+    bts, d0e = _fin_or_none(meta.get("base_total_sharpe")), _fin_or_none(meta["defaults_engine_sharpe"])
+    if meta["baseline"] == "defaults" and series and series[0] is not None:
+        if bts is None or d0e is None or abs(d0e - bts) > BASE_REPRO_TOL:
+            return _done({**base, **meta, "decision": "insufficient",
+                          "reasons": extra + [f"base_not_reproduced variant0={d0e} "
+                                              f"base_run={bts} tol={BASE_REPRO_TOL}"]})
     excluded = [i for i, x in enumerate(series)
                 if i != bi and x is not None and not _representative(x)]
     if excluded:
@@ -1019,8 +1031,33 @@ def _confirm_backtest(strategy_id: str, *, strategy_params: dict, universe_cap=N
     return c, run_id, metrics
 
 
+def _registry_status_for_share(c, sid: str):
+    """Registry status read on the apply connection with a FOR SHARE row lock
+    (a concurrent approve/demote waits for our commit / rollback)."""
+    cur = c.cursor()
+    try:
+        cur.execute("SELECT status FROM strategy_registry WHERE id = %s FOR SHARE", (sid,))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+    return None if not row else row[0]
+
+
+def _other_primary_on(c, sid: str, run_id) -> list:
+    """Rows of the strategy other than the new run still primary in the apply
+    transaction (run_backtest demoted every row it saw; one here was
+    committed after that UPDATE)."""
+    cur = c.cursor()
+    try:
+        cur.execute("SELECT run_id::text FROM strategy_backtest_runs WHERE strategy_id = %s "
+                    "AND primary_window AND run_id <> %s", (sid, run_id))
+        return [r[0] for r in (cur.fetchall() or [])]
+    finally:
+        cur.close()
+
+
 def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, backtest=None,
-                      window_hit=None) -> dict:
+                      window_hit=None, actor: str = None) -> dict:
     """Candidate only. ONE deferred-commit confirming run with the candidate
     parameters (same universe cap / end date as the variants). Every Sharpe
     compared here is the ENGINE's (run_backtest metrics) of the same data
@@ -1029,7 +1066,13 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     ≥ APPLY_MIN_DELTA on ≥ MIN_VARIANT_TRADES trades ⇒ the tuned row is
     written on the SAME connection and committed with the new primary run
     (atomic). Reject / exception ⇒ rollback, nothing written. The new run
-    keeps the base run's end date by design (base_end_date in its notes)."""
+    keeps the base run's start / end date by design (base_end_date in its
+    notes). Right before the write, on the apply connection: registry status
+    re-read FOR SHARE (approved without allow_live ⇒ stays `candidate`,
+    live_requires_explicit) and the base run re-checked as the committed
+    primary (else stale_base_run). A budget-truncated selection is never
+    applied (`candidate`, truncated_review_only). actor ⇒ set_by / audit
+    `mc_param_search:<actor>`."""
     from montecarlo import exit_search as es
     from montecarlo import gate
     from strategies import tuned_params
@@ -1043,6 +1086,10 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
         out["apply_reason"] = "not_candidate"
         return out
     sid, cand = out["strategy_id"], dict(out["candidate"])
+    if any("budget_truncated" in str(r) for r in out["reasons"]):
+        out["apply_reason"] = "truncated_review_only"     # stays a candidate (operator review)
+        return out
+    who = f"{ACTOR}:{actor}" if actor else ACTOR
 
     def _refuse(reason, decision="confirm_rejected"):
         out["decision"], out["apply_reason"] = decision, reason
@@ -1086,7 +1133,8 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
     try:
         c, run_id, metrics = backtest(sid, strategy_params={} if reverted else cand,
                                       universe_cap=out.get("universe_cap"),
-                                      end_date=out.get("end_date"))
+                                      end_date=out.get("end_date"),
+                                      start_date=out.get("start_date"))
         cs = _fin_or_none((metrics or {}).get("sharpe"))
         n = int((metrics or {}).get("total_trades") or 0)
         out["confirm_sharpe"], out["confirm_n_trades"] = cs, n
@@ -1106,9 +1154,25 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
                 f"confirm {bname} {base:.3f}->{cs:.3f} n={n} "
                 f"(base run {out.get('base_run_id')}, base_end_date {out.get('base_end_date')})")
         n_tr = int(out.get("n_variants") or 0) or None
+        # races since the search: re-read right before the write, on c
+        st_now = _registry_status_for_share(c, sid)
+        out["registry_status"] = st_now
+        if st_now == "approved" and not allow_live:
+            c.rollback()
+            out["apply_reason"] = "live_requires_explicit"      # decision stays candidate
+            _log(f"{sid}: approved since the search; not applied (live_requires_explicit)")
+            return out
+        try:
+            primary_now = gate._primary_run_id(conn, sid)
+        finally:
+            _rollback(conn)
+        others = _other_primary_on(c, sid, run_id)
+        if primary_now != str(out.get("base_run_id")) or others:
+            c.rollback()
+            return _refuse("stale_base_run")
         cur = c.cursor()
         try:
-            prior = tuned_params.set_params(cur, sid, None if reverted else cand, actor=ACTOR,
+            prior = tuned_params.set_params(cur, sid, None if reverted else cand, actor=who,
                                             reason=note, base_run_id=out.get("base_run_id"),
                                             run_id=run_id, n_trials=n_tr,
                                             code_sha=(out.get("code_identity") or {}).get("strategy"),
@@ -1133,8 +1197,8 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
                 pass
 
     out.update({"applied": True, "decision": "applied", "new_run_id": str(run_id),
-                "apply_reason": "confirm_better"})
-    _log(f"{sid}: APPLIED {note} new run {run_id}")
+                "apply_reason": "confirm_better", "actor": who})
+    _log(f"{sid}: APPLIED {note} new run {run_id} by {who}")
     _after_commit(sid, out)
     return out
 

@@ -29,7 +29,12 @@
             validation lock taken with a bounded wait (MAIN_LOCK_WAIT_S, 10
             min; timeout ⇒ `applied_unjudged`) and released right after →
             a strategy_mc_searches row (stage='param'). Explicit
-            --param-search may apply to approved strategies; the backlog
+            --param-search may apply to approved strategies and then needs
+            --actor operator:<name> (argparse error otherwise, unless
+            --no-apply / --dry-run; written as mc_param_search:<actor>); a
+            budget-truncated selection is never applied (candidate,
+            truncated_review_only); an applied run whose verdict could not
+            run gets the detached primary-run hook; the backlog
             (approved / pending_approval non-sleeve strategies whose current
             primary run has no live param row as base_run_id or new_run_id)
             applies to non-approved strategies only (an approved candidate is
@@ -1361,7 +1366,8 @@ def run_param_search(args) -> int:
                  f"current primary run")
         else:
             sids = list(dict.fromkeys(args.param_search))
-        allow_live = not backlog
+        actor = None if backlog else args.actor
+        allow_live = (not backlog) and bool(actor)
         cooling = {}
         if backlog:
             cd = _cooldown_days()
@@ -1461,11 +1467,13 @@ def run_param_search(args) -> int:
                         else:
                             res = param_search.confirm_and_apply(
                                 conn, res, dry_run=False, allow_live=allow_live,
-                                window_hit=_hit)
+                                window_hit=_hit, actor=actor)
                 dec = res.get("decision")
                 if dec == "applied":
                     _judge_param_run(conn, res, args=args, cfg=cfg, gate_mode=gate_mode)
                     dec = res["decision"]
+                    if dec == "applied_unjudged":
+                        _spawn_unjudged(res)
                 counted = _count_param(counts, dec)
                 if dec == "interrupted":          # window hits only (budget stops never are)
                     res["superseded"] = True
@@ -1671,7 +1679,9 @@ def build_parser() -> argparse.ArgumentParser:
                            "new primary run; requires --actor operator:<name>. Run it as a "
                            "capped transient unit (systemd-run -p MemoryMax=5G nice -n 19 …)")
     ap.add_argument("--actor", default=None,
-                    help="operator:<name> (required by --resurrect and --param-revert)")
+                    help="operator:<name> (required by --resurrect, --param-revert and an "
+                         "applying --param-search; written to the tuned row as "
+                         "mc_param_search:<actor>)")
     ap.add_argument("--no-gate", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip-selfproof", action="store_true")
@@ -1696,7 +1706,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if (args.param_search and not (args.dry_run or args.no_apply)
+            and not str(args.actor or "").startswith("operator:")):
+        ap.error("--param-search may apply (approved strategies included): "
+                 "--actor operator:<name> is required (or --no-apply / --dry-run)")
     if args.resurrect:
         return run_resurrect(args)
     if args.all:

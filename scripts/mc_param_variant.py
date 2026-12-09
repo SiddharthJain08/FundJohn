@@ -4,7 +4,7 @@ strategy under an explicit parameter dict, its whole-run daily return series
 read back on the SAME (uncommitted) connection, then ROLLED BACK.
 
   mc_param_variant.py --strategy SID --params JSON --out PATH
-                      [--universe-cap X] [--end-date D]
+                      [--universe-cap X] [--end-date D] [--start-date D]
 
 Never commits. The series is read before anything can roll back, and its
 run_id must equal the run_id run_backtest returned (else the variant fails:
@@ -81,14 +81,16 @@ def write_npz(path, *, dates, returns, n_trades, sharpe, elapsed_s, params,
     os.replace(tmp, path)
 
 
-def run(strategy_id: str, params: dict, out, *, universe_cap=None, end_date=None) -> int:
+def run(strategy_id: str, params: dict, out, *, universe_cap=None, end_date=None,
+        start_date=None) -> int:
     t0 = time.monotonic()
     c = _connect()
+    kw = {"start_date": str(start_date)} if start_date else {}
     try:
         run_id, metrics = ub.run_backtest(
             strategy_id, conn=c, commit=False, return_metrics=True,
             strategy_params=dict(params), universe_cap=universe_cap, end_date=end_date,
-            generate_tearsheet=False)
+            generate_tearsheet=False, **kw)
         ss = series.load_strategy_series(c, strategy_id)
         if ss is None or str(ss.run_id) != str(run_id):
             got = None if ss is None else ss.run_id
@@ -125,13 +127,14 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--universe-cap", default=None)
     ap.add_argument("--end-date", default=None)
+    ap.add_argument("--start-date", default=None)
     a = ap.parse_args(argv)
     try:
         params = json.loads(a.params)
         if not isinstance(params, dict):
             raise ValueError("--params must be a JSON object")
         return run(a.strategy, params, a.out, universe_cap=a.universe_cap or None,
-                   end_date=a.end_date or None)
+                   end_date=a.end_date or None, start_date=a.start_date or None)
     except Exception as e:  # noqa: BLE001
         _log(f"{a.strategy}: variant failed ({type(e).__name__}: {e})")
         return 2

@@ -446,6 +446,8 @@ def penv(monkeypatch):
     monkeypatch.setattr(gate, "_registry", lambda conn, sid: st["registry"])
     st["tuned_row"] = None
     monkeypatch.setattr(ps, "_tuned_row", lambda conn, sid: st["tuned_row"])
+    # the variant-0 reproduction guard has its own tests; elsewhere it is off
+    monkeypatch.setattr(ps, "BASE_REPRO_TOL", float("inf"))
 
     def sv(conn, sid, **kw):
         st["verdict_kw"] = kw
@@ -611,11 +613,11 @@ def test_confirm_accept_set_params_then_commit(aenv):
     assert res["new_run_id"] == "new-run" and res["confirm_sharpe"] == 0.7
     sid, kw = aenv["bt"][0]
     assert kw == {"strategy_params": {"a": 9, "b": 0.3}, "universe_cap": "tier_liquid",
-                  "end_date": "2026-11-30"}
+                  "end_date": "2026-11-30", "start_date": None}
     ev = [e if isinstance(e, str) else e[0] for e in aenv["events"]]
     assert ev.index("set_params") < ev.index("commit")
     assert ev.count("commit") == 1 and "rollback" not in ev
-    _, _, params, skw = aenv["events"][0]
+    _, _, params, skw = [e for e in aenv["events"] if not isinstance(e, str)][0]
     assert params == {"a": 9, "b": 0.3} and skw["actor"] == ps.ACTOR
     assert skw["base_run_id"] == BASE and skw["run_id"] == "new-run"
     c = aenv["cconn"]
@@ -897,7 +899,8 @@ def test_confirm_notes_and_chosen_carry_base_end_date(aenv):
     assert res["applied"] and res["base_end_date"] == "2026-11-30"
     note_sql = [p for q, p in aenv["cconn"].sql if q.startswith("UPDATE strategy_backtest_runs")]
     assert "base_end_date 2026-11-30" in note_sql[0][0]
-    assert "base_end_date 2026-11-30" in aenv["events"][0][3]["reason"]
+    sp = [e for e in aenv["events"] if not isinstance(e, str) and e[0] == "set_params"][0]
+    assert "base_end_date 2026-11-30" in sp[3]["reason"]
     conn = FakeConn(results=[[], [(1,)]])
     ps.record(conn, res)
     ch = conn.sql[1][1][5].adapted
@@ -1379,3 +1382,111 @@ def test_second_truncation_same_cache_dir_is_terminal(penv, monkeypatch, tmp_pat
     assert r2["decision"] == "insufficient" and not r2.get("superseded")
     assert "budget_exhausted_twice" in r2["reasons"]
     assert any("budget_truncated" in r for r in r2["reasons"])      # the CLI batch still stops
+
+
+# ── F7: races and guards at apply ──────────────────────────────────────────
+def _sp_events(aenv):
+    return [e for e in aenv["events"] if not isinstance(e, str) and e[0] == "set_params"]
+
+
+def test_apply_registry_approved_since_search_stays_candidate(aenv, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ps, "_registry_status_for_share",
+                        lambda c, sid: seen.append(c) or "approved")
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "candidate" and res["apply_reason"] == "live_requires_explicit"
+    assert seen == [aenv["cconn"]] and _sp_events(aenv) == []
+    assert aenv["cconn"].rollbacks >= 1 and aenv["cconn"].commits == 0
+
+
+def test_apply_for_share_sql_on_apply_connection(aenv):
+    ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                         backtest=aenv["backtest"])
+    q = [x for x, _ in aenv["cconn"].sql]
+    i_reg = next(i for i, x in enumerate(q) if "FROM strategy_registry" in x)
+    assert q[i_reg].endswith("FOR SHARE")
+    assert any("primary_window AND run_id <>" in x for x in q)
+
+
+def test_apply_primary_moved_since_search_is_stale(aenv, monkeypatch):
+    seq = [BASE, "33333333-3333-3333-3333-333333333333"]
+    monkeypatch.setattr(gate, "_primary_run_id", lambda conn, sid: seq.pop(0))
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "confirm_rejected" and res["apply_reason"] == "stale_base_run"
+    assert _sp_events(aenv) == [] and aenv["cconn"].commits == 0
+
+
+def test_apply_other_primary_on_apply_conn_is_stale(aenv, monkeypatch):
+    monkeypatch.setattr(ps, "_other_primary_on", lambda c, sid, run_id: ["x"])
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["apply_reason"] == "stale_base_run" and _sp_events(aenv) == []
+
+
+def test_truncated_selection_is_review_only(aenv):
+    r = cand(reasons=["budget_truncated after 7 of 16 variant(s)"])
+    res = ps.confirm_and_apply(FakeConn(), r, dry_run=False, allow_live=True,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "candidate" and res["apply_reason"] == "truncated_review_only"
+    assert aenv["bt"] == []
+
+
+def test_apply_actor_written_to_row_and_audit(aenv):
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=True,
+                               backtest=aenv["backtest"], actor="operator:t")
+    assert _sp_events(aenv)[0][3]["actor"] == "mc_param_search:operator:t"
+    assert res["actor"] == "mc_param_search:operator:t"
+
+
+def test_confirm_passes_start_date(aenv):
+    ps.confirm_and_apply(FakeConn(), cand(start_date="2016-04-11"), dry_run=False,
+                         allow_live=False, backtest=aenv["backtest"])
+    assert aenv["bt"][0][1]["start_date"] == "2016-04-11"
+
+
+def test_variant_cmd_start_date():
+    argv, _, _ = ps.variant_cmd(dict(_plan(), start_date="2016-04-11"), {"a": 1}, "/x/v.npz",
+                                scope=False)
+    assert argv[argv.index("--start-date") + 1] == "2016-04-11"
+    argv, _, _ = ps.variant_cmd(_plan(), {"a": 1}, "/x/v.npz", scope=False)
+    assert "--start-date" not in argv
+
+
+def test_worker_passes_start_date(worker, wenv, tmp_path):
+    assert worker.main(["--strategy", SID, "--params", '{"a": 1}', "--out",
+                        str(tmp_path / "v.npz"), "--start-date", "2016-04-11"]) == 0
+    kw = [c for c in wenv["calls"] if c[0] == "run_backtest"][0][2]
+    assert kw["start_date"] == "2016-04-11"
+    worker.main(["--strategy", SID, "--params", '{"a": 1}', "--out", str(tmp_path / "w.npz")])
+    kw = [c for c in wenv["calls"] if c[0] == "run_backtest"][-1][2]
+    assert "start_date" not in kw
+
+
+def test_search_variant0_must_reproduce_base_run(penv, monkeypatch, tmp_path, worker):
+    monkeypatch.setattr(ps, "BASE_REPRO_TOL", 0.05)
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    penv["primary"] = dict(penv["primary"], total_sharpe=0.8)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6,
+                                                   "budget_mins": 300},
+                             runner=_series_writer(worker, lambda pr: None))   # engine 0.2
+    assert res["decision"] == "insufficient" and "base_not_reproduced" in res["reasons"][-1]
+    assert seen == {}
+    penv["primary"] = dict(penv["primary"], total_sharpe=0.23)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6,
+                                                   "budget_mins": 300},
+                             runner=_series_writer(worker, lambda pr: None))
+    assert res["decision"] == "keep_defaults" and seen
+
+
+def test_search_with_incumbent_skips_base_reproduction(penv, monkeypatch, tmp_path, worker):
+    monkeypatch.setattr(ps, "BASE_REPRO_TOL", 0.05)
+    penv["tuned_row"] = {"params": {"a": 12}}
+    seen = {}
+    _cap_select(monkeypatch, seen)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6,
+                                                   "budget_mins": 300},
+                             runner=_series_writer(worker, lambda pr: None))
+    assert res["decision"] == "keep_defaults" and seen
