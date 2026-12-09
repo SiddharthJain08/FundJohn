@@ -238,6 +238,62 @@ def _dsr(sharpe, returns, n_trials, sd) -> Optional[float]:
         float(sps.kurtosis(r, fisher=False)), int(n_trials), float(sd)))
 
 
+TRIAL_SOURCES = ("tuned", "explicit")
+PARAM_VARIANTS_ENV, PARAM_VARIANTS_DEFAULT = "OPENCLAW_MC_PARAM_VARIANTS", 16
+_SQL_SEARCH_TRIALS = """SELECT (chosen ->> 'n_variants')::int FROM strategy_mc_searches
+                         WHERE stage = 'param' AND new_run_id::text = %s
+                         ORDER BY computed_at DESC, id DESC LIMIT 1"""
+
+
+def _param_trials(conn, strategy_id: str, run_id) -> tuple:
+    """(n_trials, source) for a primary run whose signal parameters came from
+    a search (config_json.strategy_params_source tuned/explicit): the tuned
+    row's cumulative n_trials, else the variant count of the param search that
+    created the run, else OPENCLAW_MC_PARAM_VARIANTS (16). Never below 1;
+    a lookup failure falls through to the next (more conservative) source."""
+    n, src = None, None
+    try:
+        from strategies import tuned_params
+        cur = conn.cursor()
+        try:
+            row = tuned_params.load_row(cur, strategy_id)
+        finally:
+            cur.close()
+        if row and row.get("n_trials") is not None:
+            n, src = int(row["n_trials"]), "tuned_row"
+    except Exception as e:
+        _log(f"{strategy_id}: tuned row n_trials unavailable ({e})")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    if n is None and run_id is not None:
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(_SQL_SEARCH_TRIALS, (str(run_id),))
+                r = cur.fetchone()
+            finally:
+                cur.close()
+            if r and r[0] is not None:
+                n, src = int(r[0]), "param_search"
+        except Exception as e:
+            _log(f"{strategy_id}: param search variant count unavailable ({e})")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    if n is None:
+        try:
+            n = int(os.environ.get(PARAM_VARIANTS_ENV) or PARAM_VARIANTS_DEFAULT)
+        except (TypeError, ValueError):
+            n = PARAM_VARIANTS_DEFAULT
+        if n <= 0:
+            n = PARAM_VARIANTS_DEFAULT
+        src = "env_default"
+    return max(1, int(n)), src
+
+
 def _row_stats(regime: str, status, n_trades: int) -> dict:
     return {"regime": regime, "n_trades": n_trades, "status": status,
             "sharpe": None, "ci05": None, "ci95": None, "p_pos": None,
@@ -331,6 +387,12 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
         if regimes is None or not len(regimes):
             blocked = "regimes_unavailable"
     n_trials, trials_sd = _dsr_context(conn, cfg, _bench_class(cls))
+    # Stage 3: a run on searched signal parameters is a best-of-N ⇒ every luck
+    # p is multiplied by the trial count before the BH / critical-p comparison
+    # (Bonferroni over the parameter family). No tuned/explicit source ⇒ no read.
+    param_trials, param_trials_src = None, None
+    if blocked is None and run_cfg.get("strategy_params_source") in TRIAL_SOURCES:
+        param_trials, param_trials_src = _param_trials(conn, strategy_id, run_id)
     scored = {}
     if blocked is None:
         from montecarlo import series as mseries
@@ -378,6 +440,11 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
         st["row_config"] = {"off_clock_frac": nl.get("off_clock_frac")}
         st["p_timing"], st["p_selection"] = nl.get("p_timing"), nl.get("p_selection")
         st["p_luck"] = nl.get("p_luck")
+        if param_trials is not None:
+            rs["n_trials"], rs["n_trials_source"] = param_trials, param_trials_src
+            rs["p_luck_raw"] = st["p_luck"]
+            if st["p_luck"] is not None:
+                st["p_luck"] = min(1.0, float(st["p_luck"]) * param_trials)
         rdates, rrets = nl.get("real_dates"), nl.get("real_returns")
         # reported Sharpe: the kernel-replayed real book
         if nl.get("real_sharpe_kernel") is not None and not nl.get("subsampled"):
@@ -412,6 +479,8 @@ def compute_strategy(conn, strategy_id: str, *, cfg: dict, bench_series_for) -> 
     result = {"strategy_id": strategy_id, "run_id": run_id, "trade_set": ss.trade_set,
               "instrument_class": cls, "rows": out_rows,
               "config": _config_blob(cfg, ss.trade_set)}
+    if param_trials is not None:
+        result["param_trials"] = param_trials
     del ss, store
     gc.collect()
     return result

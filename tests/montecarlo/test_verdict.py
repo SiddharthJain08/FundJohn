@@ -394,3 +394,92 @@ def test_persist_stamps_enforced():
     assert cur.execute.call_args[0][1][-2].adapted["enforced"] is True
     V.persist(conn, [r], dry_run=False)
     assert cur.execute.call_args[0][1][-2].adapted["enforced"] is False
+
+
+# ── F3: a tuned / explicit primary run is a best-of-N ──────────────────────
+RUNCFG = {"start_date": "2024-01-01", "end_date": "2024-01-31"}
+
+
+def test_compute_strategy_untouched_without_param_source(monkeypatch):
+    _setup(monkeypatch, dict(RUNCFG))
+    seen = []
+    monkeypatch.setattr(V, "_param_trials", lambda *a: seen.append(a) or (99, "x"))
+    r1 = V.compute_strategy(_Conn((None, None)), "ZZS", cfg=dict(CFGX), bench_series_for=None)
+    _setup(monkeypatch, dict(RUNCFG, strategy_params_source="defaults"))
+    r2 = V.compute_strategy(_Conn((None, None)), "ZZS", cfg=dict(CFGX), bench_series_for=None)
+    assert seen == []
+    for r in (r1, r2):
+        assert r["rows"]["ALL"]["p_luck"] == 0.01 and "param_trials" not in r
+        assert "n_trials" not in r["rows"]["ALL"]["reasons"]
+    assert V._jsonable(r1) == V._jsonable(r2)
+
+
+@pytest.mark.parametrize("src", ["tuned", "explicit"])
+def test_compute_strategy_multiplies_luck_p_by_trials(monkeypatch, src):
+    _setup(monkeypatch, dict(RUNCFG, strategy_params_source=src))
+    monkeypatch.setattr(V, "_param_trials", lambda conn, sid, run_id: (16, "tuned_row"))
+    r = V.compute_strategy(_Conn((None, None)), "ZZS", cfg=dict(CFGX), bench_series_for=None)
+    st = r["rows"]["ALL"]
+    assert st["p_luck"] == pytest.approx(0.16) and st["reasons"]["p_luck_raw"] == 0.01
+    assert st["reasons"]["n_trials"] == 16 and r["param_trials"] == 16
+    V.finalize_single(r, 0.05, dict(CFGX))
+    assert st["q_luck"] == pytest.approx(
+        V.mcstats.q_against_critical(0.16, 0.05, CFGX["q_luck_max"]))
+
+
+def test_compute_strategy_trials_capped_at_one(monkeypatch):
+    _setup(monkeypatch, dict(RUNCFG, strategy_params_source="tuned"))
+    monkeypatch.setattr(V, "_param_trials", lambda conn, sid, run_id: (500, "tuned_row"))
+    r = V.compute_strategy(_Conn((None, None)), "ZZS", cfg=dict(CFGX), bench_series_for=None)
+    assert r["rows"]["ALL"]["p_luck"] == 1.0
+
+
+class _TrialsCur:
+    def __init__(self, answers):
+        self.answers, self._r = answers, None
+
+    def execute(self, sql, args=None):
+        for key, val in self.answers.items():
+            if key in sql:
+                if isinstance(val, Exception):
+                    raise val
+                self._r = val
+                return
+        self._r = []
+
+    def fetchall(self):
+        return list(self._r or [])
+
+    def fetchone(self):
+        return (self._r or [None])[0]
+
+    def close(self):
+        pass
+
+
+class _TrialsConn:
+    def __init__(self, answers):
+        self.answers, self.rollbacks = answers, 0
+
+    def cursor(self, *a, **k):
+        return _TrialsCur(self.answers)
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+def test_param_trials_sources(monkeypatch):
+    monkeypatch.delenv("OPENCLAW_MC_PARAM_VARIANTS", raising=False)
+    row = ("ZZS", {"a": 1}, None, None, "x", None, 28, None, None)
+    assert V._param_trials(_TrialsConn({"FROM strategy_tuned_params": [row]}), "ZZS", "r1") \
+        == (28, "tuned_row")
+    nul = ("ZZS", {"a": 1}, None, None, "x", None, None, None, None)
+    c = _TrialsConn({"FROM strategy_tuned_params": [nul], "FROM strategy_mc_searches": [(12,)]})
+    assert V._param_trials(c, "ZZS", "r1") == (12, "param_search")
+    c = _TrialsConn({"FROM strategy_tuned_params": RuntimeError("down"),
+                     "FROM strategy_mc_searches": RuntimeError("down")})
+    assert V._param_trials(c, "ZZS", "r1") == (16, "env_default") and c.rollbacks == 2
+    monkeypatch.setenv("OPENCLAW_MC_PARAM_VARIANTS", "8")
+    assert V._param_trials(_TrialsConn({}), "ZZS", "r1") == (8, "env_default")
+    row0 = ("ZZS", {}, None, None, "x", None, 0, None, None)
+    assert V._param_trials(_TrialsConn({"FROM strategy_tuned_params": [row0]}), "ZZS", "r1")[0] == 1

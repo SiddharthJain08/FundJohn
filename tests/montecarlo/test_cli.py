@@ -1533,6 +1533,7 @@ def test_param_explicit_allow_live_true_and_applied_digest(penv, capsys):
     assert summary.startswith("[MC param] mc_param_search:")
     app = [l for l in lines if l.startswith("S_ZZA:")][0]
     assert '{"lb": 20} -> {"lb": 40}' in app and "defaults 0.500->winner 0.900" in app
+    assert "confirm=reproduction confirm_n=300" in app
     assert (Path(cli.LOG_DIR) / ".mc_validation.lock").exists()   # main lock was taken
 
 

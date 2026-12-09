@@ -1251,7 +1251,9 @@ def _param_line(res: dict) -> str:
         new = "defaults" if res.get("reverted_to_defaults") else _canon_params(res["candidate"])
         bits.append(f"params {_canon_params(old)} -> {new}")
     if res.get("confirm_sharpe") is not None:
-        bits.append(f"confirm_n={res.get('confirm_n_trades')}")
+        # the confirm re-runs the winning variant on the same data vintage: a
+        # reproduction check, NOT an independent validation
+        bits.append(f"confirm=reproduction confirm_n={res.get('confirm_n_trades')}")
     if res.get("apply_reason"):
         bits.append(f"apply={res['apply_reason']}")
     if res.get("reasons"):
