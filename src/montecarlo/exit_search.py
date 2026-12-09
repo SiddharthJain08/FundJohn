@@ -665,21 +665,54 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, runner=None,
 
 _SQL_SUPERSEDE = ("UPDATE strategy_mc_searches SET superseded = TRUE "
                   "WHERE strategy_id = %s AND stage = 'exit' AND NOT superseded")
+_SQL_SUPERSEDE_STAGE = ("UPDATE strategy_mc_searches SET superseded = TRUE "
+                        "WHERE strategy_id = %s AND stage = %s AND NOT superseded")
 _SQL_INSERT = """INSERT INTO strategy_mc_searches
     (strategy_id, stage, base_run_id, grid, pbo, chosen, decision, new_run_id, reasons,
      superseded, applied)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"""
 
 
-def record(conn, result: dict) -> int:
-    """Supersede the strategy's older exit rows (never DELETE) and append one.
-    result['superseded'] = True (an attempt cut short by the environment, e.g.
-    the compute window) is appended as evidence only and touches no other row,
-    so the backlog still offers the strategy."""
+def record(conn, result: dict, stage: str = STAGE, chosen: dict = None) -> int:
+    """Supersede the strategy's older rows OF THIS STAGE (never DELETE) and
+    append one. result['superseded'] = True (an attempt cut short by the
+    environment, e.g. the compute window) is appended as evidence only and
+    touches no other row, so the backlog still offers the strategy.
+    chosen: the stage's own JSONB payload (default: the exit-search one)."""
     import psycopg2.extras
     from montecarlo.verdict import _jsonable
+    if chosen is None:
+        chosen = _exit_chosen(result)
+    reasons = list(result.get("reasons") or [])
+    if result.get("apply_reason"):
+        reasons.append(f"apply:{result['apply_reason']}")
+    cur = conn.cursor()
+    try:
+        superseded = bool(result.get("superseded"))
+        if not superseded:
+            if stage == STAGE:
+                cur.execute(_SQL_SUPERSEDE, (result["strategy_id"],))
+            else:
+                cur.execute(_SQL_SUPERSEDE_STAGE, (result["strategy_id"], stage))
+        cur.execute(_SQL_INSERT, (
+            result["strategy_id"], stage, result.get("base_run_id"),
+            psycopg2.extras.Json(_jsonable(result.get("grid") or [])), _fin(result.get("pbo")),
+            psycopg2.extras.Json(_jsonable(chosen)), result.get("decision"),
+            result.get("new_run_id"), psycopg2.extras.Json(_jsonable(reasons)),
+            superseded, bool(result.get("applied"))))
+        rid = int(cur.fetchone()[0])
+        conn.commit()
+        return rid
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
+def _exit_chosen(result: dict) -> dict:
     cand = result.get("candidate") or {}
-    chosen = {
+    return {
         "stop_scale": cand.get("stop_scale"), "target_scale": cand.get("target_scale"),
         "baseline_sharpe": result.get("baseline_sharpe"),
         "candidate_sharpe": result.get("candidate_sharpe"),
@@ -700,25 +733,3 @@ def record(conn, result: dict) -> int:
         "confirm_full_baseline": result.get("confirm_full_baseline"),
         "median_distances": result.get("median_distances"),
     }
-    reasons = list(result.get("reasons") or [])
-    if result.get("apply_reason"):
-        reasons.append(f"apply:{result['apply_reason']}")
-    cur = conn.cursor()
-    try:
-        superseded = bool(result.get("superseded"))
-        if not superseded:
-            cur.execute(_SQL_SUPERSEDE, (result["strategy_id"],))
-        cur.execute(_SQL_INSERT, (
-            result["strategy_id"], STAGE, result.get("base_run_id"),
-            psycopg2.extras.Json(_jsonable(result.get("grid") or [])), _fin(result.get("pbo")),
-            psycopg2.extras.Json(_jsonable(chosen)), result.get("decision"),
-            result.get("new_run_id"), psycopg2.extras.Json(_jsonable(reasons)),
-            superseded, bool(result.get("applied"))))
-        rid = int(cur.fetchone()[0])
-        conn.commit()
-        return rid
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()

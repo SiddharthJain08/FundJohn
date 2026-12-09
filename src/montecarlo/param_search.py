@@ -277,3 +277,473 @@ def select(variants: list, series: list, *, seed: int, n_bootstrap: int = 5000,
         out["reasons"].append(f"reality_check p_reality={pr}>{P_REALITY_MAX}")
     out["decision"] = "keep_defaults" if out["reasons"] else "candidate"
     return out
+
+
+# ── orchestration: plan → capped variant runs (resumable cache) → select ───
+# The orchestrator's own connection never stays inside a transaction across
+# the variant loop or the confirming backtest (rolled back after each read).
+STAGE = "param"
+ACTOR = "mc_param_search"
+DEFAULT_EST_MINUTES = 15.0
+VARIANT_TIMEOUT_S = 2700
+VARIANT_MEMORY_MAX = "4500M"
+WINDOW_LEAD_MIN = 50
+CACHE_DIR_ENV = "OPENCLAW_MC_PARAM_CACHE_DIR"
+_SQL_PRIMARY = ("SELECT run_id::text, total_sharpe, end_date, start_date, config_json "
+                "FROM strategy_backtest_runs WHERE strategy_id = %s AND primary_window "
+                "ORDER BY run_at DESC LIMIT 1")
+_DURATION_KEYS = ("elapsed_s", "duration_s", "runtime_s")
+
+
+class SearchInterrupted(Exception):
+    """A guarded window or the deadline came up before an uncached variant."""
+
+    def __init__(self, reason: str, done: int):
+        super().__init__(f"{reason} after {done} variant(s)")
+        self.reason, self.done = reason, done
+
+
+def _log(msg: str) -> None:
+    import sys
+    print(f"[mc.param_search] {msg}", file=sys.stderr, flush=True)
+
+
+def _repo_root():
+    from pathlib import Path
+    return Path(__file__).resolve().parents[2]
+
+
+def default_cache_dir():
+    import os
+    from pathlib import Path
+    return Path(os.environ.get(CACHE_DIR_ENV) or (_repo_root() / "data/cache/mc_param_search"))
+
+
+def _seed(base_run_id) -> int:
+    import zlib
+    return zlib.crc32(f"{base_run_id}:param_search".encode())
+
+
+def _primary_run(conn, strategy_id: str):
+    """{'run_id','total_sharpe','end_date','start_date','config'} or None."""
+    cur = conn.cursor()
+    try:
+        cur.execute(_SQL_PRIMARY, (strategy_id,))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+    if not row:
+        return None
+    cfg = row[4]
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except ValueError:
+            cfg = {}
+    return {"run_id": str(row[0]), "total_sharpe": _fin(row[1]) if row[1] is not None else None,
+            "end_date": _iso(row[2]), "start_date": _iso(row[3]),
+            "config": dict(cfg or {}) if isinstance(cfg, dict) else {}}
+
+
+def _iso(d):
+    return None if d is None else str(pd.Timestamp(d).date())
+
+
+def strategy_class(strategy_id: str):
+    """The class exactly as the backtest loads it."""
+    from backtest import unified_backtest as ub
+    fp = ub.find_strategy_file(strategy_id)
+    if not fp:
+        raise FileNotFoundError(f"no implementation file for {strategy_id}")
+    return ub.load_strategy_class(fp)
+
+
+def _universe_cap(config: dict):
+    """The base run's explicit cap; a filter_ref / declared binding is
+    env- or module-driven and re-derives by itself (passing it as a cap
+    would change how the universe is bound)."""
+    src = str(config.get("universe_bound_source") or "")
+    return config.get("universe_bound_tier") if src.startswith("cap") else None
+
+
+def _est_minutes(config: dict) -> float:
+    for k in _DURATION_KEYS:
+        try:
+            v = float(config.get(k))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v) and v > 0:
+            return max(v / 60.0, 1.0)
+    return DEFAULT_EST_MINUTES
+
+
+def eligible(conn, strategy_id: str) -> tuple:
+    """(ok, reason): registry pending_approval/approved, not a benchmark
+    sleeve, a primary run with total_sharpe > 0, enforced strategy-level MC
+    verdict not 'fail', a non-empty PARAM_SPACE that parses cleanly."""
+    from montecarlo import gate
+    try:
+        status, sleeve = gate._registry(conn, strategy_id)
+        if status not in ("pending_approval", "approved"):
+            return False, f"registry status={status}"
+        if sleeve:
+            return False, "benchmark sleeve"
+        pr = _primary_run(conn, strategy_id)
+        if pr is None:
+            return False, "no primary run"
+        if pr["total_sharpe"] is None or pr["total_sharpe"] <= 0:
+            return False, f"primary run total_sharpe={pr['total_sharpe']}"
+        v = gate.strategy_verdict(conn, strategy_id, enforced_only=True)
+        if v == "fail":
+            return False, "mc verdict=fail"
+    finally:
+        _rollback(conn)
+    try:
+        space, problems = parse_space(strategy_class(strategy_id))
+    except Exception as e:  # noqa: BLE001
+        return False, f"strategy class: {type(e).__name__}: {e}"[:200]
+    if problems:
+        return False, problems[0]
+    if not space:
+        return False, "empty_param_space"
+    return True, "ok"
+
+
+def plan(conn, strategy_id: str, *, n_variants: int, budget_mins: int) -> dict:
+    try:
+        pr = _primary_run(conn, strategy_id)
+    finally:
+        _rollback(conn)
+    if pr is None:
+        raise ValueError(f"{strategy_id}: no primary run")
+    cls = strategy_class(strategy_id)
+    space, problems = parse_space(cls)
+    if problems:
+        raise ValueError(f"{strategy_id}: PARAM_SPACE problem {problems[0]}")
+    defaults = cls().default_parameters()
+    est = _est_minutes(pr["config"])
+    n = int(min(int(n_variants), math.floor(float(budget_mins) / est)))
+    out = {"strategy_id": strategy_id, "base_run_id": pr["run_id"], "space": space,
+           "defaults": {k: defaults[k] for k in sorted(space)}, "variants": [],
+           "universe_cap": _universe_cap(pr["config"]), "end_date": pr["end_date"],
+           "start_date": pr["start_date"], "est_minutes_per_run": est,
+           "fingerprint": space_fingerprint(space, defaults), "n_planned": n,
+           "decision": None, "reasons": []}
+    if n < MIN_VARIANTS:
+        out["decision"] = "insufficient_budget"
+        out["reasons"].append(f"n={n}<{MIN_VARIANTS} (budget {budget_mins} min / "
+                              f"{est:g} min per run)")
+        return out
+    out["variants"] = draw_variants(space, defaults, n, _seed(pr["run_id"]))
+    return out
+
+
+def cache_path(plan: dict, params: dict, cache_dir):
+    from pathlib import Path
+    return (Path(cache_dir) / plan["strategy_id"] / str(plan["base_run_id"])
+            / plan["fingerprint"] / f"{variant_key(params)}.npz")
+
+
+def load_cached(path, params: dict):
+    """The series dict of a cached variant, or None (absent / unreadable /
+    written for different parameters)."""
+    import os
+    if not os.path.exists(path):
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            if str(z["params_json"]) != _canon(params):
+                return None
+            sh = float(z["sharpe"])
+            return {"dates": z["dates"].astype("datetime64[D]"),
+                    "returns": np.asarray(z["returns"], dtype=float),
+                    "n_trades": int(z["n_trades"]),
+                    "sharpe": sh if math.isfinite(sh) else None,
+                    "elapsed_s": float(z["elapsed_s"])}
+    except Exception as e:  # noqa: BLE001
+        _log(f"cache {path} unreadable ({type(e).__name__}: {e}); re-running")
+        return None
+
+
+_SCOPE_OK = None
+
+
+def _scope_available() -> bool:
+    """uid 0 and a transient memory-capped scope works (probed once)."""
+    global _SCOPE_OK
+    if _SCOPE_OK is None:
+        import os
+        import subprocess
+        ok = False
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                ok = subprocess.run(["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=64M",
+                                     "/bin/true"], capture_output=True, timeout=30).returncode == 0
+            except Exception:
+                ok = False
+        _SCOPE_OK = ok
+    return _SCOPE_OK
+
+
+def variant_cmd(plan: dict, params: dict, out_path, *, scope: bool) -> tuple:
+    """(argv, env, cwd) of one capped worker run."""
+    import os
+    import sys
+    root = _repo_root()
+    argv = [sys.executable, str(root / "scripts" / "mc_param_variant.py"),
+            "--strategy", plan["strategy_id"], "--params", _canon(params),
+            "--out", str(out_path)]
+    if plan.get("universe_cap"):
+        argv += ["--universe-cap", str(plan["universe_cap"])]
+    if plan.get("end_date"):
+        argv += ["--end-date", str(plan["end_date"])]
+    argv = ["nice", "-n", "19"] + argv
+    if scope:
+        argv = ["systemd-run", "--scope", "--quiet", "-p",
+                f"MemoryMax={VARIANT_MEMORY_MAX}"] + argv
+    env = {**os.environ, "PYTHONPATH": "src", "PYTHONHASHSEED": "0",
+           "NUMEXPR_MAX_THREADS": "1", "OPENCLAW_MC_ON_PRIMARY_RUN": "0",
+           "OPENCLAW_BT_TEARSHEET": "0"}
+    return argv, env, str(root)
+
+
+def default_runner(plan: dict, params: dict, out_path, *, timeout_s: int = VARIANT_TIMEOUT_S) -> bool:
+    """Spawn the worker in its own process group; kill the whole group on timeout."""
+    import os
+    import signal
+    import subprocess
+    argv, env, cwd = variant_cmd(plan, params, out_path, scope=_scope_available())
+    p = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True)
+    try:
+        rc = p.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        p.wait()
+        _log(f"{plan['strategy_id']}: variant timed out after {timeout_s}s (group killed)")
+        return False
+    return rc == 0
+
+
+def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadline=None) -> list:
+    """One series dict (or None) per plan variant, serially. Cached variants
+    are loaded; before each uncached variant a window_hit(WINDOW_LEAD_MIN) or
+    a passed deadline (time.monotonic() seconds) raises SearchInterrupted —
+    finished variants stay cached for the retry."""
+    import time
+    runner = runner or default_runner
+    out = []
+    for i, params in enumerate(plan["variants"]):
+        path = cache_path(plan, params, cache_dir)
+        s = load_cached(path, params)
+        if s is not None:
+            out.append(s)
+            continue
+        if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
+            raise SearchInterrupted("window", i)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise SearchInterrupted("deadline", i)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            ok = runner(plan, params, path, timeout_s=VARIANT_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001
+            _log(f"{plan['strategy_id']}: variant {i} runner raised ({type(e).__name__}: {e})")
+            ok = False
+        s = load_cached(path, params) if ok else None
+        if s is None:
+            _log(f"{plan['strategy_id']}: variant {i} failed {_canon(params)}")
+        out.append(s)
+    return out
+
+
+def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hit=None) -> dict:
+    """eligible → plan → run_variants → select. An interruption is returned
+    as decision 'interrupted' with superseded=True (never raised)."""
+    import time
+    t0 = time.monotonic()
+    cfg = cfg or {}
+    base = {"strategy_id": strategy_id, "base_run_id": None, "n_variants": 0, "n_usable": 0,
+            "fingerprint": None, "candidate": None, "grid": [], "pbo": None, "reasons": []}
+
+    def _done(res):
+        res["elapsed_s"] = round(time.monotonic() - t0, 1)
+        return res
+
+    ok, why = eligible(conn, strategy_id)
+    if not ok:
+        return _done({**base, "decision": "ineligible", "reasons": [why]})
+    p = plan(conn, strategy_id, n_variants=int(cfg.get("n_variants") or 16),
+             budget_mins=int(cfg.get("budget_mins") or 300))
+    meta = {"base_run_id": p["base_run_id"], "fingerprint": p["fingerprint"],
+            "n_variants": len(p["variants"]), "universe_cap": p["universe_cap"],
+            "end_date": p["end_date"], "start_date": p["start_date"],
+            "defaults": p["defaults"], "space": {k: list(v) for k, v in p["space"].items()},
+            "est_minutes_per_run": p["est_minutes_per_run"]}
+    if p["decision"]:
+        return _done({**base, **meta, "decision": p["decision"], "reasons": list(p["reasons"])})
+    try:
+        series = run_variants(p, cache_dir=cfg.get("cache_dir") or default_cache_dir(),
+                              runner=runner, window_hit=window_hit, deadline=cfg.get("deadline"))
+    except SearchInterrupted as e:
+        return _done({**base, **meta, "decision": "interrupted", "superseded": True,
+                      "reasons": [f"interrupted:{e.reason} after {e.done} variant(s)"]})
+    res = select(p["variants"], series, seed=_seed(p["base_run_id"]),
+                 n_bootstrap=int(cfg.get("n_bootstrap") or 5000),
+                 n_reality=int(cfg.get("n_reality") or 2000), space=p["space"])
+    res = {**base, **res, **meta}
+    res["n_usable"] = int(sum(1 for g in res.get("grid") or [] if g.get("usable")))
+    res["variant_sharpes_engine"] = [None if s is None else s.get("sharpe") for s in series]
+    return _done(res)
+
+
+def _rollback(conn) -> None:
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
+
+def _confirm_backtest(strategy_id: str, *, strategy_params: dict, universe_cap=None,
+                      end_date=None):
+    """Deferred-commit run on its own connection -> (conn, run_id, metrics);
+    the caller commits or rolls back, then closes. On failure the connection
+    is cleaned up here and the error propagates."""
+    import os
+    import psycopg2
+    from backtest import unified_backtest as ub
+    c = psycopg2.connect(os.environ["POSTGRES_URI"])
+    try:
+        run_id, metrics = ub.run_backtest(
+            strategy_id, conn=c, commit=False, return_metrics=True,
+            strategy_params=dict(strategy_params), universe_cap=universe_cap,
+            end_date=end_date, generate_tearsheet=False)
+    except Exception:
+        try:
+            c.rollback()
+        finally:
+            c.close()
+        raise
+    return c, run_id, metrics
+
+
+def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, backtest=None,
+                      window_hit=None) -> dict:
+    """Candidate only. ONE deferred-commit confirming run with the candidate
+    parameters (same universe cap / end date as the variants); accepted iff
+    confirm Sharpe − defaults Sharpe ≥ APPLY_MIN_DELTA on ≥ MIN_VARIANT_TRADES
+    trades ⇒ the tuned row is written on the SAME connection and committed
+    with the new primary run (atomic). Reject / exception ⇒ rollback,
+    nothing written."""
+    from execution import backtest_coupled_recs as bcr
+    from montecarlo import exit_search as es
+    from montecarlo import gate
+    from strategies import tuned_params
+
+    out = dict(result)
+    out["reasons"] = list(out.get("reasons") or [])
+    out.update({"applied": False, "new_run_id": None, "confirm_sharpe": None,
+                "apply_reason": None})
+    if out.get("decision") != "candidate":
+        out["apply_reason"] = "not_candidate"
+        return out
+    sid, cand = out["strategy_id"], dict(out["candidate"])
+
+    def _refuse(reason, decision="confirm_rejected"):
+        out["decision"], out["apply_reason"] = decision, reason
+        _log(f"{sid}: not applied ({reason})")
+        return out
+
+    try:
+        status, _ = gate._registry(conn, sid)
+        primary = gate._primary_run_id(conn, sid)
+    finally:
+        _rollback(conn)
+    out["registry_status"] = status
+    if status == "approved" and not allow_live:
+        out["apply_reason"] = "live_requires_explicit"
+        return out
+    if dry_run:
+        out["apply_reason"] = "dry_run"
+        return out
+    if primary != str(out.get("base_run_id")):
+        return _refuse("stale_base_run")
+    if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
+        out["superseded"] = True
+        return _refuse("window", decision="interrupted")
+    base = out.get("defaults_sharpe")
+    if base is None:
+        return _refuse("no_defaults_sharpe")
+    base = float(base)
+
+    backtest = backtest or _confirm_backtest
+    c, run_id = None, None
+    try:
+        c, run_id, metrics = backtest(sid, strategy_params=cand,
+                                      universe_cap=out.get("universe_cap"),
+                                      end_date=out.get("end_date"))
+        cs = (metrics or {}).get("sharpe")
+        cs = None if cs is None else float(cs)
+        n = int((metrics or {}).get("total_trades") or 0)
+        out["confirm_sharpe"], out["confirm_n_trades"] = cs, n
+        if cs is None or not (cs - base >= APPLY_MIN_DELTA and n >= MIN_VARIANT_TRADES):
+            c.rollback()
+            _log(f"{sid}: confirm {base:.3f}->{cs} n={n} -> reject")
+            return _refuse("confirm_not_better")
+        note = (f"mc param search: {_canon(cand)} confirm {base:.3f}->{cs:.3f} n={n} "
+                f"(base run {out.get('base_run_id')})")
+        cur = c.cursor()
+        try:
+            prior = tuned_params.set_params(cur, sid, cand, actor=ACTOR, reason=note,
+                                            base_run_id=out.get("base_run_id"), run_id=run_id)
+            cur.execute("UPDATE strategy_backtest_runs SET notes=%s WHERE run_id=%s",
+                        (note, run_id))
+        finally:
+            cur.close()
+        c.commit()
+        out["params_before"] = (prior or {}).get("before")
+    except Exception as e:  # noqa: BLE001 — nothing may stay half-applied
+        msg = f"{type(e).__name__}: {e}"[:300]
+        if c is not None:
+            _rollback(c)
+        _log(f"{sid}: confirm/apply failed ({msg}); rolled back")
+        out["superseded"] = True
+        return _refuse(f"confirm_error: {msg}", decision="error")
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    out.update({"applied": True, "decision": "applied", "new_run_id": str(run_id),
+                "apply_reason": "confirm_better"})
+    _log(f"{sid}: APPLIED {note} new run {run_id}")
+    try:
+        es._rebuild_panel(sid)
+    except Exception as e:  # noqa: BLE001
+        out["reasons"].append(f"panel_rebuild_skipped: {e}"[:200])
+    try:
+        resolver, _tier = bcr._chosen_resolver(sid)
+        if resolver is not None:
+            out["reassign_rc"] = es._reassign(sid)
+    except Exception as e:  # noqa: BLE001
+        out["reasons"].append(f"reassign_skipped: {e}"[:200])
+    return out
+
+
+_CHOSEN_KEYS = ("candidate_idx", "defaults_sharpe", "candidate_sharpe", "p_improve",
+                "p_reality", "n_variants", "n_usable", "fingerprint", "universe_cap",
+                "end_date", "start_date", "est_minutes_per_run", "elapsed_s", "space",
+                "confirm_sharpe", "confirm_n_trades", "apply_reason", "new_run_verdict",
+                "registry_status", "params_before", "variant_sharpes_engine")
+
+
+def record(conn, result: dict) -> int:
+    """One strategy_mc_searches row, stage 'param' (older param rows of the
+    strategy superseded unless this one is itself superseded)."""
+    from montecarlo import exit_search as es
+    chosen = {"params": result.get("candidate"), "defaults": result.get("defaults")}
+    chosen.update({k: result.get(k) for k in _CHOSEN_KEYS})
+    return es.record(conn, result, stage=STAGE, chosen=chosen)

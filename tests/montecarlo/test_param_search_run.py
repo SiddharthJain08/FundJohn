@@ -1,0 +1,601 @@
+"""Stage 3 param search orchestration: worker, variant loop + cache, plan,
+eligible, confirm/apply, record. Fake connections, injected runner/backtest,
+tmp cache dirs; no process is spawned and no real DB is touched."""
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from execution import backtest_coupled_recs as bcr
+from montecarlo import exit_search as es
+from montecarlo import gate
+from montecarlo import param_search as ps
+from strategies import tuned_params
+
+ROOT = Path(__file__).resolve().parents[2]
+SID = "S_ZZT1"
+BASE = "11111111-1111-1111-1111-111111111111"
+
+
+class FakeCur:
+    def __init__(self, conn):
+        self.conn = conn
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        self.conn.sql.append((" ".join(sql.split()), params))
+        self.conn.events.append("execute")
+        self._rows = list(self.conn.results.pop(0)) if self.conn.results else []
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def close(self):
+        pass
+
+
+class FakeConn:
+    def __init__(self, results=None, events=None):
+        self.sql, self.results = [], list(results or [])
+        self.events = events if events is not None else []
+        self.commits = self.rollbacks = 0
+        self.closed = False
+
+    def cursor(self, *a, **k):
+        return FakeCur(self)
+
+    def commit(self):
+        self.commits += 1
+        self.events.append("commit")
+
+    def rollback(self):
+        self.rollbacks += 1
+        self.events.append("rollback")
+
+    def close(self):
+        self.closed = True
+
+
+def _load_worker():
+    spec = importlib.util.spec_from_file_location(
+        "mc_param_variant_t3", ROOT / "scripts" / "mc_param_variant.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def worker():
+    return _load_worker()
+
+
+def _ss(run_id, n=40):
+    dates = [f"2026-01-{d:02d}" for d in range(1, 21)]
+    row = types.SimpleNamespace(trades=[{}] * n, dates=dates,
+                                returns=np.linspace(-0.01, 0.02, 20), sharpe=1.25)
+    return types.SimpleNamespace(run_id=run_id, rows={"ALL": row})
+
+
+# ── worker ─────────────────────────────────────────────────────────────────
+@pytest.fixture
+def wenv(worker, monkeypatch):
+    st = {"conn": FakeConn(), "calls": [], "ss_run": "run-v", "raise": None}
+    monkeypatch.setattr(worker, "_connect", lambda: st["conn"])
+
+    def rb(sid, **kw):
+        st["calls"].append(("run_backtest", sid, kw))
+        if st["raise"]:
+            raise st["raise"]
+        return "run-v", {"sharpe": 1.2, "total_trades": 40}
+
+    def lss(conn, sid, **kw):
+        assert conn is st["conn"]
+        st["calls"].append(("series", sid))
+        return _ss(st["ss_run"])
+    monkeypatch.setattr(worker.ub, "run_backtest", rb)
+    monkeypatch.setattr(worker.series, "load_strategy_series", lss)
+    return st
+
+
+def test_worker_success_rolls_back_never_commits_and_npz_roundtrips(worker, wenv, tmp_path):
+    out = tmp_path / "v.npz"
+    params = {"a": 3, "b": 0.5}
+    rc = worker.run(SID, params, out, universe_cap="tier_liquid", end_date="2026-11-30")
+    assert rc == 0
+    c = wenv["conn"]
+    assert c.rollbacks == 1 and c.commits == 0 and c.closed
+    _, sid, kw = wenv["calls"][0]
+    assert kw["commit"] is False and kw["conn"] is c and kw["strategy_params"] == params
+    assert kw["universe_cap"] == "tier_liquid" and kw["end_date"] == "2026-11-30"
+    assert kw["generate_tearsheet"] is False and kw["return_metrics"] is True
+    assert [x[0] for x in wenv["calls"]] == ["run_backtest", "series"]
+    s = ps.load_cached(out, params)
+    assert s["n_trades"] == 40 and s["sharpe"] == pytest.approx(1.25)
+    assert s["dates"].dtype == np.dtype("datetime64[D]") and len(s["dates"]) == 20
+    np.testing.assert_allclose(s["returns"], np.linspace(-0.01, 0.02, 20))
+    assert ps.load_cached(out, {"a": 4, "b": 0.5}) is None      # other params: miss
+    assert not list(tmp_path.glob("*.tmp*"))
+
+
+def test_worker_exception_rolls_back_never_commits(worker, wenv, tmp_path):
+    wenv["raise"] = RuntimeError("sim died")
+    with pytest.raises(RuntimeError):
+        worker.run(SID, {"a": 1}, tmp_path / "v.npz")
+    c = wenv["conn"]
+    assert c.rollbacks == 1 and c.commits == 0
+    assert not (tmp_path / "v.npz").exists()
+
+
+def test_worker_main_nonzero_on_exception(worker, wenv, tmp_path):
+    wenv["raise"] = RuntimeError("sim died")
+    rc = worker.main(["--strategy", SID, "--params", '{"a": 1}', "--out",
+                      str(tmp_path / "v.npz")])
+    assert rc != 0 and wenv["conn"].commits == 0
+
+
+def test_worker_series_of_another_run_fails(worker, wenv, tmp_path):
+    wenv["ss_run"] = "old-primary"
+    rc = worker.run(SID, {"a": 1}, tmp_path / "v.npz")
+    assert rc != 0 and wenv["conn"].rollbacks == 1 and wenv["conn"].commits == 0
+    assert not (tmp_path / "v.npz").exists()
+
+
+# ── run_variants ───────────────────────────────────────────────────────────
+def _plan(fp="f1", base=BASE, n=4):
+    return {"strategy_id": SID, "base_run_id": base, "fingerprint": fp,
+            "variants": [{"a": i} for i in range(1, n + 1)], "universe_cap": None,
+            "end_date": "2026-11-30"}
+
+
+def _writer(worker, calls, fail=()):
+    def runner(plan, params, out_path, timeout_s=None):
+        calls.append(params["a"])
+        if params["a"] in fail:
+            return False
+        worker.write_npz(out_path, dates=["2026-01-02", "2026-01-05"], returns=[0.01, -0.02],
+                         n_trades=50, sharpe=0.3, elapsed_s=1.0, params=params)
+        return True
+    return runner
+
+
+def test_run_variants_cache_hit_skips_runner(worker, tmp_path):
+    calls = []
+    p = _plan()
+    first = ps.run_variants(p, cache_dir=tmp_path, runner=_writer(worker, calls))
+    assert calls == [1, 2, 3, 4] and all(s is not None for s in first)
+    again = ps.run_variants(p, cache_dir=tmp_path, runner=_writer(worker, calls))
+    assert calls == [1, 2, 3, 4] and all(s["n_trades"] == 50 for s in again)
+
+
+def test_run_variants_failure_is_none_and_continues(worker, tmp_path):
+    calls = []
+    res = ps.run_variants(_plan(), cache_dir=tmp_path, runner=_writer(worker, calls, fail={2}))
+    assert calls == [1, 2, 3, 4]
+    assert res[1] is None and all(res[i] is not None for i in (0, 2, 3))
+
+
+def test_run_variants_runner_raising_is_none(tmp_path):
+    def boom(*a, **k):
+        raise OSError("spawn failed")
+    res = ps.run_variants(_plan(n=2), cache_dir=tmp_path, runner=boom)
+    assert res == [None, None]
+
+
+def test_run_variants_window_before_variant_3_interrupts_keeps_cache(worker, tmp_path):
+    calls, hits = [], []
+
+    def wh(lead):
+        hits.append(lead)
+        return len(hits) == 3
+    p = _plan()
+    with pytest.raises(ps.SearchInterrupted) as ei:
+        ps.run_variants(p, cache_dir=tmp_path, runner=_writer(worker, calls), window_hit=wh)
+    assert ei.value.reason == "window" and ei.value.done == 2
+    assert calls == [1, 2] and hits == [50, 50, 50]
+    assert ps.cache_path(p, {"a": 1}, tmp_path).exists()
+    assert ps.cache_path(p, {"a": 2}, tmp_path).exists()
+    assert not ps.cache_path(p, {"a": 3}, tmp_path).exists()
+    # the retry reuses 1-2 and runs only 3-4
+    ps.run_variants(p, cache_dir=tmp_path, runner=_writer(worker, calls))
+    assert calls == [1, 2, 3, 4]
+
+
+def test_run_variants_deadline_interrupts(worker, tmp_path):
+    with pytest.raises(ps.SearchInterrupted) as ei:
+        ps.run_variants(_plan(), cache_dir=tmp_path, runner=_writer(worker, []), deadline=0.0)
+    assert ei.value.reason == "deadline" and ei.value.done == 0
+
+
+@pytest.mark.parametrize("other", [{"fp": "f2"}, {"base": "22222222-2222-2222-2222-222222222222"}])
+def test_run_variants_other_fingerprint_or_base_misses(worker, tmp_path, other):
+    calls = []
+    ps.run_variants(_plan(), cache_dir=tmp_path, runner=_writer(worker, calls))
+    ps.run_variants(_plan(**other), cache_dir=tmp_path, runner=_writer(worker, calls))
+    assert calls == [1, 2, 3, 4, 1, 2, 3, 4]
+
+
+def test_default_cache_dir_env_override(monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.CACHE_DIR_ENV, str(tmp_path))
+    assert ps.default_cache_dir() == tmp_path
+
+
+# ── default runner (no process spawned) ───────────────────────────────────
+def test_variant_cmd_scope_nice_env():
+    p = dict(_plan(), universe_cap="tier_liquid")
+    argv, env, cwd = ps.variant_cmd(p, {"a": 2}, "/x/v.npz", scope=True)
+    assert argv[:5] == ["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=4500M"]
+    assert argv[5:8] == ["nice", "-n", "19"]
+    assert argv[argv.index("--params") + 1] == '{"a":2}'
+    assert argv[argv.index("--universe-cap") + 1] == "tier_liquid"
+    assert argv[argv.index("--end-date") + 1] == "2026-11-30"
+    assert argv[9].endswith("scripts/mc_param_variant.py")
+    for k, v in (("PYTHONHASHSEED", "0"), ("NUMEXPR_MAX_THREADS", "1"),
+                 ("OPENCLAW_MC_ON_PRIMARY_RUN", "0"), ("OPENCLAW_BT_TEARSHEET", "0"),
+                 ("PYTHONPATH", "src")):
+        assert env[k] == v
+    assert cwd == str(ROOT)
+    plain, _, _ = ps.variant_cmd(_plan(), {"a": 2}, "/x/v.npz", scope=False)
+    assert plain[:3] == ["nice", "-n", "19"] and "--universe-cap" not in plain
+
+
+def test_default_runner_kills_group_on_timeout(monkeypatch):
+    import os
+    killed = []
+
+    class P:
+        pid = 4242
+        n = 0
+
+        def wait(self, timeout=None):
+            P.n += 1
+            if P.n == 1:
+                raise subprocess.TimeoutExpired("x", timeout)
+            return -9
+    monkeypatch.setattr(ps, "_scope_available", lambda: False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: (
+        killed.append(("popen", k.get("start_new_session"))) or P()))
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: killed.append(("killpg", pid)))
+    assert ps.default_runner(_plan(), {"a": 1}, "/x/v.npz", timeout_s=1) is False
+    assert killed == [("popen", True), ("killpg", 4242)]
+
+
+# ── plan ───────────────────────────────────────────────────────────────────
+def _cls(space=None, defaults=None, has_space=True):
+    d = defaults or {"a": 5, "b": 0.5, "c": 99}
+
+    class S:
+        def default_parameters(self):
+            return dict(d)
+    if has_space:
+        S.PARAM_SPACE = space if space is not None else {"a": (1, 20), "b": (0.1, 0.9)}
+    return S
+
+
+@pytest.fixture
+def penv(monkeypatch):
+    st = {"primary": {"run_id": BASE, "total_sharpe": 0.8, "end_date": "2026-11-30",
+                      "start_date": "2016-04-11",
+                      "config": {"universe_bound_source": "cap",
+                                 "universe_bound_tier": "tier_liquid"}},
+          "cls": _cls(), "registry": ("pending_approval", False), "verdict": None,
+          "verdict_kw": None}
+    monkeypatch.setattr(ps, "_primary_run", lambda conn, sid: st["primary"])
+    monkeypatch.setattr(ps, "strategy_class", lambda sid: st["cls"])
+    monkeypatch.setattr(gate, "_registry", lambda conn, sid: st["registry"])
+
+    def sv(conn, sid, **kw):
+        st["verdict_kw"] = kw
+        return st["verdict"]
+    monkeypatch.setattr(gate, "strategy_verdict", sv)
+    return st
+
+
+def test_plan_full_budget_variant0_defaults(penv):
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)
+    assert p["decision"] is None and len(p["variants"]) == 16
+    assert p["variants"][0] == {"a": 5, "b": 0.5}
+    assert p["defaults"] == {"a": 5, "b": 0.5}
+    assert p["est_minutes_per_run"] == 15.0
+    assert p["universe_cap"] == "tier_liquid" and p["end_date"] == "2026-11-30"
+    assert p["base_run_id"] == BASE and p["fingerprint"]
+    assert p == ps.plan(FakeConn(), SID, n_variants=16, budget_mins=300)   # deterministic
+
+
+def test_plan_n_reduced_by_budget(penv):
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=120)
+    assert p["decision"] is None and len(p["variants"]) == 8
+
+
+def test_plan_insufficient_budget(penv):
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=89)
+    assert p["decision"] == "insufficient_budget" and p["variants"] == []
+
+
+def test_plan_uses_recorded_duration_and_no_cap_for_filter_ref(penv):
+    penv["primary"]["config"] = {"elapsed_s": 600, "universe_bound_source": "filter_ref",
+                                 "universe_bound_tier": "tier_liquid"}
+    p = ps.plan(FakeConn(), SID, n_variants=16, budget_mins=100)
+    assert p["est_minutes_per_run"] == 10.0 and len(p["variants"]) == 10
+    assert p["universe_cap"] is None
+
+
+# ── eligible ───────────────────────────────────────────────────────────────
+def test_eligible_ok(penv):
+    assert ps.eligible(FakeConn(), SID) == (True, "ok")
+    assert penv["verdict_kw"] == {"enforced_only": True}
+    penv["registry"] = ("approved", False)
+    assert ps.eligible(FakeConn(), SID) == (True, "ok")
+
+
+@pytest.mark.parametrize("mut,why", [
+    (lambda st: st.update(registry=("deprecated", False)), "registry status=deprecated"),
+    (lambda st: st.update(registry=(None, False)), "registry status=None"),
+    (lambda st: st.update(registry=("approved", True)), "benchmark sleeve"),
+    (lambda st: st.update(primary=None), "no primary run"),
+    (lambda st: st["primary"].update(total_sharpe=0.0), "primary run total_sharpe=0.0"),
+    (lambda st: st["primary"].update(total_sharpe=None), "primary run total_sharpe=None"),
+    (lambda st: st.update(verdict="fail"), "mc verdict=fail"),
+    (lambda st: st.update(cls=_cls(has_space=False)), "no_param_space"),
+    (lambda st: st.update(cls=_cls(space={"zz": (1, 2)})), "unknown_key:zz"),
+    (lambda st: st.update(cls=_cls(space={})), "empty_param_space"),
+])
+def test_eligible_refusals(penv, mut, why):
+    mut(penv)
+    assert ps.eligible(FakeConn(), SID) == (False, why)
+
+
+def test_eligible_class_load_failure(penv, monkeypatch):
+    def boom(sid):
+        raise FileNotFoundError("no implementation file")
+    monkeypatch.setattr(ps, "strategy_class", boom)
+    ok, why = ps.eligible(FakeConn(), SID)
+    assert ok is False and why.startswith("strategy class: FileNotFoundError")
+
+
+# ── search_strategy ────────────────────────────────────────────────────────
+def test_search_strategy_passes_space_and_seed(penv, monkeypatch, tmp_path, worker):
+    seen = {}
+
+    def sel(variants, series, *, seed, n_bootstrap, n_reality, space):
+        seen.update(seed=seed, space=space, n=len(variants), nb=n_bootstrap)
+        return {"decision": "keep_defaults", "reasons": ["defaults_are_best"], "candidate": None,
+                "grid": [{"usable": True}] * len(variants), "pbo": 0.5,
+                "defaults_sharpe": 0.4}
+    monkeypatch.setattr(ps, "select", sel)
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6,
+                                                   "budget_mins": 300, "n_bootstrap": 100},
+                             runner=_writer_any(worker))
+    assert seen["space"] == ps.parse_space(penv["cls"])[0] and seen["n"] == 6
+    assert seen["seed"] == ps._seed(BASE) and seen["nb"] == 100
+    assert res["decision"] == "keep_defaults" and res["strategy_id"] == SID
+    assert res["base_run_id"] == BASE and res["n_variants"] == 6 and res["n_usable"] == 6
+    assert res["fingerprint"] and "elapsed_s" in res
+
+
+def _writer_any(worker):
+    def runner(plan, params, out_path, timeout_s=None):
+        worker.write_npz(out_path, dates=["2026-01-02"], returns=[0.0], n_trades=50,
+                         sharpe=0.1, elapsed_s=1.0, params=params)
+        return True
+    return runner
+
+
+def test_search_strategy_interrupted_is_superseded(penv, tmp_path, worker):
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6,
+                                                   "budget_mins": 300},
+                             runner=_writer_any(worker), window_hit=lambda lead: True)
+    assert res["decision"] == "interrupted" and res["superseded"] is True
+    assert res["base_run_id"] == BASE
+
+
+def test_search_strategy_ineligible_runs_nothing(penv, tmp_path):
+    penv["registry"] = ("deprecated", False)
+
+    def runner(*a, **k):
+        raise AssertionError("must not run")
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path}, runner=runner)
+    assert res["decision"] == "ineligible"
+
+
+# ── confirm_and_apply ──────────────────────────────────────────────────────
+def cand(**kw):
+    r = {"strategy_id": SID, "base_run_id": BASE, "decision": "candidate", "reasons": [],
+         "candidate": {"a": 9, "b": 0.3}, "defaults": {"a": 5, "b": 0.5},
+         "defaults_sharpe": 0.5, "candidate_sharpe": 0.9, "universe_cap": "tier_liquid",
+         "end_date": "2026-11-30", "grid": [], "pbo": 0.1}
+    r.update(kw)
+    return r
+
+
+@pytest.fixture
+def aenv(monkeypatch):
+    st = {"registry": ("pending_approval", False), "primary": BASE, "events": [],
+          "bt": [], "metrics": {"sharpe": 0.7, "total_trades": 200}, "bt_raise": None,
+          "set_raise": None, "panel": [], "reassign": [], "resolver": (None, None),
+          "cconn": None}
+    monkeypatch.setattr(gate, "_registry", lambda conn, sid: st["registry"])
+    monkeypatch.setattr(gate, "_primary_run_id", lambda conn, sid: st["primary"])
+    monkeypatch.setattr(es, "_rebuild_panel", lambda sid: st["panel"].append(sid))
+    monkeypatch.setattr(es, "_reassign", lambda sid: st["reassign"].append(sid) or 0)
+    monkeypatch.setattr(bcr, "_chosen_resolver", lambda sid: st["resolver"])
+
+    def set_params(cur, sid, params, **kw):
+        st["events"].append(("set_params", sid, dict(params), kw))
+        if st["set_raise"]:
+            raise st["set_raise"]
+        return {"before": {}, "after": dict(params)}
+    monkeypatch.setattr(tuned_params, "set_params", set_params)
+
+    def backtest(sid, **kw):
+        st["bt"].append((sid, kw))
+        if st["bt_raise"]:
+            raise st["bt_raise"]
+        st["cconn"] = FakeConn(events=st["events"])
+        return st["cconn"], "new-run", dict(st["metrics"])
+    st["backtest"] = backtest
+    return st
+
+
+def test_confirm_accept_set_params_then_commit(aenv):
+    main = FakeConn()
+    res = ps.confirm_and_apply(main, cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["applied"] is True and res["decision"] == "applied"
+    assert res["new_run_id"] == "new-run" and res["confirm_sharpe"] == 0.7
+    sid, kw = aenv["bt"][0]
+    assert kw == {"strategy_params": {"a": 9, "b": 0.3}, "universe_cap": "tier_liquid",
+                  "end_date": "2026-11-30"}
+    ev = [e if isinstance(e, str) else e[0] for e in aenv["events"]]
+    assert ev.index("set_params") < ev.index("commit")
+    assert ev.count("commit") == 1 and "rollback" not in ev
+    _, _, params, skw = aenv["events"][0]
+    assert params == {"a": 9, "b": 0.3} and skw["actor"] == ps.ACTOR
+    assert skw["base_run_id"] == BASE and skw["run_id"] == "new-run"
+    c = aenv["cconn"]
+    assert c.commits == 1 and c.closed and main.commits == 0
+    assert aenv["panel"] == [SID] and aenv["reassign"] == []
+
+
+def test_confirm_accept_reassigns_chosen_tier(aenv):
+    aenv["resolver"] = (object(), "tier_liquid")
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["applied"] and aenv["reassign"] == [SID] and res["reassign_rc"] == 0
+
+
+@pytest.mark.parametrize("metrics", [{"sharpe": 0.59, "total_trades": 200},
+                                     {"sharpe": 0.9, "total_trades": 29},
+                                     {"sharpe": None, "total_trades": 200}])
+def test_confirm_reject_rolls_back_no_set_params(aenv, metrics):
+    aenv["metrics"] = metrics
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["applied"] is False and res["decision"] == "confirm_rejected"
+    assert res["apply_reason"] == "confirm_not_better"
+    assert not [e for e in aenv["events"] if not isinstance(e, str)]
+    c = aenv["cconn"]
+    assert c.rollbacks >= 1 and c.commits == 0 and c.closed
+    assert aenv["panel"] == []
+
+
+def test_confirm_backtest_raising_recorded(aenv):
+    aenv["bt_raise"] = RuntimeError("OOM")
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "error" and res["applied"] is False
+    assert "OOM" in res["apply_reason"] and aenv["events"] == []
+
+
+def test_confirm_set_params_raising_rolls_back(aenv):
+    aenv["set_raise"] = RuntimeError("db gone")
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "error" and res["applied"] is False
+    c = aenv["cconn"]
+    assert c.commits == 0 and c.rollbacks == 1 and c.closed and aenv["panel"] == []
+
+
+def test_confirm_approved_without_allow_live_runs_nothing(aenv):
+    aenv["registry"] = ("approved", False)
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "candidate" and res["apply_reason"] == "live_requires_explicit"
+    assert aenv["bt"] == [] and res["applied"] is False
+
+
+def test_confirm_approved_with_allow_live_applies(aenv):
+    aenv["registry"] = ("approved", False)
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=True,
+                               backtest=aenv["backtest"])
+    assert res["applied"] is True
+
+
+def test_confirm_stale_base_run_runs_nothing(aenv):
+    aenv["primary"] = "99999999-9999-9999-9999-999999999999"
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=True,
+                               backtest=aenv["backtest"])
+    assert res["apply_reason"] == "stale_base_run" and aenv["bt"] == []
+    assert res["decision"] == "confirm_rejected"
+
+
+def test_confirm_dry_run_does_nothing(aenv):
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=True, allow_live=True,
+                               backtest=aenv["backtest"])
+    assert res["apply_reason"] == "dry_run" and res["decision"] == "candidate"
+    assert aenv["bt"] == [] and aenv["events"] == []
+
+
+def test_confirm_window_interrupts(aenv):
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=True,
+                               backtest=aenv["backtest"], window_hit=lambda lead: lead == 50)
+    assert res["decision"] == "interrupted" and res["superseded"] is True
+    assert aenv["bt"] == []
+
+
+@pytest.mark.parametrize("dec", ["keep_defaults", "insufficient", "interrupted"])
+def test_confirm_non_candidate_untouched_even_with_candidate_dict(aenv, dec):
+    res = ps.confirm_and_apply(FakeConn(), cand(decision=dec), dry_run=False, allow_live=True,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == dec and res["apply_reason"] == "not_candidate"
+    assert aenv["bt"] == []
+
+
+# ── record ─────────────────────────────────────────────────────────────────
+def test_exit_record_param_stage_supersedes_only_param_rows():
+    conn = FakeConn(results=[[], [(5,)]])
+    assert es.record(conn, cand(decision="keep_defaults"), stage="param",
+                     chosen={"x": 1}) == 5
+    (up, up_p), (ins, ins_p) = conn.sql
+    assert up.startswith("UPDATE strategy_mc_searches SET superseded = TRUE")
+    assert "stage = %s" in up and "'exit'" not in up and "DELETE" not in up.upper()
+    assert up_p == (SID, "param")
+    assert ins_p[1] == "param" and ins_p[5].adapted == {"x": 1}
+
+
+def test_exit_record_default_unchanged():
+    r = cand()
+    r.update({"candidate": {"stop_scale": 2.0, "target_scale": 1.5}})
+    conn = FakeConn(results=[[], [(6,)]])
+    es.record(conn, r)
+    (up, up_p), (_, ins_p) = conn.sql
+    assert "stage = 'exit'" in up and up_p == (SID,) and ins_p[1] == "exit"
+    assert ins_p[5].adapted["stop_scale"] == 2.0
+
+
+def test_param_record_payload():
+    r = cand(decision="applied", applied=True, new_run_id="33333333-3333-3333-3333-333333333333",
+             confirm_sharpe=0.7, apply_reason="confirm_better", n_variants=16, n_usable=14,
+             fingerprint="fp", p_improve=0.95, p_reality=0.01, candidate_idx=4)
+    conn = FakeConn(results=[[], [(8,)]])
+    assert ps.record(conn, r) == 8
+    (up, up_p), (_, v) = conn.sql
+    assert up_p == (SID, "param")
+    assert v[1] == "param" and v[6] == "applied" and v[7] == r["new_run_id"] and v[-1] is True
+    ch = v[5].adapted
+    assert ch["params"] == {"a": 9, "b": 0.3} and ch["defaults"] == {"a": 5, "b": 0.5}
+    for k in ("defaults_sharpe", "candidate_sharpe", "p_improve", "p_reality", "confirm_sharpe",
+              "n_variants", "n_usable", "fingerprint", "universe_cap", "end_date",
+              "candidate_idx", "apply_reason"):
+        assert k in ch, k
+    assert conn.commits == 1
+
+
+def test_param_record_interrupted_touches_no_other_row():
+    conn = FakeConn(results=[[(9,)]])
+    ps.record(conn, cand(decision="interrupted", superseded=True))
+    assert len(conn.sql) == 1 and conn.sql[0][0].startswith("INSERT INTO strategy_mc_searches")
+    assert conn.sql[0][1][-2] is True
