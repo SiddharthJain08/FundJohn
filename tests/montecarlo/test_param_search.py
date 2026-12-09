@@ -221,3 +221,40 @@ def test_select_incumbent_unusable_is_insufficient():
     r = ps.select(_vars(8), ser, seed=1, n_bootstrap=100, n_reality=100, baseline_idx=1)
     assert r["decision"] == "insufficient" and r["reasons"] == ["incumbent_unusable"]
     assert all(g["median_oos_rank"] is None for g in r["grid"])
+
+
+# ── F8: parked minors ──────────────────────────────────────────────────────
+@pytest.mark.parametrize("n", [-1, 0, 1])
+def test_draw_variants_n_le_1_is_defaults_only(n):
+    assert ps.draw_variants(SPACE, DEF, n, 7) == [{k: DEF[k] for k in sorted(SPACE)}]
+
+
+def test_parse_space_bool_choices_for_numeric_default_rejected():
+    sp, pr = ps.parse_space(_cls({"a": [True, False]}, {"a": 1}))
+    assert pr == ["bad_choices:a"] and sp == {}
+    sp, pr = ps.parse_space(_cls({"a": [1, 2]}, {"a": 1}))
+    assert pr == [] and sp["a"] == ("choice", [1, 2])
+
+
+def test_select_unusable_column_before_the_candidate():
+    rng = np.random.default_rng(3)
+    means = [0.0] * 11
+    means[6], means[5], means[7] = 0.002, 0.0015, 0.0015
+    ser = _line(11, rng, means)
+    ser[2] = None                                   # unusable column BEFORE the winner
+    vs = _vars(11)
+    r = ps.select(vs, ser, seed=1, n_bootstrap=800, n_reality=500)
+    assert r["candidate_idx"] == 6 and r["candidate"] == vs[6]
+    assert r["grid"][2]["usable"] is False and r["grid"][2]["score"] is None
+    assert r["decision"] == "candidate", r["reasons"]
+
+
+def test_select_noise_mostly_keeps_defaults():
+    keep = 0
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        r = ps.select(_vars(16), _line(16, rng, [0.0] * 16), seed=seed, n_bootstrap=400,
+                      n_reality=300)
+        assert r["decision"] in ("keep_defaults", "insufficient"), seed
+        keep += r["decision"] == "keep_defaults"
+    assert keep >= 18

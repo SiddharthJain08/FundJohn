@@ -368,7 +368,7 @@ def format_violations(violations) -> list:
 # Pure AST — `strategies.asof` is matched as an import STATEMENT, never imported.
 WARN_KINDS = ('negative_shift', 'unguarded_parquet_read',
               'rolling_without_min_periods', 'raw_epsilon_literal',
-              'param_space_missing', 'param_space_unknown_key')
+              'param_space_missing', 'param_space_unknown_key', 'param_space_malformed')
 
 _MAIN_TAG = ' [__main__]'
 
@@ -413,7 +413,8 @@ def _is_main_guard(node) -> bool:
 
 
 def _default_params_keys(cls):
-    """Literal str keys of `default_parameters()`'s returned dict, else None (cannot tell)."""
+    """(fn, [literal str keys], {key: value node}) of `default_parameters()`'s
+    returned dict, else None (cannot tell)."""
     for fn in cls.body:
         if isinstance(fn, ast.FunctionDef) and fn.name == 'default_parameters':
             dicts = [n.value for n in ast.walk(fn)
@@ -423,33 +424,87 @@ def _default_params_keys(cls):
             keys = dicts[0].keys
             if not all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in keys):
                 return None
-            return fn, [k.value for k in keys]
+            return fn, [k.value for k in keys], {k.value: v for k, v in zip(keys, dicts[0].values)}
+    return None
+
+
+def _class_space(cls):
+    for st in cls.body:
+        tgt, val = (st.targets, st.value) if isinstance(st, ast.Assign) else \
+                   ([st.target], st.value) if isinstance(st, ast.AnnAssign) else ([], None)
+        if any(isinstance(t, ast.Name) and t.id == 'PARAM_SPACE' for t in tgt):
+            return st, val
+    return None
+
+
+def _num_literal(node):
+    """int / float value of a numeric literal (incl. unary minus), bool → 'bool', else None."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        v = _num_literal(node.operand)
+        return -v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    if isinstance(node, ast.Constant):
+        if type(node.value) is bool:
+            return 'bool'
+        if type(node.value) in (int, float):
+            return node.value
+    return None
+
+
+def _malformed(spec, default):
+    """Why a PARAM_SPACE entry disagrees with param_search.parse_space, else None."""
+    d = _num_literal(default) if default is not None else None
+    if d == 'bool':
+        return 'bool default (no bool parameters)'
+    if isinstance(spec, ast.List) and len(spec.elts) == 2:
+        vals = [_num_literal(e) for e in spec.elts]
+        if all(isinstance(v, (int, float)) for v in vals) and isinstance(d, (int, float)) \
+                and d not in vals:
+            return ('two-number LIST whose default is not one of them '
+                    '(bounds are a TUPLE (low, high); a list means choices)')
+    if isinstance(spec, ast.Tuple) and len(spec.elts) == 2:
+        lo, hi = (_num_literal(e) for e in spec.elts)
+        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+            if lo >= hi:
+                return f'bounds low >= high ({lo!r}, {hi!r})'
+            if type(d) is int and (type(lo) is float or type(hi) is float):
+                return 'int default with float bounds (an int parameter needs int bounds)'
     return None
 
 
 def _param_space_findings(tree):
-    for cls in ast.walk(tree):
-        if not isinstance(cls, ast.ClassDef):
-            continue
+    classes = [c for c in ast.walk(tree) if isinstance(c, ast.ClassDef)]
+    with_space = {c.name for c in classes if _class_space(c) is not None}
+    parents = {c.name: [b.id for b in c.bases if isinstance(b, ast.Name)] for c in classes}
+
+    def _inherits_space(name, seen=()):
+        for p in parents.get(name, []):
+            if p in seen:
+                continue
+            if p in with_space or _inherits_space(p, seen + (name,)):
+                return True
+        return False
+
+    for cls in classes:
         got = _default_params_keys(cls)
         if got is None:
             continue
-        fn, keys = got
-        space = None
-        for st in cls.body:
-            tgt, val = (st.targets, st.value) if isinstance(st, ast.Assign) else \
-                       ([st.target], st.value) if isinstance(st, ast.AnnAssign) else ([], None)
-            if any(isinstance(t, ast.Name) and t.id == 'PARAM_SPACE' for t in tgt):
-                space = (st, val)
+        fn, keys, values = got
+        space = _class_space(cls)
         if space is None:
-            if keys:
+            if keys and not _inherits_space(cls.name):
                 yield fn, 'param_space_missing', 'default_parameters() has tunable keys but no class-level PARAM_SPACE'
             continue
         st, val = space
         if isinstance(val, ast.Dict):
-            for k in val.keys:
-                if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value not in keys:
+            for k, spec in zip(val.keys, val.values):
+                if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                    continue
+                if k.value not in keys:
                     yield st, 'param_space_unknown_key', f'PARAM_SPACE key {k.value!r} is not in default_parameters()'
+                    continue
+                why = _malformed(spec, values.get(k.value))
+                if why:
+                    yield st, 'param_space_malformed', f'PARAM_SPACE[{k.value!r}]: {why}'
 
 
 def lint_warnings(source: str, filename: str = '<candidate>') -> list:

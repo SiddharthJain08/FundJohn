@@ -158,9 +158,12 @@ Every numeric choice the paper leaves free goes in `default_parameters()` AND is
 PARAM_SPACE = {'n_long': (1, 6), 'min_proximity': (0.80, 0.98), 'rank_by': ['ret', 'sharpe']}
 ```
 
-- Format: `{name: (low, high)}` for numeric bounds, `{name: [choices]}` for categorical.
+- Format: a TUPLE `(low, high)` = numeric bounds with `low < high`; a LIST `[a, b, …]` = categorical choices. Never write bounds as a list — `[5, 60]` means "exactly 5 or 60", not "5 to 60".
+- An int parameter needs int bounds (`(1, 6)`, not `(1.0, 6.0)`); a float parameter takes float bounds.
+- No bool parameters (and never `True`/`False` among the choices of a numeric parameter).
+- The default in `default_parameters()` must lie inside the bounds, or be one of the choices.
 - List ONLY the free choices; values the paper fixes are not listed. 1–6 entries.
-- Bounds must be ones the paper or common practice supports, and the default must lie inside them.
+- Bounds must be ones the paper or common practice supports.
 - No stop / target / hold-period knobs — exits are searched separately.
 
 ### Artifact 2 — Registry entry

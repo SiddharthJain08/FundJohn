@@ -321,6 +321,40 @@ class TestWarnRules(unittest.TestCase):
         self.assertEqual(kinds("    PARAM_SPACE = SPACE\n"), [])
         self.assertEqual(sl.lint_warnings(OK_HEAD + 'class T:\n    x = 1\n'), [])
 
+    def test_param_space_malformed(self):
+        cls = ("class S:\n    id = 'ZZT1'\n    PARAM_SPACE = {space}\n"
+               "    def default_parameters(self):\n        return {body}\n")
+        def kinds(space, body):
+            return [v.kind for v in sl.lint_warnings(OK_HEAD + cls.format(space=space, body=body))]
+        bad = [("{'a': [5, 60]}", "{'a': 20}"),          # bounds written as a list
+               ("{'a': (1.0, 5.0)}", "{'a': 2}"),         # float bounds, int default
+               ("{'a': (1, 5)}", "{'a': True}"),          # bool default
+               ("{'a': [True, False]}", "{'a': True}"),
+               ("{'a': (5, 5)}", "{'a': 5}"),             # low >= high
+               ("{'a': (9, -1)}", "{'a': 3}")]
+        for space, body in bad:
+            with self.subTest(space=space, body=body):
+                self.assertEqual(kinds(space, body), ['param_space_malformed'])
+        good = [("{'a': [5, 60]}", "{'a': 60}"),
+                ("{'a': [5, 20, 60]}", "{'a': 7}"),       # 3 choices: parse_space reports it, lint silent
+                ("{'a': (1, 5)}", "{'a': 2}"),
+                ("{'a': (1.0, 5.0)}", "{'a': 2.5}"),
+                ("{'a': (-1, 1)}", "{'a': 0}"),
+                ("{'a': ['x', 'y']}", "{'a': 'x'}")]
+        for space, body in good:
+            with self.subTest(space=space, body=body):
+                self.assertEqual(kinds(space, body), [])
+
+    def test_param_space_missing_silenced_by_parent_in_same_file(self):
+        src = (OK_HEAD + "class P:\n    PARAM_SPACE = {'a': (1, 5)}\n"
+               "    def default_parameters(self):\n        return {'a': 2}\n"
+               "class C(P):\n    def default_parameters(self):\n        return {'a': 3, 'b': 1}\n"
+               "class G(C):\n    def default_parameters(self):\n        return {'a': 3}\n"
+               "class Lone:\n    def default_parameters(self):\n        return {'z': 1}\n")
+        vs = sl.lint_warnings(src)
+        self.assertEqual([v.kind for v in vs], ['param_space_missing'])
+        self.assertEqual(vs[0].line, src.splitlines().index('class Lone:') + 2)
+
     def test_main_block_findings_are_tagged(self):
         vs = sl.lint_warnings(OK_HEAD + "if __name__ == '__main__':\n    x = s.shift(-1)\n")
         self.assertEqual(len(vs), 1)

@@ -62,6 +62,8 @@ def parse_space(strategy_cls) -> tuple:
         elif isinstance(spec, list):
             if not spec:
                 problems.append(f"empty_choices:{k}")
+            elif _is_num(d) and any(isinstance(x, (bool, np.bool_)) for x in spec):
+                problems.append(f"bad_choices:{k}")      # True == 1: never a numeric choice
             elif d not in spec:
                 problems.append(f"default_outside:{k}")
             else:
@@ -111,7 +113,7 @@ def draw_variants(space: dict, defaults: dict, n: int, seed: int) -> list:
     base = {k: defaults[k] for k in keys}
     out, seen = [base], {variant_key(base)}
     if n <= 1 or not keys:
-        return out[:max(n, 0)] if n < 1 else out
+        return out                      # the defaults only
     num = [k for k in keys if space[k][0] != "choice"]
     m = n - 1
     for rnd in range(_REDRAW_ROUNDS):
