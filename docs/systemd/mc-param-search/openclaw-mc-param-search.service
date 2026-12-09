@@ -15,5 +15,5 @@ ExecStart=/usr/bin/python3 scripts/run_mc_validation.py --param-search-backlog
 StandardOutput=journal
 StandardError=journal
 # rc 5 = guarded window reached (row recorded superseded, resumes next run);
-# rc 6 = another param search holds logs/.mc_param_search.lock.
-SuccessExitStatus=5 6
+# rc 6 (another param search holds logs/.mc_param_search.lock) stays a failure.
+SuccessExitStatus=5

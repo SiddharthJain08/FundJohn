@@ -32,9 +32,13 @@
             variant and the confirming run; an interruption is recorded
             `interrupted` (superseded) ⇒ rc=5. Budget:
             OPENCLAW_MC_PARAM_VARIANTS (16) per search,
-            OPENCLAW_MC_PARAM_BUDGET_MINS (300): no further strategy starts
+            OPENCLAW_MC_PARAM_BUDGET_MINS (300) = ONE wall clock for the
+            batch (passed as the search deadline): no further strategy starts
             once the remaining budget is under one estimated search
-            ((variants + 1) × est minutes per run). No usable stored critical
+            ((variants + 1) × est minutes per run); a search the deadline cuts
+            short (`budget_truncated` / `insufficient_budget`) is recorded and
+            ends the batch with rc=0. Digest only when a strategy was searched
+            or rc≠0. No usable stored critical
             p ⇒ no confirm (`no_critical_p`, superseded). --dry-run runs only
             eligible + plan (prints the variants and the estimate; no
             backtest, no row, no digest). Summary `mc_param_search: …`,
@@ -1194,20 +1198,31 @@ def _canon_params(d) -> str:
     return json.dumps(d, sort_keys=True, default=str) if d is not None else "-"
 
 
+def _param_sharpes(res: dict) -> str:
+    """The engine Sharpes the accept test uses (defaults engine → confirm,
+    winner variant engine), else the selection Sharpes."""
+    de = res.get("defaults_engine_sharpe")
+    if de is not None:
+        s = f"sharpe[engine] defaults {_f(de, '.3f')}"
+        if res.get("confirm_sharpe") is not None:
+            s += f"->confirm {_f(res.get('confirm_sharpe'), '.3f')}"
+        return s + f" winner {_f(res.get('candidate_engine_sharpe'), '.3f')}"
+    return (f"sharpe defaults {_f(res.get('defaults_sharpe'), '.3f')}->winner "
+            f"{_f(res.get('candidate_sharpe'), '.3f')}")
+
+
 def _param_line(res: dict) -> str:
     bits = [f"{res['strategy_id']}: decision={res.get('decision')}",
             f"variants={res.get('n_usable')}/{res.get('n_variants')}",
             f"pbo={_f(res.get('pbo'), '.3f')}",
             f"p_improve={_f(res.get('p_improve'), '.3f')}",
             f"p_reality={_f(res.get('p_reality'), '.4f')}",
-            f"sharpe defaults {_f(res.get('defaults_sharpe'), '.3f')}->winner "
-            f"{_f(res.get('candidate_sharpe'), '.3f')}"]
+            _param_sharpes(res)]
     if res.get("candidate"):
         old = res.get("params_before") or res.get("defaults")
         bits.append(f"params {_canon_params(old)} -> {_canon_params(res['candidate'])}")
     if res.get("confirm_sharpe") is not None:
-        bits.append(f"confirm {_f(res.get('confirm_sharpe'), '.3f')} "
-                    f"n={res.get('confirm_n_trades')}")
+        bits.append(f"confirm_n={res.get('confirm_n_trades')}")
     if res.get("apply_reason"):
         bits.append(f"apply={res['apply_reason']}")
     if res.get("reasons"):
@@ -1261,6 +1276,7 @@ def _count_param(counts: dict, dec) -> None:
            "ineligible": "ineligible", "error": "errors"}.get(dec)
     if key:
         counts[key] += 1
+    return key
 
 
 def _param_dry_run(conn, sid: str, *, n_variants: int, budget_mins: int, counts: dict) -> str:
@@ -1370,7 +1386,7 @@ def run_param_search(args) -> int:
                 break
             ts = time.monotonic()
             searched += 1
-            res = None
+            res, counted, budget_stop = None, None, False
             try:
                 res = param_search.search_strategy(conn, sid, cfg=scfg, window_hit=_hit)
                 if res.get("decision") == "candidate":
@@ -1387,10 +1403,11 @@ def run_param_search(args) -> int:
                 if dec == "applied":
                     _judge_param_run(conn, res, args=args, cfg=cfg, gate_mode=gate_mode)
                     dec = res["decision"]
-                _count_param(counts, dec)
-                if dec == "interrupted":
+                counted = _count_param(counts, dec)
+                if dec == "interrupted":          # window hits only (budget stops never are)
                     res["superseded"] = True
                     rc = RC_WINDOW
+                budget_stop = any("budget_truncated" in str(r) for r in res.get("reasons") or [])
                 if dec != "ineligible":
                     param_search.record(conn, res)
             except Exception as e:  # noqa: BLE001 — one strategy never aborts the batch
@@ -1400,6 +1417,8 @@ def run_param_search(args) -> int:
                     conn.rollback()
                 except Exception:
                     pass
+                if counted:                       # one outcome per strategy: the error replaces it
+                    counts[counted] -= 1
                 counts["errors"] += 1
                 err = {"strategy_id": sid, "decision": "error", "reasons": [msg]}
                 if res:          # keep what is known (an apply may already be committed)
@@ -1427,9 +1446,13 @@ def run_param_search(args) -> int:
                 _log(f"{EXIT_WINDOWS} ({lead_s}) reached during the param search of {sid}: "
                      f"stopping (row recorded superseded)")
                 break
+            if budget_stop:
+                _log(f"budget: the batch wall clock ({budget_mins} min) ran out during {sid}: "
+                     f"stopping")
+                break
         line = param_summary_line(counts, done, time.monotonic() - t0)
         print(line, flush=True)
-        if not args.dry_run and done:
+        if not args.dry_run and (searched or rc != RC_OK):
             def _names(dec):
                 return [l.split(":", 1)[0] for l in lines if f"decision={dec} " in l + " "]
             head = []

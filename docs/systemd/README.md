@@ -53,7 +53,7 @@ installed only in-process cron rows exist; the `scheduled_jobs_overdue` system
 check (`src/system_checks/checks/scheduled_jobs.py`) judges whatever it sees.
 Mode-gated crons (registration gated in `cron-schedule.js`) keep WARNing for up to 30 days after a mode flip, until their last row ages out; this is expected.
 
-`openclaw-mc-param-search.service` / `.timer` (Monte Carlo Stage 3 param-search backlog, Sundays 00:30 ET) are documented here but not installed or enabled — operator decision.
+`mc-param-search/openclaw-mc-param-search.service` / `.timer` (Monte Carlo Stage 3 param-search backlog, Sundays 00:30 ET) are documented only, not installed or enabled — kept in a subdirectory so `scripts/install_systemd.sh` never copies them; installing is an operator decision.
 
 ## Crypto flow tick (in-process cron, not a systemd unit)
 `crypto-flow-tick` (`*/15 * * * *` UTC) is registered in `src/engine/cron-schedule.js` and runs only when

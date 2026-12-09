@@ -1423,7 +1423,8 @@ def penv(env, monkeypatch):
         if sid in state["p_interrupt"] and window_hit is not None and window_hit(50):
             return dict(base, decision="interrupted", candidate=None,   # CLI must supersede
                         reasons=["interrupted:window after 2 variant(s)"])
-        return dict(base, decision=state["p_decision"].get(sid, "candidate"))
+        extra = state.get("p_extra", {}).get(sid, {})
+        return dict(base, decision=state["p_decision"].get(sid, "candidate"), **extra)
     monkeypatch.setattr(ps, "search_strategy", search)
 
     def confirm(conn, result, *, dry_run, allow_live, backtest=None, window_hit=None):
@@ -1446,6 +1447,8 @@ def penv(env, monkeypatch):
     monkeypatch.setattr(ps, "confirm_and_apply", confirm)
 
     def record(conn, result):
+        if result["strategy_id"] in state.get("p_record_fail", ()) and result.get("decision") != "error":
+            raise RuntimeError("insert failed")
         calls["p_record"].append((result["strategy_id"], result.get("decision")))
         calls.setdefault("p_record_rows", []).append(dict(result))
         return len(calls["p_record"])
@@ -1752,9 +1755,13 @@ def test_param_summary_regex_matches_builder():
 
 
 def test_param_unit_files_documented_not_installed():
-    svc = (ROOT / "docs/systemd/openclaw-mc-param-search.service").read_text()
-    tmr = (ROOT / "docs/systemd/openclaw-mc-param-search.timer").read_text()
+    sd = ROOT / "docs/systemd"
+    for name in ("openclaw-mc-param-search.service", "openclaw-mc-param-search.timer"):
+        assert not (sd / name).exists(), name          # install_systemd.sh globs the top level
+    svc = (sd / "mc-param-search/openclaw-mc-param-search.service").read_text()
+    tmr = (sd / "mc-param-search/openclaw-mc-param-search.timer").read_text()
     assert "Type=oneshot" in svc
+    assert re.search(r"^SuccessExitStatus=5$", svc, re.M)   # rc 6 (lock held) stays a failure
     assert ("ExecStart=/usr/bin/python3 scripts/run_mc_validation.py --param-search-backlog"
             in svc)
     for k in ("WorkingDirectory=/root/openclaw", "Nice=19", "MemoryMax=5G",
@@ -1764,4 +1771,92 @@ def test_param_unit_files_documented_not_installed():
     assert "OnCalendar=Sun *-*-* 00:30:00 America/New_York" in tmr
     assert "Persistent=false" in tmr
     readme = (ROOT / "docs/systemd/README.md").read_text()
-    assert "openclaw-mc-param-search" in readme and "not installed" in readme
+    assert "mc-param-search/openclaw-mc-param-search" in readme and "not installed" in readme
+    installer = (ROOT / "scripts/install_systemd.sh").read_text()
+    assert "mc-param-search" not in installer
+
+
+# ── Task 4 fix round 1 ─────────────────────────────────────────────────────
+def test_param_all_ineligible_posts_no_digest(penv, capsys):
+    cli, calls, state = penv
+    state["p_ineligible"] = {s: "no_param_space" for s in ("S_ZZA", "S_ZZB", "S_ZZC")}
+    assert cli.main(["--param-search-backlog"]) == 0
+    assert calls["p_search"] == [] and calls["digest"] == []
+    assert "ineligible=3" in _param_line(capsys.readouterr().out)
+
+
+def test_param_digest_posted_when_searched(penv):
+    cli, calls, state = penv
+    state["p_decision"] = {"S_ZZA": "keep_defaults"}
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    assert len(calls["digest"]) == 1
+
+
+def test_param_digest_posted_on_window_rc_without_search(penv):
+    cli, calls, state = penv
+    state["clock"] = [datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc),
+                      datetime(2026, 12, 7, 19, 0, tzinfo=timezone.utc)]
+    assert cli.main(["--param-search", "S_ZZA"]) == 5
+    assert calls["p_search"] == [] and len(calls["digest"]) == 1
+
+
+def test_param_no_double_count_when_record_fails_after_apply(penv, capsys):
+    cli, calls, state = penv
+    state["p_apply"] = {"S_ZZA": True}
+    state["p_record_fail"] = {"S_ZZA"}
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    assert calls["p_record"] == [("S_ZZA", "error")]
+    row = calls["p_record_rows"][0]
+    assert row["applied"] is True and row["new_run_id"] == "new-S_ZZA" and not row.get("superseded")
+    line = _param_line(capsys.readouterr().out)
+    assert "candidate=1 applied=0 unjudged=0 regressed=0 keep_defaults=0" in line
+    assert "errors=1" in line
+
+
+def test_param_no_double_count_when_record_fails_after_keep(penv, capsys):
+    cli, calls, state = penv
+    state["p_decision"] = {"S_ZZA": "keep_defaults"}
+    state["p_record_fail"] = {"S_ZZA"}
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    line = _param_line(capsys.readouterr().out)
+    assert "keep_defaults=0" in line and "errors=1" in line
+
+
+def test_param_line_prints_engine_sharpes_when_present(penv):
+    cli, calls, state = penv
+    state["p_apply"] = {"S_ZZA": True}
+    state["p_extra"] = {"S_ZZA": {"defaults_engine_sharpe": 0.52,
+                                  "candidate_engine_sharpe": 0.93}}
+    assert cli.main(["--param-search", "S_ZZA"]) == 0
+    app = [l for l in calls["digest"][-1][1] if l.startswith("S_ZZA:")][0]
+    assert "sharpe[engine] defaults 0.520->confirm 0.950 winner 0.930" in app
+    assert "winner 0.900" not in app and '{"lb": 20} -> {"lb": 40}' in app
+
+
+def test_param_line_falls_back_to_selection_sharpes():
+    cli = _load_cli()
+    ln = cli._param_line({"strategy_id": "S_ZZA", "decision": "keep_defaults",
+                          "defaults_sharpe": 0.5, "candidate_sharpe": 0.7})
+    assert "sharpe defaults 0.500->winner 0.700" in ln and "engine" not in ln
+
+
+@pytest.mark.parametrize("decision,reason", [
+    ("insufficient_budget", "budget_truncated after 3 variant(s): 3 usable < 6"),
+    ("keep_defaults", "budget_truncated after 8 of 16 variant(s)")])
+def test_param_budget_stop_ends_batch_rc0(penv, capsys, decision, reason):
+    cli, calls, state = penv
+    state["p_decision"] = {"S_ZZA": decision}
+    state["p_extra"] = {"S_ZZA": {"reasons": [reason]}}
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB"]) == 0
+    assert [s for s, _ in calls["p_search"]] == ["S_ZZA"]
+    assert calls["p_record"] == [("S_ZZA", decision)]
+    assert not calls["p_record_rows"][0].get("superseded")
+    out = capsys.readouterr().out
+    assert "interrupted=0" in _param_line(out) and "wall clock" in out
+
+
+def test_param_deadline_passed_as_batch_wall_clock(penv, monkeypatch):
+    cli, calls, state = penv
+    assert cli.main(["--param-search", "S_ZZA", "--param-search", "S_ZZB", "--no-apply"]) == 0
+    d = [c["deadline"] for _, c in calls["p_search"]]
+    assert len(set(d)) == 1                              # one deadline for the whole batch
