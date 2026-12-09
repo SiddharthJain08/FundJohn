@@ -44,7 +44,6 @@ def build_sentiment_aux(
     rows: Iterable[dict],
     as_of,
     max_age_days: int = SENTIMENT_MAX_AGE_DAYS,
-    sameday_visible: Optional[bool] = None,
 ) -> dict[str, dict]:
     """Map live ``ticker_sentiment_daily`` rows to per-ticker sentiment dicts.
 
@@ -55,24 +54,13 @@ def build_sentiment_aux(
 
     Returns ``{ticker: {news_count_24h, news_mean_score, news_finbert_pos,
     news_finbert_neu, news_finbert_neg}}`` for each ticker whose latest
-    news-bearing row (``alpaca_news_count_24h > 0``) is dated STRICTLY BEFORE
+    news-bearing row (``alpaca_news_count_24h > 0``) is dated on or before
     ``as_of`` and within ``max_age_days``. Point-in-time: future rows are ignored;
     a same-day zero-news row never shadows an older news-bearing row.
-
-    Event timing (2026-12-09): the row dated ``as_of`` is NOT served — same rule
-    as the backtest loader, whose row for day D holds news published after the
-    15:00 ET compute. ``sameday_visible`` None reads the shared kill switch
-    OPENCLAW_EVENT_SAMEDAY_VISIBLE (1 = old "on or before"); pass a bool to pin.
     """
     as_of_d = _as_date(as_of)
     if as_of_d is None:
         return {}
-    if sameday_visible is None:
-        try:
-            from strategies.event_visibility import sameday_visible as _sv
-        except ImportError:  # imported as src.execution.sentiment_aux
-            from src.strategies.event_visibility import sameday_visible as _sv
-        sameday_visible = _sv()
 
     latest: dict[str, tuple[date, dict]] = {}
     for row in rows:
@@ -80,8 +68,8 @@ def build_sentiment_aux(
         if count <= 0:
             continue  # zero-news rows must not shadow older news (forward-fill parity)
         d = _as_date(row.get('date'))
-        if d is None or d > as_of_d or (d == as_of_d and not sameday_visible):
-            continue  # no look-ahead; same-day row visible from the next bar
+        if d is None or d > as_of_d:
+            continue  # no look-ahead
         if (as_of_d - d).days > max_age_days:
             continue  # staleness cap
         ticker = row.get('ticker')

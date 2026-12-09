@@ -143,7 +143,11 @@ MC_FAIL_RULE = 'mc_verdict_fail'
 # strategy's latest primary_window run was created (run_at) AT OR BEFORE
 # until_run_after -- or the field is absent -- ALL its regime cells are forced
 # ineligible (audit rule 'operator_hold'), whatever the bench/MC verdict says.
-# A newer primary run releases the hold by itself. See load_operator_holds.
+# A newer primary run releases the hold by itself. Optional per-entry
+# "require_config": {key: value, ...} -- the newer run releases the hold only if
+# its config_json carries every key with exactly that value (key absent = no
+# release), e.g. {"event_sameday_visible": false} so a run made on pre-fix code
+# or under the kill switch cannot release a look-ahead hold. See load_operator_holds.
 OPERATOR_HOLD_KEY = 'activation_operator_hold'
 OPERATOR_HOLD_RULE = 'operator_hold'
 BENCH_SLEEVE_FALLBACK_ID = 'S_beta_spy'
@@ -1145,7 +1149,9 @@ def _parse_hold_ts(raw) -> Optional[datetime]:
 
 def load_operator_holds(conn) -> dict:
     """pipeline_config.activation_operator_hold -> {strategy_id: {'reason': str,
-    'until_run_after': aware datetime | None}}.
+    'until_run_after': aware datetime | None, 'require_config': dict | None}}.
+    A require_config that is present but not a JSON object can never be
+    satisfied: the hold is kept with no release (logged WARN).
 
     FAIL-OPEN at the key level: missing row, unparseable JSON, a non-list
     payload or a query error -> {} (logged; no hold) -- activation never stalls
@@ -1190,7 +1196,13 @@ def load_operator_holds(conn) -> dict:
             except Exception:
                 _log(f'WARN: {OPERATOR_HOLD_KEY} {sid}: unparseable until_run_after={raw!r}; '
                      f'holding with NO expiry')
-        out[sid.strip()] = {'reason': str(entry.get('reason') or ''), 'until_run_after': until}
+        req = entry.get('require_config')
+        if req is not None and not isinstance(req, dict):
+            _log(f'WARN: {OPERATOR_HOLD_KEY} {sid}: require_config must be an object, got '
+                 f'{req!r}; holding with NO expiry')
+            until, req = None, None
+        out[sid.strip()] = {'reason': str(entry.get('reason') or ''), 'until_run_after': until,
+                            'require_config': req or None}
     return out
 
 
@@ -1198,8 +1210,9 @@ def operator_hold_reason(conn, strategy_id: str, holds: Optional[dict]) -> Optio
     """The hold reason when `strategy_id` is CURRENTLY held, else None.
 
     Held iff it is listed and (no until_run_after, or its latest
-    primary_window run's run_at <= until_run_after). A run newer than the
-    timestamp releases the hold (logged). A lookup error keeps the hold
+    primary_window run's run_at <= until_run_after, or that newer run's
+    config_json fails the entry's require_config). A newer, conforming run
+    releases the hold (logged). A lookup error keeps the hold
     (the entry itself was valid; only "is there a newer run?" is unknown)."""
     hold = (holds or {}).get(strategy_id)
     if hold is None:
@@ -1208,25 +1221,45 @@ def operator_hold_reason(conn, strategy_id: str, holds: Optional[dict]) -> Optio
     until = hold.get('until_run_after')
     if until is None:
         return reason
+    require = hold.get('require_config') or {}
     try:
         cur = conn.cursor()
         cur.execute("""
-            SELECT run_at FROM strategy_backtest_runs
+            SELECT run_at, config_json FROM strategy_backtest_runs
             WHERE strategy_id = %s AND primary_window = TRUE
             ORDER BY run_at DESC LIMIT 1
         """, (strategy_id,))
         row = cur.fetchone()
         cur.close()
-        run_at = (row['run_at'] if isinstance(row, dict) else row[0]) if row else None
+        if not row:
+            return reason
+        run_at = row['run_at'] if isinstance(row, dict) else row[0]
         if run_at is None:
             return reason
         if run_at.tzinfo is None:
             run_at = run_at.replace(tzinfo=timezone.utc)
-        if run_at > until:
-            _log(f'  operator_hold on {strategy_id} RELEASED: primary run of '
-                 f'{run_at.isoformat()} is newer than until_run_after={until.isoformat()}')
-            return None
-        return reason
+        if run_at <= until:
+            return reason
+        if require:
+            cfg = (row['config_json'] if isinstance(row, dict)
+                   else (row[1] if len(row) > 1 else None))
+            if isinstance(cfg, str):
+                try:
+                    cfg = json.loads(cfg)
+                except Exception:
+                    cfg = None
+            cfg = cfg if isinstance(cfg, dict) else {}
+            bad = {k: cfg.get(k, '<absent>') for k, v in require.items()
+                   if k not in cfg or cfg[k] != v or type(cfg[k]) is not type(v)}
+            if bad:
+                _log(f'  operator_hold on {strategy_id} KEPT: primary run of {run_at.isoformat()} '
+                     f'is newer than until_run_after but its config_json does not satisfy '
+                     f'require_config={require} (got {bad})')
+                return reason
+        _log(f'  operator_hold on {strategy_id} RELEASED: primary run of '
+             f'{run_at.isoformat()} is newer than until_run_after={until.isoformat()}'
+             + (f' and satisfies require_config={require}' if require else ''))
+        return None
     except Exception as e:
         _log(f'  WARN: operator_hold run lookup failed for {strategy_id} ({e}); hold KEPT')
         try:
@@ -1234,6 +1267,40 @@ def operator_hold_reason(conn, strategy_id: str, holds: Optional[dict]) -> Optio
         except Exception:
             pass
         return reason
+
+
+def _hold_without_run(conn, strategy_id: str, reason: str, *, dry_run: bool,
+                      instrument_class: str = 'equity') -> dict:
+    """Operator hold on a strategy with NO primary_window run (or a run with no
+    regime rows): there is nothing to judge, but the hold still applies --
+    every EXISTING cell that is eligible is switched off (audited, rule
+    operator_hold). No rows are created for regimes that have none (absent =
+    not eligible already)."""
+    prior_rows = _load_prior(conn, strategy_id)
+    prior = {r: (prior_rows[r]['eligible'] if r in prior_rows else None)
+             for r in CANONICAL_REGIMES}
+    new = {r: False for r in CANONICAL_REGIMES}
+    diag = {r: {'eligible': False, 'band_applied': False, 'rule': OPERATOR_HOLD_RULE,
+                'hold_reason': reason} for r in CANONICAL_REGIMES}
+    actions = {r: ('deactivated' if prior[r] else 'unchanged') for r in CANONICAL_REGIMES}
+    if not dry_run and any(a == 'deactivated' for a in actions.values()):
+        cur = conn.cursor()
+        try:
+            for r in CANONICAL_REGIMES:
+                if actions[r] != 'deactivated':
+                    continue
+                _apply_regime(cur, strategy_id, r, False, prior_rows, sharpe=None,
+                              trade_count=None, threshold=None, min_trades=None,
+                              instrument_class=instrument_class,
+                              rule=f'{OPERATOR_HOLD_RULE} hold_reason={reason!r} (no primary run)')
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+    return {'status': 'ok', 'strategy_id': strategy_id, 'prior': prior, 'new': new,
+            'diag': diag, 'actions': actions}
 
 
 def apply_one(conn, strategy_id: str, *,
@@ -1248,7 +1315,8 @@ def apply_one(conn, strategy_id: str, *,
     hold (operator_hold_reason, resolved by main()). EVERY regime cell is
     forced ineligible with audit rule 'operator_hold' whatever the bench or
     the MC verdict says. Benchmark sleeves (always_on) are exempt. None = no
-    hold, byte-identical to before.
+    hold, byte-identical to before. A held strategy with NO primary run is not
+    skipped: its eligible cells are switched off (_hold_without_run).
 
     mc_failed (Monte Carlo Stage 1 gate): regime cells whose CURRENT MC
     verdict is `fail` (montecarlo.gate.mc_failed_cells, loaded by main()).
@@ -1287,6 +1355,9 @@ def apply_one(conn, strategy_id: str, *,
     """
     rows = _fetch_backtest_rows(conn, strategy_id)
     if rows is None:
+        if operator_hold is not None and not always_on:
+            return _hold_without_run(conn, strategy_id, operator_hold, dry_run=dry_run,
+                                     instrument_class=instrument_class)
         return {'status': 'skipped_no_run', 'strategy_id': strategy_id,
                 'prior': {}, 'new': {}, 'diag': {}, 'actions': {}}
 
@@ -1696,6 +1767,14 @@ def main() -> int:
     # Operator holds (pipeline_config.activation_operator_hold), loaded ONCE,
     # fail-open. Printed on dry-run and apply alike.
     operator_holds = load_operator_holds(conn)
+    if not args.strategy_id:
+        # --all iterates strategies WITH a primary run; a held strategy without
+        # one must still be visited so its cells are forced off.
+        _extra = sorted(set(operator_holds) - set(sids) - set(bench_ids))
+        if _extra:
+            _log(f'operator_hold: {len(_extra)} held without a primary run, visited too: '
+                 + ', '.join(_extra))
+            sids = sorted(set(sids) | set(_extra))
     if operator_holds:
         _log(f'operator_hold: {len(operator_holds)} listed: ' + ', '.join(
             f"{k}(until_run_after={v['until_run_after'].isoformat() if v['until_run_after'] else 'open'})"

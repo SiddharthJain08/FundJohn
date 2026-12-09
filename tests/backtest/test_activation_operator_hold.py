@@ -34,7 +34,8 @@ def test_load_parses_list_text_or_jsonb():
     entry = {'strategy_id': 'ZZT1', 'reason': 'look-ahead', 'until_run_after': UNTIL}
     for payload in (json.dumps([entry]), [entry]):
         holds = aa.load_operator_holds(_cfg(payload))
-        assert holds == {'ZZT1': {'reason': 'look-ahead', 'until_run_after': UNTIL_DT}}
+        assert holds == {'ZZT1': {'reason': 'look-ahead', 'until_run_after': UNTIL_DT,
+                                  'require_config': None}}
 
 
 def test_load_absent_until_is_an_open_ended_hold():
@@ -67,6 +68,9 @@ def test_load_entry_level_rules():
 
 # ── operator_hold_reason ────────────────────────────────────────────────────
 HOLDS = {'ZZT1': {'reason': 'look-ahead', 'until_run_after': UNTIL_DT}}
+REQ = {'ZZT1': {'reason': 'look-ahead', 'until_run_after': UNTIL_DT,
+                'require_config': {'event_sameday_visible': False}}}
+NEWER = datetime(2026, 12, 10, tzinfo=timezone.utc)
 
 
 def test_held_while_the_primary_run_is_not_newer():
@@ -79,6 +83,50 @@ def test_held_while_the_primary_run_is_not_newer():
 def test_released_by_a_newer_primary_run():
     newer = FakeConn([(datetime(2026, 12, 9, 19, 0, 1, tzinfo=timezone.utc),)])
     assert aa.operator_hold_reason(newer, 'ZZT1', HOLDS) is None
+
+
+def test_require_config_gates_the_release():
+    def reason(cfg):
+        return aa.operator_hold_reason(FakeConn([(NEWER, cfg)]), 'ZZT1', REQ)
+    assert reason({'financials_pit': True}) == 'look-ahead'             # key absent: pre-fix code
+    assert reason(None) == 'look-ahead'
+    assert reason({'event_sameday_visible': True}) == 'look-ahead'      # kill switch run
+    assert reason({'event_sameday_visible': 0}) == 'look-ahead'         # 0 is not false
+    assert reason({'event_sameday_visible': False}) is None             # conforming: released
+    assert reason(json.dumps({'event_sameday_visible': False})) is None  # text column
+    # an older conforming run does not release; no require_config = as before
+    old = FakeConn([(UNTIL_DT, {'event_sameday_visible': False})])
+    assert aa.operator_hold_reason(old, 'ZZT1', REQ) == 'look-ahead'
+    assert aa.operator_hold_reason(FakeConn([(NEWER, {})]), 'ZZT1', HOLDS) is None
+
+
+def test_load_require_config():
+    holds = aa.load_operator_holds(_cfg(json.dumps([
+        {'strategy_id': 'ZZT1', 'until_run_after': UNTIL,
+         'require_config': {'event_sameday_visible': False}},
+        {'strategy_id': 'ZZT2', 'until_run_after': UNTIL, 'require_config': 'nope'}])))
+    assert holds['ZZT1']['require_config'] == {'event_sameday_visible': False}
+    assert holds['ZZT2'] == {'reason': '', 'until_run_after': None, 'require_config': None}
+
+
+def test_held_strategy_without_a_primary_run_is_still_forced_off():
+    prior = [_prior_row('LOW_VOL', True), _prior_row('CRISIS', False)]
+    conn = FakeConn(responses=[None, prior])               # no primary run, then _load_prior
+    r = aa.apply_one(conn, 'ZZT1', dry_run=False, operator_hold='look-ahead')
+    assert r['status'] == 'ok' and not any(r['new'].values())
+    assert r['actions'] == {'LOW_VOL': 'deactivated', 'TRANSITIONING': 'unchanged',
+                            'HIGH_VOL': 'unchanged', 'CRISIS': 'unchanged'}
+    audits = [str(p) for sql, p in conn.executed if 'strategy_regime_param_changes' in sql]
+    assert len(audits) == 1 and 'rule=operator_hold' in audits[0] and 'no primary run' in audits[0]
+    assert conn.committed
+    dry = FakeConn(responses=[None, prior])
+    d = aa.apply_one(dry, 'ZZT1', dry_run=True, operator_hold='look-ahead')
+    assert d['actions']['LOW_VOL'] == 'deactivated'
+    assert not any('INSERT' in sql for sql, _ in dry.executed)
+    # no hold / sleeve: the old skip, nothing read beyond the run lookup
+    assert aa.apply_one(FakeConn([None]), 'ZZT1', dry_run=False)['status'] == 'skipped_no_run'
+    assert aa.apply_one(FakeConn([None]), 'S_beta_spy', dry_run=False, always_on=True,
+                        operator_hold='x')['status'] == 'skipped_no_run'
 
 
 def test_unlisted_strategy_issues_no_query():
@@ -179,6 +227,13 @@ def test_main_exempts_benchmark_sleeves_from_the_hold():
     assert apply_one.call_args.kwargs['operator_hold'] is None
     ohr.assert_not_called()
     assert 'HOLD  ZZT1' not in text
+
+
+def test_main_all_visits_a_held_strategy_that_has_no_primary_run():
+    apply_one, _, text = _run_main(['--all', '--dry-run'], {'ZZNORUN': HOLDS['ZZT1']})
+    visited = [c.args[1] for c in apply_one.call_args_list]
+    assert 'ZZNORUN' in visited
+    assert 'held without a primary run, visited too: ZZNORUN' in text
 
 
 def test_main_without_holds_passes_none():

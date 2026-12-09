@@ -17,14 +17,18 @@ Shape it produces (matches strategy expectations):
         },
     }
 
-Event timing (2026-12-09): insider filings, financial statements and news
-sentiment dated D are served from the first bar strictly AFTER D (a bar-D
-signal is computed ~15:00 ET and filled at D's close; these items carry no
-release time and are typically published later than that). One kill switch,
-OPENCLAW_EVENT_SAMEDAY_VISIBLE=1, restores the old same-day visibility for
-all three (reproduces pre-2026-12-09 backtests). The live engine applies the
-same rule (strategies.event_visibility; execution/engine.py load_aux_data,
-execution/sentiment_aux.py). Macro already uses a strict release-lag cut.
+Event timing (2026-12-09, BACKTEST-ONLY): insider filings, financial statements
+and news sentiment dated D are served from the first bar strictly AFTER D. A
+bar-D signal fills at D's close; these items carry no release time and are
+often published after the 15:00 ET compute or after the close, so the strict
+cut is the backtest's conservative stand-in for the unknown release time.
+The LIVE engine is NOT lagged: it reads only rows fetched before its 15:00 ET
+compute (EOD collect, 14:30 ET tier-1 overlay, trailing-24h sentiment row), so
+it may act on a same-day item one bar earlier than this loader allows — a
+deliberate backtest-conservative asymmetry (strategies/event_visibility.py).
+One kill switch, OPENCLAW_EVENT_SAMEDAY_VISIBLE=1, restores the old same-day
+visibility for all three here (reproduces pre-2026-12-09 backtests); it does
+not touch strategy code. Macro already uses a strict release-lag cut.
 
 Usage from auto_backtest.py:
 
@@ -683,7 +687,7 @@ def attach_available_at(fin: pd.DataFrame, earn: pd.DataFrame) -> pd.DataFrame:
     """`fin` plus an ``available_at`` datetime64 column (spec 2026-09-12 §A1):
     the first earnings report date STRICTLY AFTER the period end within
     FINANCIALS_PIT_MAX_LAG_DAYS, else period end + FINANCIALS_PIT_FALLBACK_DAYS.
-    Pure — shared by the backtest slice and the live engine (one rule)."""
+    Pure (no module state); used by _financials_with_availability only."""
     df = fin.copy()
     df['date'] = pd.to_datetime(df['date'])
     if earn is None or earn.empty or 'date' not in earn.columns:
@@ -724,8 +728,8 @@ def attach_available_at(fin: pd.DataFrame, earn: pd.DataFrame) -> pd.DataFrame:
 def financials_visible(df: pd.DataFrame, ts, *, pit: bool) -> pd.DataFrame:
     """Rows of `df` a bar dated `ts` may see. pit=True cuts on `available_at`
     (the report date), else on the period-end `date`. Strict by default: a
-    statement reported on D is first visible on the bar AFTER D (the report
-    usually lands after the 15:00 ET compute / after the close);
+    statement reported on D is first visible on the bar AFTER D (the release
+    time is unknown; backtest-only conservatism — live is not lagged);
     OPENCLAW_EVENT_SAMEDAY_VISIBLE=1 restores `<=`."""
     col = df['available_at'] if pit else pd.to_datetime(df['date'])
     ts = pd.Timestamp(ts)

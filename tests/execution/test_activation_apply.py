@@ -150,6 +150,16 @@ def test_not_pending_when_excess_older_than_marker():
     assert st['pending'] is False
 
 
+def test_pending_when_operator_hold_row_newer_than_marker():
+    # 2026-12-09: an edit of activation_operator_hold is a re-apply trigger.
+    conn = FakeConn([('activation_operator_hold', '[{"strategy_id":"ZZT1"}]', T1), _marker(T0)])
+    st = aa.pending_state(conn)
+    assert st['pending'] is True
+    assert len(st['reasons']) == 1 and 'activation_operator_hold' in st['reasons'][0]
+    older = FakeConn([('activation_operator_hold', '[]', T0 - dt.timedelta(days=1)), _marker(T0)])
+    assert aa.pending_state(older)['pending'] is False
+
+
 def test_pending_when_marker_missing():
     conn = FakeConn([('strategy_activation_min_sharpe', '0.5', T0)])
     st = aa.pending_state(conn)

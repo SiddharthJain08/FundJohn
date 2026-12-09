@@ -31,30 +31,32 @@ Already correct, unchanged: macro series (strict cut with release lags) and
 
 ## What changed
 
-1. **One rule, one switch** — `src/strategies/event_visibility.py`: an item dated D is visible on
-   the first bar strictly after D. Kill switch `OPENCLAW_EVENT_SAMEDAY_VISIBLE=1` restores the old
-   same-day visibility for insider, financials and sentiment together (reproduces old numbers);
-   unset = strict.
+1. **Backtest-only rule, one switch** — `src/strategies/event_visibility.py`: in the BACKTEST an
+   item dated D is visible on the first bar strictly after D. This is a conservative stand-in for
+   release times the masters do not carry. Kill switch `OPENCLAW_EVENT_SAMEDAY_VISIBLE=1` restores
+   the old same-day visibility for insider, financials and sentiment together (reproduces old
+   numbers); unset = strict. **The kill switch covers the loader only** — not the PEAD re-code
+   (item 4) nor the dead-branch guards (item 5).
 2. **Backtest loader** (`src/strategies/aux_data_loader.py`): insider upper bound `bisect_left`
    (`_insider_hi`); `financials_visible()` (`available_at < ts`, or period-end `date < ts` when
    `OPENCLAW_FINANCIALS_PIT` is off); sentiment `date < ts`. `attach_available_at()` factored out
    as a pure function.
-3. **Live reader** (`src/execution/engine.py::load_aux_data` — live does NOT use the backtest
-   loader): `_event_lag_rows` drops insider rows dated ≥ `as_of`; `_event_lag_financials` calls the
-   loader's own `attach_available_at` + `financials_visible`; `sentiment_aux.build_sentiment_aux`
-   skips the row dated `as_of`. Under the kill switch live is untouched.
-   - Consequence: live financials now honour the availability-date proxy (it previously served
-     every row on disk) — backtest side authoritative.
-   - Consequence: the 14:30 ET tier-1 insider/financials overlay no longer contributes rows dated
-     today to the 15:00 compute (they are served tomorrow from the master). It still contributes
-     rows dated earlier that the previous EOD collect missed.
+3. **Live is NOT lagged (operator ruling 2026-12-09)** — `src/execution/engine.py` and
+   `src/execution/sentiment_aux.py` are unchanged. Live reads only rows fetched before its
+   15:00 ET compute: the previous EOD collect, the 14:30 ET tier-1 insider/financials overlay
+   (provably public before the compute), and the `ticker_sentiment_daily` row for D, which is a
+   trailing-24h row written ~15:02 ET on D and already point-in-time. Lagging live would have
+   discarded information that is genuinely available, and would have hidden statements behind
+   the +60-day availability fallback. Consequence: live may act on a same-day item one bar
+   earlier than the backtest allows — a deliberate **backtest-conservative asymmetry**; the
+   backtest never sees more than live does.
 4. **`S_earnings_sue_pead`**: window `[prev_bar, asof)` — the first equity bar strictly after the
    report date, entry at that bar's close. Half-open on the bar calendar ⇒ every event date maps
    to exactly one bar (Friday/weekend/holiday events fire on the next session; none twice, none
    skipped). The trailing SUE distribution also uses `date < asof`. SUE, thresholds, caps and
    brackets unchanged.
    - Missing actual: no `eps_actual` on file at that bar ⇒ the event never fires (not then, not
-     later). Same in live and backtest. The backtest cannot know when an actual was stamped
+     later). Same code in live and backtest. The backtest cannot know when an actual was stamped
      (`earnings.parquet.last_updated` is a revision date that later revisions overwrite), so it
      assumes every actual now on file was on file by 15:00 ET on D+1. Late stamps are a residual
      backtest-over-live optimism; a late (stale) entry is never taken.
@@ -62,12 +64,19 @@ Already correct, unchanged: macro series (strict cut with release lags) and
    `s_price_earnings_momentum_drift._compute_sue`): strictly-before-bar guard, report-date
    ordering. The key is still supplied by no loader.
 6. **Operator hold** (`src/backtest/activation_assigner.py`): `pipeline_config.
-   activation_operator_hold` = JSON list of `{"strategy_id", "reason", "until_run_after"}`. While
-   the strategy's latest primary run has `run_at <= until_run_after` (or the field is absent) all
-   regime cells are forced ineligible, audit rule `operator_hold`; a newer primary run releases
-   it. Missing / malformed key ⇒ no hold (logged). Benchmark sleeves exempt. Shown on dry-run.
+   activation_operator_hold` = JSON list of `{"strategy_id", "reason", "until_run_after",
+   "require_config"}`. While the strategy's latest primary run has `run_at <= until_run_after`
+   (or the field is absent) all regime cells are forced ineligible, audit rule `operator_hold`.
+   A newer primary run releases it — and, when `require_config` is given, only if that run's
+   `config_json` carries every listed key with exactly that value (key absent = no release), e.g.
+   `{"event_sameday_visible": false}` so a run on pre-fix code or under the kill switch cannot
+   release a look-ahead hold. A held strategy with no primary run still has its eligible cells
+   switched off. Missing / malformed key ⇒ no hold (logged). Benchmark sleeves exempt. Shown on
+   dry-run. `src/execution/activation_apply.py` watches the key, so an edit makes the daily
+   activation step pending.
 7. Backtest `config_json.event_sameday_visible` records the mode; a run without the key predates
    the fix.
+   `scripts/measure_tracker_parity.py` replays it (no key ⇒ kill switch set for the replay).
 
 ## Stale backtests — re-run before trusting
 
@@ -95,10 +104,19 @@ Already correct, unchanged: macro series (strict cut with release lags) and
 
 ## Open items (not changed here)
 
-- **Live earnings freshness**: `earnings.parquet` appears to be written by the ~16:15 ET collect only
-  (file mtime 12-08 21:28Z when read 12-09 18:30Z — one observation). An
-  after-close release whose actual is stamped after that collect is not on file at 15:00 ET on
-  D+1, so live will not fire where the backtest does. A pre-15:00 ET earnings refresh closes it.
+- **PEAD live/backtest gap (known, NOT fixed)**: `earnings.parquet` is refreshed only by the
+  16:15 ET collect. Live at 15:00 ET on D+1 therefore holds what D's collect saw and lacks every
+  actual stamped after it — up to **37 %** of events by `last_updated` (an upper bound: the stamp
+  is a date, not a time) — while the backtest fires on all of them. Those events never fire in
+  live (the window does not revisit them). The fix is a pre-15:00 ET earnings refresh; it is not
+  built. A `last_updated` filter in the strategy was rejected: backfilled history carries
+  backfill-date stamps.
+- **PEAD re-fire on a missing bar (known, NOT fixed)**: the window `[prev_bar, asof)` is defined on
+  the price panel's own bars. If the master lacks the previous session's bar, `prev_bar` falls
+  back to D-2 and a D-2 event that already fired can fire again.
+- **Manual writers bypass the hold until the next assigner run (known, NOT fixed)**: the dashboard
+  route in `src/channels/api/server.js` and `src/strategies/eligibility_manager.py` can still
+  switch a held cell ON by hand; the hold is re-imposed at the next `activation_assigner` run.
 - `S_ast_earnings_announcements_combined_with_stock_repurchases` reads the **realised** report
   date as if it were the schedule (buys 7–14 days ahead). No point-in-time scheduled-date history
   exists: `earnings_calendar.parquet` is a current snapshot (one `next_earnings_date` per ticker);

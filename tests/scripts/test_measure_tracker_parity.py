@@ -36,14 +36,19 @@ def test_replay_kwargs_maps_provenance_keys():
     assert kw == {'start_date': '2020-01-01', 'end_date': '2021-01-01',
                   'max_hold_days': 21, 'fill_model': 'same_close'}
     assert env == {'OPENCLAW_BT_GAP_FILL': 'open', 'OPENCLAW_FINANCIALS_PIT': '1',
-                   'OPENCLAW_MACRO_PIT': '1', 'OPENCLAW_TARGET_MODE': 'atr_r',
+                   'OPENCLAW_MACRO_PIT': '1', 'OPENCLAW_EVENT_SAMEDAY_VISIBLE': '1',
+                   'OPENCLAW_TARGET_MODE': 'atr_r',
                    'OPENCLAW_BT_DOUBLE_TOUCH': 'stop', 'OPENCLAW_BT_EVENT_GATE': '1',
                    'OPENCLAW_BT_INTRADAY_EXIT': '0', 'OPENCLAW_BT_ASSET_GATE': 'g1',
                    'OPENCLAW_RF_SOURCE': 'dgs3mo'}
     _, env2 = m.replay_kwargs({'financials_pit': False, 'event_gate': 'off',
                                'intraday_exit': 'on'})
     assert env2 == {'OPENCLAW_FINANCIALS_PIT': '0', 'OPENCLAW_MACRO_PIT': '0',
+                    'OPENCLAW_EVENT_SAMEDAY_VISIBLE': '1',     # no key = pre-fix run
                     'OPENCLAW_BT_EVENT_GATE': '0', 'OPENCLAW_BT_INTRADAY_EXIT': '1'}
+    # event-timing provenance: key false -> strict replay; key true -> kill switch
+    assert m.replay_kwargs({'event_sameday_visible': False})[1]['OPENCLAW_EVENT_SAMEDAY_VISIBLE'] == '0'
+    assert m.replay_kwargs({'event_sameday_visible': True})[1]['OPENCLAW_EVENT_SAMEDAY_VISIBLE'] == '1'
 
 
 def test_compare_identical_ok(capsys):

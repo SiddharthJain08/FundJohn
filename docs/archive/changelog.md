@@ -11,19 +11,27 @@ architecture see /README.md and /ARCHITECTURE.md.
   earnings / insider filings / statements / news dated D were visible on bar D although they
   are mostly published later. Findings + evidence:
   `docs/superpowers/specs/2026-12-09-event-timing-lookahead.md`.
-- `src/strategies/event_visibility.py` (shared rule + kill switch
-  `OPENCLAW_EVENT_SAMEDAY_VISIBLE=1`, unset = strict). Backtest loader
-  (`aux_data_loader`: insider `bisect_left`, `financials_visible`, sentiment `date < ts`) and the
-  LIVE reader (`engine.load_aux_data` `_event_lag_rows` / `_event_lag_financials`,
-  `sentiment_aux.build_sentiment_aux`) apply the same cut. Backtest `config_json` stamps
-  `event_sameday_visible` (a run without the key predates the fix).
+- BACKTEST-ONLY one-bar lag (operator ruling): `src/strategies/event_visibility.py` + backtest
+  loader (`aux_data_loader`: insider `bisect_left`, `financials_visible`, sentiment `date < ts`).
+  Kill switch `OPENCLAW_EVENT_SAMEDAY_VISIBLE=1` (unset = strict) covers the LOADER only — not
+  the PEAD re-code nor the dead-branch guards. LIVE is not lagged (`engine.py` /
+  `sentiment_aux.py` unchanged): it reads only rows fetched before its 15:00 ET compute, so the
+  asymmetry is deliberate and backtest-conservative. Backtest `config_json` stamps
+  `event_sameday_visible` (a run without the key predates the fix);
+  `scripts/measure_tracker_parity.py` replays it.
 - `S_earnings_sue_pead`: window `(prev_bar, asof]` → `[prev_bar, asof)` (first bar strictly
   after the report date, exactly once; missing actual on that bar ⇒ never fires).
 - Dead `aux_data['earnings']` branches (`S_reversal_momentum_transition_earnings`,
   `s_price_earnings_momentum_drift._compute_sue`) point-in-time guarded; key still not wired.
 - `activation_assigner`: `pipeline_config.activation_operator_hold` (JSON list of
   `{strategy_id, reason, until_run_after}`) forces all cells ineligible (rule `operator_hold`)
-  until a primary run newer than `until_run_after` exists; fail-open, sleeves exempt.
+  until a primary run newer than `until_run_after` exists (and, with `require_config`, whose
+  `config_json` matches — e.g. `{"event_sameday_visible": false}`); held strategies without a
+  primary run are forced off too; fail-open, sleeves exempt; `activation_apply` watches the key.
+- Known, NOT fixed: PEAD live lacks actuals stamped after D's 16:15 ET collect (up to 37 % of
+  events by `last_updated`, upper bound; needs a pre-15:00 ET earnings refresh); the PEAD window
+  can re-fire a D-2 event if the master lacks the previous session's bar; `server.js` /
+  `eligibility_manager.py` can switch a held cell on by hand until the next assigner run.
 - STALE backtests (re-run before trusting): PEAD, the three insider strategies,
   `S_news_sentiment_long_short`, the 23 `financials` consumers (list in the findings note).
 - Not changed: macro (already strict), `asof_align(same_day='after_close')`,

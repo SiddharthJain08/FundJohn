@@ -25,6 +25,16 @@ Entry (daily, event-driven, max 10/day):
     so it assumes every actual on file today was on file by ~15:00 ET on
     D+1; live fires only if it really was. Late-stamped actuals are therefore
     a residual backtest>live optimism, never a late (stale) entry.
+  - SIZE OF THAT GAP (known, NOT fixed): earnings.parquet is refreshed only
+    by the 16:15 ET collect, so live at 15:00 ET on D+1 holds what D's
+    collect saw and lacks every actual stamped after it — up to 37 % of
+    events by `last_updated` (an upper bound: the stamp is a date, not a
+    time) — while the backtest fires on all of them. The fix is a pre-15:00
+    ET earnings refresh; it is not built. No `last_updated` filter is applied
+    here on purpose: backfilled history carries backfill-date stamps.
+  - Known, not fixed: the window is defined on the price panel's own bars, so
+    if the master lacks the previous session's bar, prev_bar falls back to D-2
+    and a D-2 event already acted on can fire again.
   - Point-in-time: the trailing SUE distribution also uses report date < asof.
   - LONG when SUE > +10% AND in the top quintile of the trailing-63-bar
     point-in-time SUE distribution; SHORT when SUE < -10% AND in the

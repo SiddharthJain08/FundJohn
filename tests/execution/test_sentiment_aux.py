@@ -23,7 +23,7 @@ def _row(ticker, d, count, mean, pos=0, neu=0, neg=0):
 
 def test_remaps_alpaca_columns_to_news_keys():
     rows = [_row('AAPL', date(2026, 5, 29), 4, 0.42, pos=3, neu=0, neg=1)]
-    out = build_sentiment_aux(rows, as_of=date(2026, 5, 30))  # strict: visible the day after
+    out = build_sentiment_aux(rows, as_of=date(2026, 5, 29))
     assert out['AAPL'] == {
         'news_count_24h': 4,
         'news_mean_score': 0.42,
@@ -75,7 +75,7 @@ def test_ignores_future_rows():
 
 def test_accepts_iso_string_dates():
     rows = [_row('AAPL', '2026-05-29', 4, 0.42)]
-    out = build_sentiment_aux(rows, as_of='2026-05-30')
+    out = build_sentiment_aux(rows, as_of='2026-05-29')
     assert out['AAPL']['news_count_24h'] == 4
 
 
