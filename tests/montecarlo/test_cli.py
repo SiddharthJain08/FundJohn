@@ -1988,3 +1988,21 @@ def test_param_backlog_cooldown_lookup_failure_refuses(penv, monkeypatch):
     monkeypatch.setattr(cli, "_tuned_set_at", boom)
     assert cli.main(["--param-search-backlog"]) == 1
     assert calls["p_search"] == []
+
+
+# ── F5: busy box + help ────────────────────────────────────────────────────
+def test_param_busy_box_interrupt_rc5_superseded(penv, monkeypatch, capsys):
+    cli, calls, state = penv
+    state["p_decision"] = {"S_ZZA": "interrupted"}
+    state["p_extra"] = {"S_ZZA": {"reasons": ["interrupted:backtest_busy after 3 variant(s)"],
+                                  "candidate": None}}
+    assert cli.main(["--param-search", "S_ZZA", "S_ZZB"][:2]) == 5
+    rows = calls["p_record_rows"]
+    assert rows[-1]["decision"] == "interrupted" and rows[-1]["superseded"] is True
+    assert "kept the box busy" in capsys.readouterr().out
+
+
+def test_param_help_mentions_capped_unit():
+    cli = _load_cli()
+    h = cli.build_parser().format_help()
+    assert h.count("capped transient unit") >= 3

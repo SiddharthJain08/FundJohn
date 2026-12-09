@@ -38,7 +38,10 @@
             hooks keep running during a multi-hour search. Windows: both
             exit-search windows, 50-min lead before each strategy, each
             variant and the confirming run; an interruption is recorded
-            `interrupted` (superseded) ⇒ rc=5. Budget:
+            `interrupted` (superseded) ⇒ rc=5 — also when another backtest
+            process (unified_backtest / mc_param_variant / rebacktest_runner /
+            refresh_backtests_resumable) keeps the box busy > 10 min before a
+            variant or the confirm. Run as a capped transient unit. Budget:
             OPENCLAW_MC_PARAM_VARIANTS (16) per search,
             OPENCLAW_MC_PARAM_BUDGET_MINS (300) = ONE wall clock for the
             batch (passed as the search deadline): no further strategy starts
@@ -1502,9 +1505,14 @@ def run_param_search(args) -> int:
             print(ln + f" [{time.monotonic() - ts:.1f}s]", flush=True)
             gc.collect()
             if rc == RC_WINDOW:
-                lead_s = f"{hit_lead[-1]}-min lead" if hit_lead else "lead unknown"
-                _log(f"{EXIT_WINDOWS} ({lead_s}) reached during the param search of {sid}: "
-                     f"stopping (row recorded superseded)")
+                if any("backtest_busy" in str(r) for r in (res.get("reasons") or [])) \
+                        or res.get("apply_reason") == "backtest_busy":
+                    _log(f"another backtest kept the box busy > {param_search.BUSY_WAIT_S}s "
+                         f"during the param search of {sid}: stopping (row recorded superseded)")
+                else:
+                    lead_s = f"{hit_lead[-1]}-min lead" if hit_lead else "lead unknown"
+                    _log(f"{EXIT_WINDOWS} ({lead_s}) reached during the param search of {sid}: "
+                         f"stopping (row recorded superseded)")
                 break
             if budget_stop:
                 _log(f"budget: the batch wall clock ({budget_mins} min) ran out during {sid}: "
@@ -1652,13 +1660,16 @@ def build_parser() -> argparse.ArgumentParser:
                            "has no live exit-search row")
     mode.add_argument("--param-search", action="append", metavar="SID",
                       help="Stage 3 signal-parameter search for SID (repeatable); always "
-                           "re-searches and may apply, approved strategies included")
+                           "re-searches and may apply, approved strategies included. Run it "
+                           "as a capped transient unit (systemd-run -p MemoryMax=5G nice -n 19 …)")
     mode.add_argument("--param-search-backlog", action="store_true",
                       help="param search every eligible strategy whose current primary run "
-                           "has no live param-search row; applies to non-approved only")
+                           "has no live param-search row; applies to non-approved only. Run it "
+                           "as a capped transient unit (systemd-run -p MemoryMax=5G nice -n 19 …)")
     mode.add_argument("--param-revert", metavar="SID",
                       help="empty SID's tuned parameters (back to the coded defaults) with a "
-                           "new primary run; requires --actor operator:<name>")
+                           "new primary run; requires --actor operator:<name>. Run it as a "
+                           "capped transient unit (systemd-run -p MemoryMax=5G nice -n 19 …)")
     ap.add_argument("--actor", default=None,
                     help="operator:<name> (required by --resurrect and --param-revert)")
     ap.add_argument("--no-gate", action="store_true")

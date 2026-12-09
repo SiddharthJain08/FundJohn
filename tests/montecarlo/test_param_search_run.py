@@ -19,6 +19,16 @@ from strategies import tuned_params
 
 ROOT = Path(__file__).resolve().parents[2]
 SID = "S_ZZT1"
+
+
+_REAL_BUSY_PIDS = ps._busy_pids
+
+
+@pytest.fixture(autouse=True)
+def _idle_box(monkeypatch):
+    """Never scan the real /proc or sleep: the box is idle unless a test says so."""
+    monkeypatch.setattr(ps, "_busy_pids", lambda *a, **k: [])
+    monkeypatch.setattr(ps, "_sleep", lambda s: None)
 BASE = "11111111-1111-1111-1111-111111111111"
 
 
@@ -242,12 +252,13 @@ def test_default_cache_dir_env_override(monkeypatch, tmp_path):
 def test_variant_cmd_scope_nice_env():
     p = dict(_plan(), universe_cap="tier_liquid")
     argv, env, cwd = ps.variant_cmd(p, {"a": 2}, "/x/v.npz", scope=True)
-    assert argv[:5] == ["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=4500M"]
-    assert argv[5:8] == ["nice", "-n", "19"]
+    assert argv[:7] == ["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=4500M",
+                        "-p", "OOMScoreAdjust=1000"]
+    assert argv[7:10] == ["nice", "-n", "19"]
     assert argv[argv.index("--params") + 1] == '{"a":2}'
     assert argv[argv.index("--universe-cap") + 1] == "tier_liquid"
     assert argv[argv.index("--end-date") + 1] == "2026-11-30"
-    assert argv[9].endswith("scripts/mc_param_variant.py")
+    assert argv[11].endswith("scripts/mc_param_variant.py")
     for k, v in (("PYTHONHASHSEED", "0"), ("NUMEXPR_MAX_THREADS", "1"),
                  ("OPENCLAW_MC_ON_PRIMARY_RUN", "0"), ("OPENCLAW_BT_TEARSHEET", "0"),
                  ("PYTHONPATH", "src")):
@@ -270,12 +281,143 @@ def test_default_runner_kills_group_on_timeout(monkeypatch):
             if P.n == 1:
                 raise subprocess.TimeoutExpired("x", timeout)
             return -9
+
+        def poll(self):
+            return -9
     monkeypatch.setattr(ps, "_scope_available", lambda: False)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: (
         killed.append(("popen", k.get("start_new_session"))) or P()))
     monkeypatch.setattr(os, "killpg", lambda pid, sig: killed.append(("killpg", pid)))
     assert ps.default_runner(_plan(), {"a": 1}, "/x/v.npz", timeout_s=1) is False
-    assert killed == [("popen", True), ("killpg", 4242)]
+    assert killed[0] == ("popen", True) and killed[1:] and set(killed[1:]) == {("killpg", 4242)}
+
+
+def _runner_env(monkeypatch, wait_fn):
+    import os
+    import signal
+    ev = {"killpg": [], "kill": [], "handlers": []}
+
+    class P:
+        pid = 4343
+
+        def wait(self, timeout=None):
+            return wait_fn(ev)
+
+        def poll(self):
+            return 0
+    monkeypatch.setattr(ps, "_scope_available", lambda: False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: P())
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: ev["killpg"].append((pid, sig)))
+    monkeypatch.setattr(os, "kill", lambda pid, sig: ev["kill"].append((pid, sig)))
+    prev = object()
+
+    def fake_signal(sig, handler):
+        ev["handlers"].append((sig, handler))
+        return prev if len(ev["handlers"]) == 1 else None
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    ev["prev"] = prev
+    return ev
+
+
+def test_default_runner_kills_group_on_normal_exit_and_restores_handler(monkeypatch):
+    import signal
+    ev = _runner_env(monkeypatch, lambda ev: 0)
+    assert ps.default_runner(_plan(), {"a": 1}, "/x/v.npz", timeout_s=5) is True
+    assert ev["killpg"] == [(4343, signal.SIGKILL)]
+    assert ev["handlers"][0][0] == signal.SIGTERM and ev["handlers"][-1] == (signal.SIGTERM, ev["prev"])
+
+
+def test_default_runner_kills_group_on_any_exception(monkeypatch):
+    def boom(ev):
+        raise KeyboardInterrupt
+    ev = _runner_env(monkeypatch, boom)
+    with pytest.raises(KeyboardInterrupt):
+        ps.default_runner(_plan(), {"a": 1}, "/x/v.npz", timeout_s=5)
+    assert ev["killpg"] and ev["killpg"][0][0] == 4343
+
+
+def test_default_runner_sigterm_kills_group_and_reraises(monkeypatch):
+    import os
+    import signal
+
+    def term(ev):
+        handler = ev["handlers"][0][1]
+        handler(signal.SIGTERM, None)
+        return 0
+    ev = _runner_env(monkeypatch, term)
+    ps.default_runner(_plan(), {"a": 1}, "/x/v.npz", timeout_s=5)
+    assert ev["killpg"][0] == (4343, signal.SIGKILL)
+    assert ev["handlers"][1] == (signal.SIGTERM, ev["prev"])        # previous handler back
+    assert ev["kill"] == [(os.getpid(), signal.SIGTERM)]           # re-raised to ourselves
+
+
+# ── F5: box-level backtest exclusivity ─────────────────────────────────────
+def test_script_of_matches_interpreter_scripts_only():
+    assert ps._script_of(["/usr/bin/python3", "-u", "src/backtest/unified_backtest.py", "--x"]) \
+        == "unified_backtest"
+    assert ps._script_of(["python3", "-m", "backtest.unified_backtest"]) == "unified_backtest"
+    assert ps._script_of(["node", "scripts/refresh_backtests_resumable.js"]) == \
+        "refresh_backtests_resumable"
+    assert ps._script_of(["grep", "unified_backtest"]) is None
+    assert ps._script_of(["python3", "-m", "pytest", "tests/backtest/test_unified_backtest.py"]) \
+        == "pytest"
+    assert ps._script_of(["nice", "-n", "19", "python3", "scripts/mc_param_variant.py"]) is None
+    assert ps._script_of([]) is None
+
+
+def test_busy_pids_excludes_self_and_descendants():
+    table = {
+        100: (1, ["python3", "scripts/run_mc_validation.py", "--param-search", "S"]),
+        101: (100, ["systemd-run", "--scope", "nice", "python3", "scripts/mc_param_variant.py"]),
+        102: (101, ["python3", "scripts/mc_param_variant.py", "--strategy", "S"]),
+        200: (1, ["python3", "scripts/rebacktest_runner.py"]),
+        300: (1, ["python3", "src/backtest/unified_backtest.py", "--strategy-id", "X"]),
+        400: (1, ["grep", "unified_backtest"]),
+        500: (1, ["python3", "-m", "pytest", "tests/backtest/test_unified_backtest.py"]),
+    }
+    assert _REAL_BUSY_PIDS(table, me=100) == [200, 300]
+
+
+def test_wait_until_idle_polls_then_gives_up(monkeypatch):
+    seq = [[7], [7], []]
+    slept = []
+    monkeypatch.setattr(ps, "_busy_pids", lambda: seq.pop(0) if seq else [])
+    monkeypatch.setattr(ps, "_sleep", lambda s: slept.append(s))
+    assert ps.wait_until_idle(wait_s=600, poll_s=30) == [] and slept == [30, 30]
+    monkeypatch.setattr(ps, "_busy_pids", lambda: [9])
+    slept.clear()
+    assert ps.wait_until_idle(wait_s=600, poll_s=30) == [9] and len(slept) == 20
+
+
+def test_run_variants_busy_box_interrupts(worker, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ps, "wait_until_idle", lambda: [123])
+    with pytest.raises(ps.SearchInterrupted) as ei:
+        ps.run_variants(_plan(), cache_dir=tmp_path, runner=_writer(worker, calls))
+    assert ei.value.reason == "backtest_busy" and calls == []
+
+
+def test_search_busy_box_is_interrupted_superseded(penv, tmp_path, monkeypatch):
+    monkeypatch.setattr(ps, "wait_until_idle", lambda: [123])
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 6,
+                                                   "budget_mins": 300}, runner=lambda *a, **k: True)
+    assert res["decision"] == "interrupted" and res["superseded"] is True
+    assert res["reasons"] == ["interrupted:backtest_busy after 0 variant(s)"]
+
+
+def test_confirm_busy_box_runs_nothing(aenv, monkeypatch):
+    monkeypatch.setattr(ps, "wait_until_idle", lambda: [123])
+    res = ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                               backtest=aenv["backtest"])
+    assert res["decision"] == "interrupted" and res["apply_reason"] == "backtest_busy"
+    assert res["superseded"] is True and aenv["bt"] == []
+
+
+def test_revert_busy_box_runs_nothing(renv, monkeypatch):
+    monkeypatch.setattr(ps, "wait_until_idle", lambda: [123])
+    res = ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"])
+    assert res["decision"] == "interrupted" and res["apply_reason"] == "backtest_busy"
+    assert renv["bt"] == []
 
 
 # ── plan ───────────────────────────────────────────────────────────────────

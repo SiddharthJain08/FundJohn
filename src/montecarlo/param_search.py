@@ -581,6 +581,95 @@ def _scope_available() -> bool:
     return _SCOPE_OK
 
 
+# ── box-level backtest exclusivity (2 cores / 8 GB, no swap) ───────────────
+BUSY_WAIT_S = 600
+BUSY_POLL_S = 30
+BUSY_SCRIPTS = ("unified_backtest", "mc_param_variant", "rebacktest_runner",
+                "refresh_backtests_resumable")
+_INTERPRETERS = ("python", "node")
+
+
+def _sleep(s: float) -> None:
+    import time
+    time.sleep(s)
+
+
+def _script_of(argv: list):
+    """The script / module an interpreter process runs (python X.py, python -m
+    a.b, node X.js), stem only; None for anything else (grep, pytest, …)."""
+    import os
+    if not argv:
+        return None
+    if not os.path.basename(argv[0]).startswith(_INTERPRETERS):
+        return None
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "-m" and i + 1 < len(argv):
+            return argv[i + 1].rsplit(".", 1)[-1]
+        if tok.startswith("-"):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        for ext in (".py", ".js"):
+            if base.endswith(ext):
+                base = base[: -len(ext)]
+        return base
+    return None
+
+
+def _proc_table() -> dict:
+    """{pid: (ppid, argv)} from /proc (unreadable entries skipped)."""
+    import os
+    out = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/cmdline", "rb") as fh:
+                argv = [a.decode(errors="replace") for a in fh.read().split(b"\0") if a]
+            with open(f"/proc/{d}/stat") as fh:
+                ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            continue
+        out[int(d)] = (ppid, argv)
+    return out
+
+
+def _busy_pids(table: dict = None, me: int = None) -> list:
+    """pids of other backtest processes on the box (own pid and own
+    descendants excluded)."""
+    import os
+    table = _proc_table() if table is None else table
+    me = os.getpid() if me is None else me
+    mine = {me}
+    grew = True
+    while grew:
+        grew = False
+        for pid, (ppid, _) in table.items():
+            if ppid in mine and pid not in mine:
+                mine.add(pid)
+                grew = True
+    return sorted(pid for pid, (_, argv) in table.items()
+                  if pid not in mine and _script_of(argv) in BUSY_SCRIPTS)
+
+
+def wait_until_idle(wait_s: float = None, poll_s: float = None) -> list:
+    """[] once no other backtest runs; polls every poll_s for up to wait_s,
+    then returns the still-busy pids."""
+    wait_s = BUSY_WAIT_S if wait_s is None else wait_s
+    poll_s = BUSY_POLL_S if poll_s is None else poll_s
+    waited = 0.0
+    while True:
+        busy = _busy_pids()
+        if not busy or waited >= wait_s:
+            if busy:
+                _log(f"another backtest is running (pids {busy[:5]}) after {waited:.0f}s")
+            return busy
+        _sleep(poll_s)
+        waited += poll_s
+
+
 def variant_cmd(plan: dict, params: dict, out_path, *, scope: bool) -> tuple:
     """(argv, env, cwd) of one capped worker run."""
     import os
@@ -596,7 +685,7 @@ def variant_cmd(plan: dict, params: dict, out_path, *, scope: bool) -> tuple:
     argv = ["nice", "-n", "19"] + argv
     if scope:
         argv = ["systemd-run", "--scope", "--quiet", "-p",
-                f"MemoryMax={VARIANT_MEMORY_MAX}"] + argv
+                f"MemoryMax={VARIANT_MEMORY_MAX}", "-p", "OOMScoreAdjust=1000"] + argv
     env = {**os.environ, "PYTHONPATH": "src", "PYTHONHASHSEED": "0",
            "NUMEXPR_MAX_THREADS": "1", "OPENCLAW_MC_ON_PRIMARY_RUN": "0",
            "OPENCLAW_BT_TEARSHEET": "0"}
@@ -610,17 +699,43 @@ def default_runner(plan: dict, params: dict, out_path, *, timeout_s: int = VARIA
     import subprocess
     argv, env, cwd = variant_cmd(plan, params, out_path, scope=_scope_available())
     p = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True)
-    try:
-        rc = p.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+
+    def _kill_group():
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except Exception:
             pass
-        p.wait()
-        _log(f"{plan['strategy_id']}: variant timed out after {timeout_s}s (group killed)")
-        return False
-    return rc == 0
+
+    prev = None
+    try:
+        def _on_term(signum, frame):
+            _kill_group()
+            signal.signal(signal.SIGTERM, prev if prev is not None else signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        prev = signal.signal(signal.SIGTERM, _on_term)
+    except (ValueError, OSError):        # not the main thread: no handler, finally still kills
+        prev = None
+    try:
+        try:
+            rc = p.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_group()
+            p.wait()
+            _log(f"{plan['strategy_id']}: variant timed out after {timeout_s}s (group killed)")
+            return False
+        return rc == 0
+    finally:
+        _kill_group()                     # any exit path: no orphaned worker / grandchild
+        if p.poll() is None:
+            try:
+                p.wait(timeout=30)
+            except Exception:
+                pass
+        if prev is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev)
+            except (ValueError, OSError):
+                pass
 
 
 def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadline=None) -> list:
@@ -644,6 +759,8 @@ def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadlin
             raise SearchInterrupted("window", i, out)
         if deadline is not None and deadline - time.monotonic() < est_s:
             raise SearchInterrupted("deadline", i, out)
+        if wait_until_idle():
+            raise SearchInterrupted("backtest_busy", i, out)
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             ok = runner(plan, params, path, timeout_s=VARIANT_TIMEOUT_S)
@@ -709,9 +826,9 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
         series = run_variants(p, cache_dir=cfg.get("cache_dir") or default_cache_dir(),
                               runner=runner, window_hit=window_hit, deadline=deadline)
     except SearchInterrupted as e:
-        if e.reason == "window":
+        if e.reason in ("window", "backtest_busy"):
             return _done({**base, **meta, "decision": "interrupted", "superseded": True,
-                          "reasons": [f"interrupted:window after {e.done} variant(s)"]})
+                          "reasons": [f"interrupted:{e.reason} after {e.done} variant(s)"]})
         series, variants = e.series, variants[:e.done]
         n_ok = sum(1 for x in series if _usable(x) and _representative(x))
         if n_ok < MIN_VARIANTS:
@@ -856,6 +973,9 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
 
     reverted = bool(out.get("baseline_idx")) and out.get("candidate_idx") == 0
     out["reverted_to_defaults"] = reverted
+    if wait_until_idle():
+        out["superseded"] = True
+        return _refuse("backtest_busy", decision="interrupted")
     backtest = backtest or _confirm_backtest
     c, run_id = None, None
     try:
@@ -970,6 +1090,10 @@ def revert(conn, strategy_id: str, *, actor: str, backtest=None, window_hit=None
     if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
         out.update(decision="interrupted", superseded=True, apply_reason="window")
         out["reasons"].append("interrupted:window before the revert backtest")
+        return out
+    if wait_until_idle():
+        out.update(decision="interrupted", superseded=True, apply_reason="backtest_busy")
+        out["reasons"].append("interrupted:backtest_busy before the revert backtest")
         return out
     backtest = backtest or _confirm_backtest
     c, run_id = None, None
