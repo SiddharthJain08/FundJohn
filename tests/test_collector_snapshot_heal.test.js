@@ -184,3 +184,56 @@ test('_marketHealTickers: crypto is always in the market work-list while its hea
   assert.deepEqual(collector._marketHealTickers(market, new Map([['^VIX', {}]]), {}), ['^VIX', 'BTC-USD', 'ETH-USD']);
   assert.deepEqual(collector._marketHealTickers(market, new Map(), { OPENCLAW_CRYPTO_BARS_HEAL_DAYS: '0' }), []);
 });
+
+// ── fix wave: split exclusion + exceptions file ─────────────────────────────
+
+test('_snapshotHealRanges: a key before a split ex-date (<= today) is never re-requested; the span starts after it', async () => {
+  collector._testHooks.snapshotKeys = async () => ({
+    '2026-12-03': ['SPL', 'AAA'], '2026-12-04': ['SPL'], '2026-12-07': ['SPL', 'AAA'], '2026-12-08': ['SPL', 'FUT'] });
+  collector._testHooks.snapshotSplits = async () => ({
+    SPL: [{ ex_date: '2026-12-07', ratio: '2-for-1' }],          // 12-03, 12-04 pre-split; 12-07, 12-08 already post-split
+    FUT: [{ ex_date: '2026-12-15', ratio: '2-for-1' }] });       // not effective yet: nothing to hold
+  const h = await collector._snapshotHealRanges();
+  assert.deepEqual([...h.ranges].sort(), [
+    ['AAA', { from: '2026-12-03', to: '2026-12-07' }],
+    ['FUT', { from: '2026-12-08', to: '2026-12-08' }],
+    ['SPL', { from: '2026-12-07', to: '2026-12-08' }],
+  ]);
+  void ([
+    ['FUT', { from: '2026-12-08', to: '2026-12-08' }],
+  ]);
+  assert.equal(h.rows, 5);
+  assert.deepEqual(h.skipped, { split: 2, no_bar: 0, held: 0, behind_hold: 0 });
+});
+
+test('_snapshotHealRanges: a ticker whose only snapshot rows are pre-split is not healed at all', async () => {
+  collector._testHooks.snapshotKeys = async () => ({ '2026-12-07': ['SPL'], '2026-12-08': ['SPL', 'AAA'] });
+  collector._testHooks.snapshotSplits = async () => ({ 'SPL': [{ ex_date: '2026-12-09', ratio: '1-for-10 (REVERSE)' }] });
+  const h = await collector._snapshotHealRanges();
+  assert.deepEqual([...h.ranges], [['AAA', { from: '2026-12-08', to: '2026-12-08' }]]);
+  assert.equal(h.skipped.split, 2);
+});
+
+test('_snapshotHealRanges: exceptions file — no_bar keys are skipped; a basis/split-held date is kept out of the span', async () => {
+  collector._testHooks.snapshotKeys = async () => ({
+    '2026-12-03': ['NOB', 'BAS'], '2026-12-04': ['BAS'], '2026-12-07': ['NOB', 'BAS'], '2026-12-08': ['NOB'] });
+  collector._testHooks.snapshotExceptions = () => ({
+    'NOB|2026-12-07': { reason: 'no_bar' }, 'NOB|2026-12-08': { reason: 'no_bar' },
+    'BAS|2026-12-04': { reason: 'basis_held', rule: 'range_miss' } });
+  const h = await collector._snapshotHealRanges();
+  assert.deepEqual([...h.ranges], [
+    ['NOB', { from: '2026-12-03', to: '2026-12-03' }],
+    ['BAS', { from: '2026-12-07', to: '2026-12-07' }],            // 12-03 waits: a 12-03..12-07 span would refetch the held 12-04
+  ]);
+  assert.deepEqual(h.skipped, { split: 0, no_bar: 2, held: 1, behind_hold: 1 });
+});
+
+test('equity collect: a covered ticker whose snapshot row is pre-split is NOT re-requested', async () => {
+  collector._testHooks.snapshotKeys = async () => ({ '2026-12-08': ['AAA', 'SPL'] });
+  collector._testHooks.snapshotSplits = async () => ({ SPL: [{ ex_date: '2026-12-09', ratio: '8-for-1' }] });
+  await collector.runHistoricalPrices(7, ['AAA', 'SPL']);
+  const mb = calls().filter((a) => a[1] === 'multi-bars');
+  assert.equal(mb.length, 1);
+  assert.equal(flag(mb[0], '--symbols'), 'AAA', 'the pre-split key is not sent to the provider');
+  assert.match(msgs.filter((m) => m.includes('snapshot self-heal'))[0], /1 ticker\(s\) \/ 1 partial bar\(s\)/);
+});

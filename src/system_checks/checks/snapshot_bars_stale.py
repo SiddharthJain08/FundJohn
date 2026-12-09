@@ -14,11 +14,20 @@ close, and the latest session's are re-requested by the collector's snapshot
 self-heal (OPENCLAW_SNAPSHOT_BARS_HEAL_DAYS) at the next collect. Repair for
 older rows: scripts/refill_price_gap.js --source alpaca-snapshot --apply.
 
+Keys that legitimately KEEP their snapshot row are subtracted and reported as
+a separate count: the repair tool records them, with the reason, in
+output/snapshot_bar_exceptions.json (OPENCLAW_SNAPSHOT_EXCEPTIONS overrides) —
+`split_held` (a split ex-date lies after the row; waits for the supersede
+re-backfill), `basis_held` (the provider's bar is on another price basis),
+`no_bar` (the provider has no daily bar). Any OTHER stale snapshot row still
+FAILs. A missing or unreadable file excuses nothing.
+
 Bounded read: three columns of the trailing `_LOOKBACK_DAYS` window with a
 source filter, streamed (src/data/snapshot_bars.py) — never the whole file.
 """
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -29,6 +38,8 @@ from ..types import Status
 
 _MASTER_DIR = Path(os.environ.get('OPENCLAW_MASTER_DIR',
                                   '/root/openclaw/data/master'))
+_EXCEPTIONS = Path(os.environ.get('OPENCLAW_SNAPSHOT_EXCEPTIONS',
+                                  '/root/openclaw/output/snapshot_bar_exceptions.json'))
 _LOOKBACK_DAYS = 400
 _ET = ZoneInfo('America/New_York')
 
@@ -80,20 +91,49 @@ def latest_completed_session(now: datetime, calendar_path: Path) -> str:
     return (today - timedelta(days=15)).isoformat()
 
 
-def evaluate(by_date: dict, latest_completed: str):
+def load_exceptions(path: Path) -> tuple[dict, str]:
+    """-> ({'TICKER|DATE': reason}, note). Never raises: no file / unreadable
+    file = nothing excused (the note says why)."""
+    try:
+        keys = json.loads(Path(path).read_text()).get('keys') or {}
+        return {k: str((v or {}).get('reason') or 'unknown') for k, v in keys.items()}, ''
+    except FileNotFoundError:
+        return {}, ''
+    except Exception as e:  # noqa: BLE001
+        return {}, f' (exceptions file {path} unreadable: {type(e).__name__} — nothing excused)'
+
+
+def evaluate(by_date: dict, latest_completed: str, exceptions: dict | None = None,
+             note: str = ''):
+    exceptions = exceptions or {}
     total = sum(len(v) for v in by_date.values())
     if total == 0:
-        return Status.PASS, 'no alpaca-snapshot rows in the trailing window'
-    stale = {d: v for d, v in by_date.items() if d < latest_completed}
+        return Status.PASS, 'no alpaca-snapshot rows in the trailing window' + note
+    stale: dict = {}
+    excused: dict = {}
+    for d, tickers in by_date.items():
+        if d >= latest_completed:
+            continue
+        for t in tickers:
+            reason = exceptions.get(f'{t}|{d}')
+            if reason is None:
+                stale.setdefault(d, []).append(t)
+            else:
+                excused[reason] = excused.get(reason, 0) + 1
+    n_exc = sum(excused.values())
+    exc_txt = ''
+    if n_exc:
+        exc_txt = (f'; {n_exc} more keep their snapshot row by recorded exception ('
+                   + ', '.join(f'{k} {v}' for k, v in sorted(excused.items())) + ')')
     if stale:
         n = sum(len(v) for v in stale.values())
         return Status.FAIL, (
             f'{n} alpaca-snapshot row(s) on {len(stale)} date(s) before the latest '
             f'completed session {latest_completed}, oldest {min(stale)} — partial-day '
             f'bars never replaced by the final bar; repair: '
-            f'scripts/refill_price_gap.js --source alpaca-snapshot --apply')
-    return Status.PASS, (f'{total} alpaca-snapshot row(s), none older than the latest '
-                         f'completed session {latest_completed}')
+            f'scripts/refill_price_gap.js --source alpaca-snapshot --apply' + exc_txt + note)
+    return Status.PASS, (f'{total} alpaca-snapshot row(s), none unexcused before the latest '
+                         f'completed session {latest_completed}' + exc_txt + note)
 
 
 @check(name='snapshot_bars_stale', tags=['storage', 'pipeline'], requires=[])
@@ -109,4 +149,5 @@ def _snapshot_bars_stale():
     except Exception as e:  # noqa: BLE001
         return Status.SKIP, f'prices master unreadable: {type(e).__name__}: {str(e)[:80]}'
     latest = latest_completed_session(now, _MASTER_DIR / 'trading_calendar.parquet')
-    return evaluate(out['by_date'], latest)
+    exceptions, note = load_exceptions(_EXCEPTIONS)
+    return evaluate(out['by_date'], latest, exceptions, note)

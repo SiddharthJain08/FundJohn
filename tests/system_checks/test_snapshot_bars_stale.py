@@ -64,12 +64,41 @@ def test_check_runs_on_a_temp_master(tmp_path, monkeypatch):
     ]).to_parquet(tmp_path / 'prices.parquet', index=False)
     _cal(tmp_path)
     monkeypatch.setattr(chk, '_MASTER_DIR', tmp_path)
+    monkeypatch.setattr(chk, '_EXCEPTIONS', tmp_path / 'exceptions.json')
     monkeypatch.setattr(chk, '_now', lambda: datetime(2026, 12, 9, 18, 30, tzinfo=timezone.utc))
     st, d = chk._snapshot_bars_stale()
     assert st is Status.FAIL and 'oldest 2026-12-07' in d
+    # the same row, recorded as a legitimate exception by the repair -> PASS, counted apart
+    (tmp_path / 'exceptions.json').write_text(
+        '{"version": 1, "keys": {"AAA|2026-12-07": {"reason": "no_bar"}}}')
+    st, d = chk._snapshot_bars_stale()
+    assert st is Status.PASS and '1 more keep their snapshot row by recorded exception (no_bar 1)' in d
+    # an unreadable file excuses nothing
+    (tmp_path / 'exceptions.json').write_text('{broken')
+    st, d = chk._snapshot_bars_stale()
+    assert st is Status.FAIL and 'nothing excused' in d
 
 
 def test_check_skips_without_a_master(tmp_path, monkeypatch):
     monkeypatch.setattr(chk, '_MASTER_DIR', tmp_path)
     st, _ = chk._snapshot_bars_stale()
     assert st is Status.SKIP
+
+
+def test_exceptions_are_subtracted_and_counted_apart_but_other_stale_rows_still_fail():
+    by_date = {'2026-06-09': ['SNDK', 'AAA'], '2026-08-05': ['SUPN', 'NOB'], '2026-12-08': ['ZZZ']}
+    exc = {'SNDK|2026-06-09': 'split_held', 'SUPN|2026-08-05': 'basis_held', 'NOB|2026-08-05': 'no_bar',
+           'ZZZ|2026-12-08': 'no_bar', 'GONE|2026-07-01': 'no_bar'}
+    st, d = chk.evaluate(by_date, '2026-12-08', exc)
+    assert st is Status.FAIL
+    assert d.startswith('1 alpaca-snapshot row(s) on 1 date(s)') and 'oldest 2026-06-09' in d
+    assert '3 more keep their snapshot row by recorded exception (basis_held 1, no_bar 1, split_held 1)' in d
+    st, d = chk.evaluate({k: [t for t in v if t != 'AAA'] for k, v in by_date.items()}, '2026-12-08', exc)
+    assert st is Status.PASS and '3 more keep their snapshot row' in d
+    # an exception never excuses a different date of the same ticker
+    st, _ = chk.evaluate({'2026-06-10': ['SNDK']}, '2026-12-08', exc)
+    assert st is Status.FAIL
+
+
+def test_load_exceptions_missing_file_is_empty(tmp_path):
+    assert chk.load_exceptions(tmp_path / 'nope.json') == ({}, '')

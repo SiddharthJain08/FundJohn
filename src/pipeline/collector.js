@@ -2135,57 +2135,116 @@ function _snapshotHealFrom(todayIso, n) {
   return d;
 }
 
-// {date: [tickers]} of rows whose stored source is still the snapshot label,
-// dates inclusive. Bounded: src/data/snapshot_bars.py streams three columns of
-// the hive year part(s) for the window with a pushed-down filter (≈1 s, ≈240 MB
-// on the 2026 part) — never the whole prices file.
+// { byDate: {date: [tickers]}, splits: {ticker: [{ex_date, ratio}]} } — rows
+// whose stored source is still the snapshot label (dates inclusive) and the
+// split events of the window. Bounded: src/data/snapshot_bars.py streams the
+// hive year part(s) for the window with a pushed-down filter (≈1 s, ≈240 MB on
+// the 2026 part) — never the whole prices file.
 async function _readSnapshotKeys(fromDate, toDate) {
-  if (_testHooks.snapshotKeys) return _testHooks.snapshotKeys(fromDate, toDate);
+  if (_testHooks.snapshotKeys) {
+    return {
+      byDate: (await _testHooks.snapshotKeys(fromDate, toDate)) || {},
+      splits: _testHooks.snapshotSplits ? await _testHooks.snapshotSplits(fromDate, toDate) : {},
+    };
+  }
   const path = require('path');
   const { execFile } = require('child_process');
   const { promisify } = require('util');
   const { stdout } = await promisify(execFile)(
     process.env.PYTHON_BIN || 'python3',
-    [path.join(ROOT_DIR, 'src', 'data', 'snapshot_bars.py'), '--from', fromDate, '--to', toDate],
+    [path.join(ROOT_DIR, 'src', 'data', 'snapshot_bars.py'), '--from', fromDate, '--to', toDate, '--with-splits'],
     { cwd: ROOT_DIR, env: { ...process.env, PYTHONPATH: ROOT_DIR }, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 },
   );
-  return JSON.parse(stdout).by_date || {};
+  const j = JSON.parse(stdout);
+  return { byDate: j.by_date || {}, splits: j.splits || {} };
 }
 
-// → { ranges: Map<ticker, {from,to}>, rows, days, from, to }. Today's snapshot
-// rows are eligible only after the close (16:05 ET, the same threshold as
-// _eodFreshnessContext): before it the provider's daily bar for today is itself
-// partial. Never throws — a failed lookup heals nothing and says so.
+// Keys that legitimately keep their snapshot row — written by
+// `scripts/refill_price_gap.js --source alpaca-snapshot` (see there):
+// { 'TICKER|DATE': { reason: 'no_bar' | 'split_held' | 'basis_held', … } }.
+// A missing or unreadable file excuses nothing.
+function _snapshotExceptionsPath(env = process.env) {
+  const path = require('path');
+  return env.OPENCLAW_SNAPSHOT_EXCEPTIONS || path.join(ROOT_DIR, 'output', 'snapshot_bar_exceptions.json');
+}
+function _readSnapshotExceptions() {
+  if (_testHooks.snapshotExceptions) return _testHooks.snapshotExceptions() || {};
+  if (_testHooks.snapshotKeys) return {}; // a stubbed lookup never reads the real file
+  try {
+    const j = JSON.parse(require('fs').readFileSync(_snapshotExceptionsPath(), 'utf8'));
+    return (j && typeof j.keys === 'object' && j.keys) || {};
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.warn(`[collector] snapshot self-heal: exceptions file unreadable (${err.message}) — ignoring it`);
+    return {};
+  }
+}
+
+// → { ranges: Map<ticker, {from,to}>, rows, days, from, to, skipped }. Today's
+// snapshot rows are eligible only after the close (16:05 ET, the same threshold
+// as _eodFreshnessContext): before it the provider's daily bar for today is
+// itself partial. Never throws — a failed lookup heals nothing and says so.
+//
+// NOT healed (the row keeps its snapshot values):
+//   * split  — key_date < a split/stock-dividend ex_date <= today. Bars are
+//     stored split-adjusted as of the day they were fetched
+//     (docs/reference/sp7-adjustment-convention.md §4); a bar re-fetched after
+//     the ex-date is on the new basis while its stored neighbours are not.
+//     Left for the supersede re-backfill.
+//   * exceptions file — `no_bar` (the provider has none; do not ask every day),
+//     `split_held`, `basis_held`.
+// The fetch is one [from, to] span per ticker, so a held date must not lie
+// inside it: the span starts after the ticker's last split/basis-held date
+// (earlier eligible keys wait — counted under skipped.behind_hold).
 async function _snapshotHealRanges() {
   const days = snapshotHealDays();
-  const empty = { ranges: new Map(), rowsByTicker: new Map(), rows: 0, days, from: null, to: null };
+  const skipped = { split: 0, no_bar: 0, held: 0, behind_hold: 0 };
+  const empty = { ranges: new Map(), rowsByTicker: new Map(), rows: 0, days, from: null, to: null, skipped };
   if (days <= 0) return empty;
   const now = _testHooks.now ? _testHooks.now() : new Date();
   const { date: todayEt, hhmm } = _etParts(now);
   const from = _snapshotHealFrom(todayEt, days);
-  let byDate;
+  let byDate; let splits;
   try {
-    byDate = await _readSnapshotKeys(from, todayEt);
+    ({ byDate, splits } = await _readSnapshotKeys(from, todayEt));
   } catch (err) {
     console.warn(`[collector] snapshot self-heal: lookup failed (${err.message}) — nothing healed this run`);
     return empty;
   }
+  const exceptions = _readSnapshotExceptions();
   const includeToday = hhmm >= '16:05';
-  const ranges = new Map();
-  const rowsByTicker = new Map();
-  let rows = 0;
+  const eligible = new Map(); // ticker → [dates]
+  const blocked = new Map();  // ticker → last date that must stay out of the span
+  const block = (t, d) => { if (!blocked.has(t) || d > blocked.get(t)) blocked.set(t, d); };
   for (const date of Object.keys(byDate || {}).sort()) {
     if (date < from || date > todayEt) continue;
     if (date === todayEt && !includeToday) continue;
     for (const ticker of byDate[date] || []) {
-      rows++;
-      rowsByTicker.set(ticker, (rowsByTicker.get(ticker) || 0) + 1);
-      const r = ranges.get(ticker);
-      if (!r) ranges.set(ticker, { from: date, to: date });
-      else { if (date < r.from) r.from = date; if (date > r.to) r.to = date; }
+      const evs = (splits && (splits[ticker] || splits[String(ticker).replace('.', '-')])) || [];
+      if (evs.some((e) => date < e.ex_date && e.ex_date <= todayEt)) { skipped.split++; block(ticker, date); continue; }
+      const exc = exceptions[`${ticker}|${date}`];
+      if (exc && exc.reason === 'no_bar') { skipped.no_bar++; continue; }
+      if (exc) { skipped.held++; block(ticker, date); continue; }
+      if (!eligible.has(ticker)) eligible.set(ticker, []);
+      eligible.get(ticker).push(date);
     }
   }
-  return { ranges, rowsByTicker, rows, days, from, to: todayEt };
+  const ranges = new Map();
+  const rowsByTicker = new Map();
+  let rows = 0;
+  for (const [ticker, dates] of eligible) {
+    const after = blocked.has(ticker) ? dates.filter((d) => d > blocked.get(ticker)) : dates;
+    skipped.behind_hold += dates.length - after.length;
+    if (!after.length) continue;
+    rows += after.length;
+    rowsByTicker.set(ticker, after.length);
+    ranges.set(ticker, { from: after[0], to: after[after.length - 1] });
+  }
+  const nSkipped = skipped.split + skipped.no_bar + skipped.held + skipped.behind_hold;
+  if (nSkipped > 0) {
+    console.log(`[collector] snapshot self-heal: ${nSkipped} snapshot row(s) in ${from}→${todayEt} NOT re-requested — ` +
+      `split ex-date after the row ${skipped.split}, exceptions file no_bar ${skipped.no_bar} / held ${skipped.held}, behind a held date ${skipped.behind_hold}`);
+  }
+  return { ranges, rowsByTicker, rows, days, from, to: todayEt, skipped };
 }
 
 // Heal ranges restricted to one phase's tickers + its single notify line.
