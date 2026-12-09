@@ -3,6 +3,8 @@
 Books come from `montecarlo.selfproof` (uniform entries, `stored_trades` in
 the engine's trade form, so kernel_match == 1). Geometry/cost/hold are set
 through the module globals `stored_trades` / `run_config` read at call time.
+Prices come from `_path_bars` (bridge-consistent high/low, so a fill at the
+stop/target level is the true continuous crossing) — not selfproof's bars.
 """
 import numpy as np
 import pandas as pd
@@ -12,7 +14,7 @@ from backtest import risk_free
 from montecarlo import exit_search as es, nulls, selfproof as sp
 from montecarlo.kernel import BarStore, replay
 
-SUB = 16                     # intrabar steps: OHLC from a simulated path
+SUB = 16                     # intrabar samples per bar (+ bridge extremes between them)
 
 
 @pytest.fixture(autouse=True)
@@ -32,23 +34,69 @@ def geom(monkeypatch):
 
 
 def _path_bars(seed, mu, n_days=sp.N_DAYS, n_tickers=sp.N_TICKERS, drift=None, sig=0.015,
-               sig_f=0.008):
-    """OHLC from an intrabar random walk (open/high/low/close of SUB steps), so
-    a stop or target filled at its level is a fair exit — selfproof's bars put
-    only a 0.4 % wick around open/close, which makes tight stops a structural
-    (non-luck) edge. drift: optional (n_tickers, n_days) extra log drift."""
+               sig_f=0.008, bridge=True):
+    """OHLC of a continuous-time log-price path observed at SUB intrabar samples.
+
+    The replay kernel (like the engine) fills a stop or target exactly AT its
+    level whenever the bar's low/high reaches it. That is only a fair fill if
+    the bar's high/low are the extremes of the CONTINUOUS path, so the level is
+    the true first-crossing price. With high/low = max/min of the samples alone
+    (bridge=False, the pre-2026-12-09 fixture) the triggering sample is already
+    ~0.25 % beyond the level, so every stop exit gets a free gain and every
+    target exit a matching loss — tight stops look skilful on pure noise.
+
+    bridge=True (default) extends high/low to the Brownian-bridge extremes
+    between consecutive samples a, b (log space, per-step variance v):
+        max = (a + b + sqrt((b − a)² − 2·v·ln U)) / 2,   U ~ U(0, 1]
+        min = (a + b − sqrt((b − a)² − 2·v·ln U')) / 2
+    (exact conditional law of a Brownian bridge's extreme; drift-free given the
+    endpoints). The samples themselves (open/close and the sampled path) are
+    identical for either setting. The overnight step into the open stays a gap
+    (filled at the open by `gap_fill="open"`). drift: optional
+    (n_tickers, n_days) extra log drift per day."""
     rng = np.random.default_rng(seed)
+    rb = np.random.default_rng([seed, 777])          # bridge draws: own stream
     f = rng.normal(0.0, sig_f / np.sqrt(SUB), (n_days, SUB))
+    v = (sig ** 2 + sig_f ** 2) / SUB
     out = {}
     for i in range(n_tickers):
         d = mu + (drift[i] if drift is not None else 0.0)
         steps = (np.asarray(d) / SUB + np.zeros(n_days))[:, None] + f \
             + rng.normal(0.0, sig / np.sqrt(SUB), (n_days, SUB))
-        p = (50.0 * np.exp(np.cumsum(steps.ravel()))).reshape(n_days, SUB)
-        out[sp.TICKERS[i]] = pd.DataFrame({"open": p[:, 0], "high": p.max(1),
-                                           "low": p.min(1), "close": p[:, -1]},
+        lp = (np.log(50.0) + np.cumsum(steps.ravel())).reshape(n_days, SUB)
+        hi, lo = lp.max(1), lp.min(1)
+        if bridge:
+            a, b = lp[:, :-1], lp[:, 1:]
+            d2 = (b - a) ** 2
+            u_hi = 1.0 - rb.random(a.shape)                  # (0, 1]
+            u_lo = 1.0 - rb.random(a.shape)
+            hi = np.maximum(hi, ((a + b + np.sqrt(d2 - 2 * v * np.log(u_hi))) / 2).max(1))
+            lo = np.minimum(lo, ((a + b - np.sqrt(d2 - 2 * v * np.log(u_lo))) / 2).min(1))
+        out[sp.TICKERS[i]] = pd.DataFrame({"open": np.exp(lp[:, 0]), "high": np.exp(hi),
+                                           "low": np.exp(lo), "close": np.exp(lp[:, -1])},
                                           index=sp.DATES[:n_days])
     return out
+
+
+def _stop_continuation(bars, store, stop_frac=0.0075, target_frac=0.05, n=4000, seed=0):
+    """Close-of-exit-bar move relative to the stop level, over level-filled
+    long stop exits (bars that opened through the level — gap fills at the
+    open — excluded): close/level − 1 per exit. Measured against the level,
+    not `exit_price`, which carries the exit cost."""
+    reg, cfg = sp.regimes(), sp.run_config()
+    specs = sp.uniform_specs(np.random.default_rng(seed), reg, n)
+    out = replay(store, [s[0] for s in specs], [s[1] for s in specs], [1] * n,
+                 [stop_frac] * n, [target_frac] * n, [sp.HOLD] * n, run_config=cfg)
+    cont = []
+    for o in out:
+        if o["exit_reason"] != "stop":
+            continue
+        row = bars[o["ticker"]].loc[pd.Timestamp(o["exit_date"])]
+        level = o["entry_price"] * (1 - stop_frac)
+        if row["open"] <= level:
+            continue                                         # gapped through: open fill
+        cont.append(row["close"] / level - 1.0)
+    return np.asarray(cont)
 
 
 # Log drift whose ARITHMETIC daily mean equals the constant rf:
@@ -65,6 +113,33 @@ def _noise_book(seed, n=400):
     reg, cfg = sp.regimes(), sp.run_config()
     specs = sp.uniform_specs(np.random.default_rng(seed), reg, n)
     return sp.stored_trades(store, specs, cfg, reg), store, cfg
+
+
+# ── fixture fairness: a level fill is the true crossing ─────────────────────
+def test_fixture_level_fill_is_fair():
+    """On a driftless-in-excess market a stop filled AT its level must carry no
+    information about the rest of the bar: over many level-filled stop exits
+    at a tight (0.75 %) level, the mean move from the fill to that bar's close
+    is within 4 standard errors of 0. The sampled-only bars (bridge=False)
+    fail this by ~−0.25 % per exit (many SE) — the bias that made tight stops
+    look good on the noise book; asserted here so the test keeps its teeth."""
+    res = {}
+    for bridge in (True, False):
+        bars = _path_bars(4242, mu=NOISE_MU, bridge=bridge)
+        c = _stop_continuation(bars, BarStore(bars))
+        res[bridge] = (c.mean(), c.std(ddof=1) / np.sqrt(len(c)), len(c))
+        print(f"\nbridge={bridge}: mean={res[bridge][0]:+.5f} se={res[bridge][1]:.5f} "
+              f"n={res[bridge][2]}")
+    m, se, n = res[True]
+    assert n >= 1000 and abs(m) <= 4 * se
+    mb, seb, _ = res[False]
+    assert mb < -0.001 and mb < -6 * seb
+    # the bridge only widens high/low; the sampled path is unchanged
+    a, b = _path_bars(5, mu=NOISE_MU, n_days=50, n_tickers=2), \
+        _path_bars(5, mu=NOISE_MU, n_days=50, n_tickers=2, bridge=False)
+    for t in a:
+        assert np.array_equal(a[t][["open", "close"]].to_numpy(), b[t][["open", "close"]].to_numpy())
+        assert (a[t]["high"] >= b[t]["high"]).all() and (a[t]["low"] <= b[t]["low"]).all()
 
 
 # ── (a) baseline column = the row's kernel series ──────────────────────────
@@ -120,12 +195,13 @@ def test_noise_book_keeps_baseline(geom, monkeypatch):
           f"{np.percentile(pbos, [25, 75]).round(3).tolist()} decisions {set(decisions)}")
     assert decisions.count("candidate") == 0
     # the gates form an α≈0.05 test: one gated (edge, never applied) false
-    # positive in 20 seeds is the expected rate. On the 6×6 grid seed 7 was
-    # that one (stop 0.5 = edge, p_reality 0.031). On the 7×7 grid (0.25×
-    # added 2026-12-08) seed 7 sits at (0.5, 2.0) — now INTERIOR — with
-    # p_reality 0.046 ⇒ `candidate`, and seed 12 is a second false positive
-    # at (0.25, 0.5) ⇒ `candidate_at_edge`. This assertion is left as is;
-    # the outcome is an open operator ruling, not something to tune away.
+    # positive in 20 seeds is the expected rate. History: on the sampled-only
+    # bars (high/low = max/min of the 16 samples, pre-2026-12-09) every level
+    # fill was ~0.25 % favourable to stops, so tight stops won on noise —
+    # median PBO 0.14, seed 7 `candidate` at (0.5, 2.0), seed 12
+    # `candidate_at_edge` at (0.25, 0.5) on the 7×7 grid. That was a fixture
+    # defect, not a gate one (see test_fixture_level_fill_is_fair); on the
+    # bridge-consistent bars all 20 seeds keep baseline, median PBO ≈ 0.63.
     assert set(decisions) <= {"keep_baseline", "candidate_at_edge"}
     assert decisions.count("candidate_at_edge") <= 1
     assert 0.30 <= float(np.median(pbos)) <= 0.70
@@ -161,9 +237,10 @@ def _planted(seed, n_tickers=8, n_days=400, gap=8, up=0.016, dip=None):
 def test_planted_give_back_selects_interior_target(monkeypatch):
     """−1 % dip, then +3.2 % run-up and give-back: a ~1 % target is best, so
     the 0.5 % baseline target is too tight and the optimum (target ×2; on
-    the 7×7 grid the plateau picks stop ×1.5) is an interior grid point. The
-    effect moves the whole target axis — the reality check (not a deflated
-    Sharpe over the trial dispersion) must still pass it."""
+    the bridge-consistent 7×7 grid the plateau picks stop ×1.5) is an
+    interior grid point. The effect moves the whole target axis — the reality
+    check (not a deflated Sharpe over the trial dispersion) must still pass
+    it."""
     monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
     monkeypatch.setattr(sp, "TARGET_FRAC", 0.005)
     monkeypatch.setattr(sp, "HOLD", 7)
@@ -184,7 +261,8 @@ def test_planted_give_back_selects_interior_target(monkeypatch):
 def test_planted_edge_optimum_is_candidate_at_edge(monkeypatch):
     """Baseline target 5 % is never reached: the best target is the grid's
     tightest (min TARGET_SCALES, x0.25 since 2026-12-08; was x0.5) — an
-    unbracketed edge optimum, never auto-applied."""
+    unbracketed edge optimum, never auto-applied (bridge bars: picks stop
+    x0.5 / target x0.25)."""
     monkeypatch.setattr(sp, "STOP_FRAC", 0.04)
     monkeypatch.setattr(sp, "TARGET_FRAC", 0.05)
     monkeypatch.setattr(sp, "HOLD", 5)
