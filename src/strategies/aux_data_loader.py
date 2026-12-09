@@ -17,6 +17,15 @@ Shape it produces (matches strategy expectations):
         },
     }
 
+Event timing (2026-12-09): insider filings, financial statements and news
+sentiment dated D are served from the first bar strictly AFTER D (a bar-D
+signal is computed ~15:00 ET and filled at D's close; these items carry no
+release time and are typically published later than that). One kill switch,
+OPENCLAW_EVENT_SAMEDAY_VISIBLE=1, restores the old same-day visibility for
+all three (reproduces pre-2026-12-09 backtests). The live engine applies the
+same rule (strategies.event_visibility; execution/engine.py load_aux_data,
+execution/sentiment_aux.py). Macro already uses a strict release-lag cut.
+
 Usage from auto_backtest.py:
 
     from strategies.aux_data_loader import load_aux_data
@@ -34,6 +43,11 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
+
+try:
+    from strategies.event_visibility import sameday_visible as _event_sameday_visible
+except ImportError:  # imported as src.strategies.aux_data_loader
+    from src.strategies.event_visibility import sameday_visible as _event_sameday_visible
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 AGG_PATH = ROOT / 'data' / 'master' / 'options_aggregates_enriched.parquet'
@@ -284,9 +298,21 @@ def _build_insider_index() -> None:
         _INSIDER_BY_DATE = {}
 
 
+def _insider_hi(date_str: str) -> int:
+    """Exclusive upper index into _INSIDER_DATE_INDEX for bar `date_str`.
+    Strict (default): filings dated < bar (bisect_left) — a filing dated D is
+    first served on the bar after D. OPENCLAW_EVENT_SAMEDAY_VISIBLE=1: <= bar.
+    NB the callers are lru_cached per date, so the flag is effectively read
+    once per process (tests must cache_clear())."""
+    if _event_sameday_visible():
+        return bisect.bisect_right(_INSIDER_DATE_INDEX, date_str)
+    return bisect.bisect_left(_INSIDER_DATE_INDEX, date_str)
+
+
 @lru_cache(maxsize=None)
 def _insider_slice(date_str: str) -> dict:
-    """Return insider_txns for the INSIDER_SLICE_DAYS window ending on date_str.
+    """Return insider_txns for the INSIDER_SLICE_DAYS window ending on date_str
+    (exclusive of date_str itself unless OPENCLAW_EVENT_SAMEDAY_VISIBLE=1).
 
     Uses a binary-searchable date index so the entire 3700-bar backtest
     window can be served in <1s total (vs ~40s with per-bar pandas filtering).
@@ -303,7 +329,7 @@ def _insider_slice(date_str: str) -> dict:
     ts = pd.to_datetime(date_str)
     cutoff_str = str((ts - pd.Timedelta(days=INSIDER_SLICE_DAYS)).date())
     lo = bisect.bisect_left(_INSIDER_DATE_INDEX, cutoff_str)
-    hi = bisect.bisect_right(_INSIDER_DATE_INDEX, date_str)
+    hi = _insider_hi(date_str)
     if lo >= hi:
         return {}
     merged: dict = defaultdict(list)
@@ -333,7 +359,7 @@ def _insider_long_slice(date_str: str) -> dict:
     ts = pd.to_datetime(date_str)
     cutoff_str = str((ts - pd.Timedelta(days=INSIDER_LONG_DAYS)).date())
     lo = bisect.bisect_left(_INSIDER_DATE_INDEX, cutoff_str)
-    hi = bisect.bisect_right(_INSIDER_DATE_INDEX, date_str)
+    hi = _insider_hi(date_str)
     if lo >= hi:
         return {}
     merged: dict = defaultdict(list)
@@ -653,24 +679,14 @@ def _financials_pit_enabled() -> bool:
     return os.environ.get('OPENCLAW_FINANCIALS_PIT', '0') == '1'
 
 
-def _financials_with_availability() -> pd.DataFrame:
-    """``_load_financials()`` plus an ``available_at`` datetime64 column.
-
-    Module-cached: ``_financials_slice`` is uncached and called once per
-    backtest bar, so an un-memoised merge_asof here would cost the fleet a
-    merge per bar per strategy over a ~53 h serial epoch.
-    """
-    global _FIN_AVAIL_DF
-    if _FIN_AVAIL_DF is not None:
-        return _FIN_AVAIL_DF
-    fin = _load_financials()
-    if fin.empty:
-        _FIN_AVAIL_DF = fin
-        return _FIN_AVAIL_DF
+def attach_available_at(fin: pd.DataFrame, earn: pd.DataFrame) -> pd.DataFrame:
+    """`fin` plus an ``available_at`` datetime64 column (spec 2026-09-12 §A1):
+    the first earnings report date STRICTLY AFTER the period end within
+    FINANCIALS_PIT_MAX_LAG_DAYS, else period end + FINANCIALS_PIT_FALLBACK_DAYS.
+    Pure — shared by the backtest slice and the live engine (one rule)."""
     df = fin.copy()
     df['date'] = pd.to_datetime(df['date'])
-    earn = _load_earnings()
-    if earn.empty or 'date' not in earn.columns:
+    if earn is None or earn.empty or 'date' not in earn.columns:
         df['available_at'] = df['date'] + pd.Timedelta(days=FINANCIALS_PIT_FALLBACK_DAYS)
     else:
         # dropna: a null period-end (collector can write one — collector.js
@@ -702,15 +718,43 @@ def _financials_with_availability() -> pd.DataFrame:
         df['available_at'] = df['_pit_report_date'].fillna(
             df['date'] + pd.Timedelta(days=FINANCIALS_PIT_FALLBACK_DAYS))
         df = df.drop(columns=['_pit_report_date'])
-    _FIN_AVAIL_DF = df.sort_values('date', kind='mergesort')
+    return df.sort_values('date', kind='mergesort')
+
+
+def financials_visible(df: pd.DataFrame, ts, *, pit: bool) -> pd.DataFrame:
+    """Rows of `df` a bar dated `ts` may see. pit=True cuts on `available_at`
+    (the report date), else on the period-end `date`. Strict by default: a
+    statement reported on D is first visible on the bar AFTER D (the report
+    usually lands after the 15:00 ET compute / after the close);
+    OPENCLAW_EVENT_SAMEDAY_VISIBLE=1 restores `<=`."""
+    col = df['available_at'] if pit else pd.to_datetime(df['date'])
+    ts = pd.Timestamp(ts)
+    return df[col <= ts] if _event_sameday_visible() else df[col < ts]
+
+
+def _financials_with_availability() -> pd.DataFrame:
+    """``_load_financials()`` plus an ``available_at`` datetime64 column.
+
+    Module-cached: ``_financials_slice`` is uncached and called once per
+    backtest bar, so an un-memoised merge_asof here would cost the fleet a
+    merge per bar per strategy over a ~53 h serial epoch.
+    """
+    global _FIN_AVAIL_DF
+    if _FIN_AVAIL_DF is not None:
+        return _FIN_AVAIL_DF
+    fin = _load_financials()
+    if fin.empty:
+        _FIN_AVAIL_DF = fin
+        return _FIN_AVAIL_DF
+    _FIN_AVAIL_DF = attach_available_at(fin, _load_earnings())
     log.info('aux_data_loader: financials availability built rows=%d (pit lag<=%dd, fallback %dd)',
              len(_FIN_AVAIL_DF), FINANCIALS_PIT_MAX_LAG_DAYS, FINANCIALS_PIT_FALLBACK_DAYS)
     return _FIN_AVAIL_DF
 
 
 def _financials_slice(date_str: str) -> dict:
-    """Point-in-time financials: latest reported row per ticker with
-    period date <= as-of date, shaped {ticker: {field: value, ...camelCase
+    """Point-in-time financials: latest reported row per ticker visible
+    strictly before the as-of bar (financials_visible), shaped {ticker: {field: value, ...camelCase
     aliases}} exactly like engine.py's live aux['financials'].
 
     Coverage note: financials.parquet holds a rolling ~4-6 quarters
@@ -727,7 +771,9 @@ def _financials_slice(date_str: str) -> dict:
     # PIT (spec §A1): a row is visible once it was FILED. Legacy: visible at
     # its period end. The prior-year / prior-quarter transforms below stay on
     # `date` either way — "≥3 quarters older" is a statement about periods.
-    asof = df[df['available_at'] <= ts] if _pit else df[df['date'] <= ts]
+    # Either way strict since 2026-12-09 (visible on the bar AFTER the cut date;
+    # OPENCLAW_EVENT_SAMEDAY_VISIBLE=1 = old `<=`) — see financials_visible.
+    asof = financials_visible(df, ts, pit=_pit)
     if asof.empty:
         return {}
     latest = asof.groupby('ticker').last()
@@ -786,7 +832,11 @@ def _sentiment_day_slice(date_str):
     if panel.empty:
         return {}
     ts = pd.to_datetime(date_str)
-    day = panel[panel['date'] <= ts]          # point-in-time: never future
+    # Point-in-time. sentiment.parquet buckets articles by UTC publish day
+    # (scripts/backfill_news_sentiment.py), so the row dated D holds news up to
+    # 19:00/20:00 ET on D — after the 15:00 ET compute AND the close. Strict:
+    # bar D reads rows dated < D (OPENCLAW_EVENT_SAMEDAY_VISIBLE=1 = old `<=`).
+    day = panel[panel['date'] <= ts] if _event_sameday_visible() else panel[panel['date'] < ts]
     if day.empty:
         return {}
     latest = day.sort_values('date').drop_duplicates('ticker', keep='last')
@@ -885,7 +935,7 @@ def load_aux_data(
                                 # (VIX / VIX3M / VIX9D / VVIX from macro.parquet)
         'financials':           {ticker: {field: value, +camelCase aliases}},
                                 # point-in-time latest report per ticker
-                                # (period date <= as-of); mirrors engine.py's
+                                # (cut date strictly < as-of); mirrors engine.py's
                                 # live aux['financials'] incl. aliases
         'insider_txns':         {ticker: [{transactionDate, transactionType,
                                            reportingName, value, shares}]},
@@ -903,8 +953,9 @@ def load_aux_data(
                                 # time; mirrors engine.py live aux['prices_30m'].
         'recent_stop_outs': {ticker: pd.Timestamp},  # when strategy_id given
     }
-    insider_txns is filtered to a INSIDER_SLICE_DAYS-day rolling window ending on
-    `date` so per-bar calls in backtest simulation don't carry the full history.
+    insider_txns is filtered to a INSIDER_SLICE_DAYS-day rolling window ending
+    the day BEFORE `date` (filings dated `date` itself are served from the next
+    bar; OPENCLAW_EVENT_SAMEDAY_VISIBLE=1 = old inclusive window) so per-bar calls in backtest simulation don't carry the full history.
     insider_history_long uses a INSIDER_LONG_DAYS-day (15-month) window for S15's
     opportunistic-vs-routine classifier; it is purely additive and does not alter
     insider_txns. Both match the effective content engine.py serves in live trading

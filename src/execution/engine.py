@@ -1105,6 +1105,34 @@ def _sentiment_slice(universe: list, as_of=None) -> dict:
         return {}
 
 
+def _event_lag_rows(df, as_of_ts, date_col: str = 'date'):
+    """Rows dated strictly before `as_of_ts` (unparseable dates dropped, as
+    the backtest index does). No-op under OPENCLAW_EVENT_SAMEDAY_VISIBLE=1 or
+    on a frame without the column. See strategies/event_visibility.py."""
+    from strategies.event_visibility import sameday_visible
+    if sameday_visible() or df is None or date_col not in df.columns or df.empty:
+        return df
+    d = pd.to_datetime(df[date_col], errors='coerce')
+    return df[(d < as_of_ts).to_numpy()]
+
+
+def _event_lag_financials(fin, as_of_ts):
+    """Live twin of aux_data_loader._financials_slice's visibility cut — the
+    SAME functions (attach_available_at + financials_visible), so backtest and
+    live cannot drift. No-op under OPENCLAW_EVENT_SAMEDAY_VISIBLE=1."""
+    from strategies.event_visibility import sameday_visible
+    if sameday_visible() or fin is None or fin.empty or 'date' not in fin.columns:
+        return fin
+    from strategies import aux_data_loader as _adl
+    if not _adl._financials_pit_enabled():
+        return _adl.financials_visible(fin, as_of_ts, pit=False)
+    # attach_available_at merges (index is rebuilt) — carry a row id so the
+    # ORIGINAL rows (own dtypes/columns) are returned, just fewer of them.
+    att = _adl.attach_available_at(fin.assign(_rid=range(len(fin))), _adl._load_earnings())
+    keep = sorted(_adl.financials_visible(att, as_of_ts, pit=True)['_rid'].tolist())
+    return fin.iloc[keep]
+
+
 def _options_served_from_panel() -> bool:
     """True when the live options aux comes from the surface master: the v2
     dict is load-bearing (OPENCLAW_OPTIONS_SURFACE=1) AND its source is the
@@ -1202,6 +1230,13 @@ def load_aux_data(universe: list, as_of=None, needed_kinds: set | None = None) -
                    else pd.DataFrame(columns=['ticker', 'date']))
             fin = _inject_intraday_rows(fin, 'financials', universe,
                                         dedup_keys=['ticker', 'date'])
+            # Event timing (2026-12-09) — SAME rule as the backtest twin
+            # (aux_data_loader.financials_visible): a statement is visible on
+            # the first bar strictly AFTER its cut date (report date under
+            # OPENCLAW_FINANCIALS_PIT=1, else period end). Live used to serve
+            # every row on disk, incl. a tier-1 overlay row reported today.
+            # OPENCLAW_EVENT_SAMEDAY_VISIBLE=1 = old behaviour (no cut).
+            fin = _event_lag_financials(fin, _as_of_ts)
             # Use most recent row per ticker
             fin = fin.sort_values('date')
             fin_latest = fin.groupby('ticker').last().reset_index()
@@ -1272,6 +1307,10 @@ def load_aux_data(universe: list, as_of=None, needed_kinds: set | None = None) -
                 ins, 'insider', universe,
                 dedup_keys=['ticker', 'date', 'insider_name',
                             'transaction_type', 'shares'])
+            # Event timing (2026-12-09): a filing dated D is served from the
+            # first bar strictly AFTER D, exactly like the backtest loader
+            # (aux_data_loader._insider_hi, bisect_left).
+            ins = _event_lag_rows(ins, _as_of_ts)
             ins_dict = {}
             for ticker, grp in ins.groupby('ticker'):
                 if ticker not in universe:

@@ -92,11 +92,18 @@ class ReversalMomentumTransitionEarnings(BaseStrategy):
                 )
                 if tkr_col and date_col:
                     try:
-                        earnings[date_col] = pd.to_datetime(earnings[date_col], errors='coerce')
-                        last_date = pd.to_datetime(closes.index[-1])
+                        # Point-in-time guard (2026-12-09): only announcements
+                        # dated STRICTLY BEFORE this bar — a report dated on
+                        # the bar is usually released after the 15:00 ET
+                        # compute / after the close. (No loader supplies
+                        # aux_data['earnings'] today; this keeps the branch
+                        # safe if it is ever wired.) No in-place mutation of
+                        # the caller's frame.
+                        ea_dates  = pd.to_datetime(earnings[date_col], errors='coerce')
+                        last_date = pd.to_datetime(closes.index[-1]).normalize()
                         cutoff    = last_date - pd.Timedelta(days=ea_win)
                         recent_ea = earnings[
-                            (earnings[date_col] >= cutoff) & (earnings[date_col] <= last_date)
+                            (ea_dates >= cutoff) & (ea_dates < last_date)
                         ][tkr_col].unique()
                         for t in recent_ea:
                             if t in ea_flag.index:

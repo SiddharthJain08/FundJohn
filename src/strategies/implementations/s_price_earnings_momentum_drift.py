@@ -76,7 +76,7 @@ class PriceEarningsMomentumDrift(BaseStrategy):
 
         if earnings is not None and not earnings.empty:
             try:
-                sue_series = self._compute_sue(earnings, tickers)
+                sue_series = self._compute_sue(earnings, tickers, asof=close.index[-1])
             except Exception:
                 sue_series = pd.Series(dtype=float)
 
@@ -156,12 +156,20 @@ class PriceEarningsMomentumDrift(BaseStrategy):
         return signals[:self.MAX_SIGNALS]
 
     # ── helpers ────────────────────────────────────────────────────────────
-    def _compute_sue(self, earnings: pd.DataFrame, tickers: list) -> pd.Series:
+    def _compute_sue(self, earnings: pd.DataFrame, tickers: list, asof=None) -> pd.Series:
         """
         Compute Standardised Unexpected Earnings (SUE) per ticker.
         Expects earnings with columns: ticker, eps_actual, eps_estimate, report_date.
         Uses the most-recent report per ticker; std over trailing 4 quarters.
         Returns pd.Series indexed by ticker.
+
+        Point-in-time guard (2026-12-09): only reports dated STRICTLY BEFORE
+        the bar `asof` are used (a report dated on the bar is usually released
+        after the 15:00 ET compute / after the close), ordered by report date
+        so "most recent" is the latest PAST report. Without `asof`, or without
+        a date column to prove point-in-time-ness, returns an empty Series
+        (the caller falls back to price-only momentum). No loader supplies
+        aux_data['earnings'] today — this keeps the branch safe if wired.
         """
         df = earnings.copy()
         # Normalise column names defensively
@@ -170,9 +178,16 @@ class PriceEarningsMomentumDrift(BaseStrategy):
         ticker_col  = next((c for c in df.columns if 'ticker' in c or 'symbol' in c), None)
         actual_col  = next((c for c in df.columns if 'actual' in c), None)
         est_col     = next((c for c in df.columns if 'estimate' in c or 'consensus' in c or 'expected' in c), None)
+        date_col    = next((c for c in ('report_date', 'earnings_date', 'date') if c in df.columns), None)
 
         if ticker_col is None or actual_col is None or est_col is None:
             return pd.Series(dtype=float)
+        if asof is None or date_col is None:
+            return pd.Series(dtype=float)
+
+        _dates = pd.to_datetime(df[date_col], errors='coerce')
+        df = df[(_dates < pd.Timestamp(asof).normalize()).to_numpy()]
+        df = df.assign(_d=_dates).sort_values('_d', kind='mergesort')
 
         df = df[[ticker_col, actual_col, est_col]].dropna()
         df.columns = ['ticker', 'actual', 'estimate']
