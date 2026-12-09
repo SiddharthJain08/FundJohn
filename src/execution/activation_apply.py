@@ -86,7 +86,12 @@ ENV_GATE = 'OPENCLAW_ACTIVATION_ASSIGNER'
 # unchanged; only the key tuple grew.
 SLIDER_KEYS = ('strategy_activation_min_trades', 'strategy_activation_excess_sharpe',
                # 2026-12-01: the crypto-class sliders are re-apply triggers too.
-               'strategy_activation_min_trades_crypto', 'strategy_activation_excess_sharpe_crypto')
+               'strategy_activation_min_trades_crypto', 'strategy_activation_excess_sharpe_crypto',
+               # 2026-12-09: not a slider, but the same trigger -- an operator
+               # hold added/edited/removed (activation_assigner.OPERATOR_HOLD_KEY)
+               # must be applied at the next daily cycle, not at the next run
+               # that happens to land.
+               'activation_operator_hold')
 MARKER_KEY = 'strategy_activation_last_applied'
 STEP = 'activation'
 

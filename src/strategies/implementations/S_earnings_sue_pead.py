@@ -9,11 +9,33 @@ Coverage: actual+estimated pairs start 2025-03 — bars before that degrade
 to [] naturally via the point-in-time filter.
 
 Entry (daily, event-driven, max 10/day):
-  - the ticker's report date falls in (previous equity bar, current bar]
-    — i.e. we act on the FIRST trading bar after the report (within the
-    spec's 3-day post-report window; firing only on the first bar prevents
-    the same event re-firing for 3 consecutive bars). Point-in-time: only
-    reports with report date <= asof are ever visible.
+  - an event dated D is acted on at the FIRST equity bar strictly after D,
+    entering at that bar's close: on bar `asof` the window is report date in
+    [previous equity bar, asof). earnings.parquet carries no release time and
+    most reports land after ~15:00 ET / after the close of D, while a bar-D
+    signal is computed ~15:00 ET and filled at D's close — so acting on bar D
+    (the pre-2026-12-09 window `(prev_bar, asof]`) traded on numbers that
+    were not public yet. Half-open on the bar calendar: every event date
+    falls in exactly one window (a Friday/weekend/holiday event fires on the
+    next session; nothing fires twice, nothing is skipped).
+  - Missing actual: if `eps_actual` is not on file when that first bar is
+    computed the event does NOT fire, then or later (the window never
+    revisits it). Same rule live and backtest. The backtest cannot know WHEN
+    an actual was stamped (`last_updated` is a revision date, overwritten),
+    so it assumes every actual on file today was on file by ~15:00 ET on
+    D+1; live fires only if it really was. Late-stamped actuals are therefore
+    a residual backtest>live optimism, never a late (stale) entry.
+  - SIZE OF THAT GAP (known, NOT fixed): earnings.parquet is refreshed only
+    by the 16:15 ET collect, so live at 15:00 ET on D+1 holds what D's
+    collect saw and lacks every actual stamped after it — up to 37 % of
+    events by `last_updated` (an upper bound: the stamp is a date, not a
+    time) — while the backtest fires on all of them. The fix is a pre-15:00
+    ET earnings refresh; it is not built. No `last_updated` filter is applied
+    here on purpose: backfilled history carries backfill-date stamps.
+  - Known, not fixed: the window is defined on the price panel's own bars, so
+    if the master lacks the previous session's bar, prev_bar falls back to D-2
+    and a D-2 event already acted on can fire again.
+  - Point-in-time: the trailing SUE distribution also uses report date < asof.
   - LONG when SUE > +10% AND in the top quintile of the trailing-63-bar
     point-in-time SUE distribution; SHORT when SUE < -10% AND in the
     bottom quintile (threshold-only when the trailing distribution is
@@ -44,7 +66,7 @@ _EARNINGS_CACHE: Optional[pd.DataFrame] = None
 def _load_earnings() -> pd.DataFrame:
     """earnings.parquet -> DataFrame[ticker, date, sue], module-cached.
 
-    Small file (~2k rows); column-pruned direct read is safe on the VPS.
+    Small file (~107k rows, < 1 MB); column-pruned direct read is safe on the VPS.
     Rows without BOTH eps_actual and eps_estimated (or with |estimate| too
     close to 0 for a stable ratio) are dropped. Empty frame on any failure.
     """
@@ -70,12 +92,12 @@ def _load_earnings() -> pd.DataFrame:
 
 
 class EarningsSuePead(BaseStrategy):
-    """LONG big positive true-SUE surprises, SHORT big negative, first bar post-report."""
+    """LONG big positive true-SUE surprises, SHORT big negative, first bar strictly after the report date."""
 
     id                = STRATEGY_ID
     name              = 'Earnings SUE PEAD'
     description       = ('True SUE = (eps_actual - eps_estimated)/|eps_estimated| from '
-                         'earnings.parquet; first bar after report: LONG SUE > +10% in the '
+                         'earnings.parquet; first bar strictly after the report date: LONG SUE > +10% in the '
                          'trailing top quintile, SHORT < -10% in the bottom quintile. Max 10/day.')
     tier              = 3
     signal_frequency  = 'daily'
@@ -135,13 +157,14 @@ class EarningsSuePead(BaseStrategy):
         asof = pd.Timestamp(eq.index[-1]).normalize()
         prev_bar = pd.Timestamp(eq.index[-2]).normalize()
 
-        # Point-in-time: reports with date <= asof only. Fire on the FIRST
-        # bar after the report: report date in (prev_bar, asof].
-        pit = events[events['date'] <= asof]
+        # Point-in-time: only reports dated STRICTLY BEFORE this bar (a report
+        # dated `asof` is usually released after this bar's 15:00 ET compute).
+        # Fire on the first bar after the report: date in [prev_bar, asof).
+        pit = events[events['date'] < asof]
         if pit.empty:
             print('[debug] signals=0', file=sys.stderr)
             return []
-        fresh = pit[pit['date'] > prev_bar]
+        fresh = pit[pit['date'] >= prev_bar]
         if fresh.empty:
             print('[debug] signals=0', file=sys.stderr)
             return []

@@ -46,6 +46,10 @@ def replay_kwargs(config: dict) -> tuple[dict, dict]:
     if 'financials_pit' in config:
         put('OPENCLAW_FINANCIALS_PIT', '1' if config['financials_pit'] else '0')
     put('OPENCLAW_MACRO_PIT', '1' if config.get('macro_pit') else '0')
+    # Event-timing provenance (2026-12-09): a run WITHOUT the key predates the
+    # one-bar lag, i.e. it was computed same-day visible -> set the kill switch.
+    put('OPENCLAW_EVENT_SAMEDAY_VISIBLE',
+        '1' if config.get('event_sameday_visible', True) else '0')
     if 'target_mode' in config:
         put('OPENCLAW_TARGET_MODE', config['target_mode'])
     if 'double_touch' in config:

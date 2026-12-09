@@ -1,6 +1,8 @@
 # tests/strategies/test_financials_pit.py
 """A1 (spec 2026-09-12 §1) — fundamentals become visible on their FILING date,
-not their period end. Synthetic frames only; never reads data/master."""
+not their period end. Synthetic frames only; never reads data/master.
+2026-12-09: "visible" is strict — the first bar AFTER the availability date
+(tests/strategies/test_event_sameday_lag.py pins the rule + kill switch)."""
 from __future__ import annotations
 
 import pandas as pd
@@ -35,10 +37,10 @@ def test_pit_hides_unfiled_quarter(monkeypatch, tmp_path):
     assert adl._financials_slice('2026-04-15') == {}
 
 
-def test_pit_reveals_on_the_report_date(monkeypatch, tmp_path):
+def test_pit_reveals_the_bar_after_the_report_date(monkeypatch, tmp_path):
     _install(monkeypatch, tmp_path, FIN, EARN)
     monkeypatch.setenv('OPENCLAW_FINANCIALS_PIT', '1')
-    out = adl._financials_slice('2026-05-05')
+    out = adl._financials_slice('2026-05-06')
     assert set(out) == {'AAA'}
     assert out['AAA']['returnOnEquity'] == 1.40
     assert 'available_at' not in out['AAA']
@@ -47,15 +49,15 @@ def test_pit_reveals_on_the_report_date(monkeypatch, tmp_path):
 def test_pit_fallback_sixty_days_when_no_earnings_row(monkeypatch, tmp_path):
     _install(monkeypatch, tmp_path, FIN, EARN)
     monkeypatch.setenv('OPENCLAW_FINANCIALS_PIT', '1')
-    assert 'BBB' not in adl._financials_slice('2026-05-29')   # 03-31 + 60 d = 05-30
-    assert 'BBB' in adl._financials_slice('2026-05-30')
+    assert 'BBB' not in adl._financials_slice('2026-05-30')   # 03-31 + 60 d = 05-30; visible the bar after
+    assert 'BBB' in adl._financials_slice('2026-05-31')
 
 
 def test_pit_ignores_a_report_beyond_the_120_day_window(monkeypatch, tmp_path):
     late = pd.DataFrame({'ticker': ['AAA'], 'date': ['2026-08-15']})   # 03-31 + 137 d
     _install(monkeypatch, tmp_path, FIN, late)
     monkeypatch.setenv('OPENCLAW_FINANCIALS_PIT', '1')
-    assert 'AAA' in adl._financials_slice('2026-05-30')   # falls back to +60 d, not 08-15
+    assert 'AAA' in adl._financials_slice('2026-05-31')   # falls back to +60 d, not 08-15
 
 
 def test_flag_unset_is_the_legacy_period_end_slice(monkeypatch, tmp_path):
@@ -157,7 +159,7 @@ def test_pit_survives_a_pre_existing_report_date_column(monkeypatch, tmp_path):
     # available_at must come from earnings.parquet (2026-05-05), never from
     # the pre-existing 'report_date' column (2026-04-01) already on financials.
     assert adl._financials_slice('2026-04-15') == {}
-    out = adl._financials_slice('2026-05-05')
+    out = adl._financials_slice('2026-05-06')
     assert 'AAA' in out
     assert out['AAA']['returnOnEquity'] == 1.40
 
@@ -166,13 +168,13 @@ def test_pit_uses_a_report_exactly_120_days_out(monkeypatch, tmp_path):
     earn = pd.DataFrame({'ticker': ['AAA'], 'date': ['2026-07-29']})   # 03-31 + 120 d, inside tolerance
     _install(monkeypatch, tmp_path, FIN, earn)
     monkeypatch.setenv('OPENCLAW_FINANCIALS_PIT', '1')
-    assert 'AAA' not in adl._financials_slice('2026-07-28')
-    assert 'AAA' in adl._financials_slice('2026-07-29')
+    assert 'AAA' not in adl._financials_slice('2026-07-29')
+    assert 'AAA' in adl._financials_slice('2026-07-30')
 
 
 def test_pit_falls_back_at_121_days(monkeypatch, tmp_path):
     earn = pd.DataFrame({'ticker': ['AAA'], 'date': ['2026-07-30']})   # 03-31 + 121 d, beyond tolerance
     _install(monkeypatch, tmp_path, FIN, earn)
     monkeypatch.setenv('OPENCLAW_FINANCIALS_PIT', '1')
-    assert 'AAA' not in adl._financials_slice('2026-05-29')
-    assert 'AAA' in adl._financials_slice('2026-05-30')   # falls back to +60 d, not the 121 d report
+    assert 'AAA' not in adl._financials_slice('2026-05-30')
+    assert 'AAA' in adl._financials_slice('2026-05-31')   # falls back to +60 d, not the 121 d report
