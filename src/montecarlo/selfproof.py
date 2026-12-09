@@ -103,15 +103,26 @@ def log_returns(seed: int, market: dict = MARKET) -> np.ndarray:
     return market["mu_common"] + f[None, :] + e
 
 
-def bars_from(logret: np.ndarray, seed: int) -> dict:
+def bars_from(logret: np.ndarray, seed: int, market: dict = MARKET) -> dict:
+    """Daily OHLC whose high/low are the extremes of a Brownian bridge from the
+    open to the close (log space, intraday variance v = sig_factor² +
+    sig_idio²): max = (a + b + sqrt((b − a)² − 2·v·ln U)) / 2, min analogous.
+    The kernel fills stops/targets exactly AT the level, which is the true
+    crossing price only if high/low bracket the continuous path this way; an
+    independent wick around open/close (the pre-2026-12-09 construction) made
+    level fills systematically favourable to stops and unfavourable to
+    targets. The open's overnight gap is unchanged (a gap fill at the open)."""
     rng = np.random.default_rng(seed)
+    v = market["sig_factor"] ** 2 + market["sig_idio"] ** 2
     out = {}
     for i, t in enumerate(TICKERS):
         close = 50.0 * np.exp(np.cumsum(logret[i]))
         prev = np.concatenate([[close[0]], close[:-1]])
         open_ = prev * np.exp(rng.normal(0.0, 0.003, N_DAYS))
-        high = np.maximum(open_, close) * (1 + np.abs(rng.normal(0, 0.004, N_DAYS)))
-        low = np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.004, N_DAYS)))
+        a, b = np.log(open_), np.log(close)
+        d2 = (b - a) ** 2
+        high = np.exp((a + b + np.sqrt(d2 - 2 * v * np.log(1.0 - rng.random(N_DAYS)))) / 2)
+        low = np.exp((a + b - np.sqrt(d2 - 2 * v * np.log(1.0 - rng.random(N_DAYS)))) / 2)
         out[t] = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close},
                               index=DATES)
     return out
@@ -187,7 +198,7 @@ def make_strategy(kind: str, s: int, *, n_trades: int = N_TRADES, market: dict =
              else uniform_specs(rng, reg, n_trades))
     if kind == "planted":
         lr = plant(lr, specs, market["edge"])
-    store = BarStore(bars_from(lr, _seed(kind, s, "ohlc")))
+    store = BarStore(bars_from(lr, _seed(kind, s, "ohlc"), market))
     row = Row(regime=ROW_REGIME, trades=stored_trades(store, specs, cfg, reg))
     return row, store, reg, cfg, bench_series(lr)
 
