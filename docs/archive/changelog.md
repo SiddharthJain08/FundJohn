@@ -5,6 +5,31 @@ point-in-time: later entries supersede earlier ones (several early entries are
 explicitly corrected by the 2026-07-16 status-correction entry). For current
 architecture see /README.md and /ARCHITECTURE.md.
 
+## 2026-12-09 — Event-timing look-ahead: one-bar lag for dated events, PEAD entry on D+1, operator hold
+
+- Defect: a bar-D signal fills at D's close (`same_close`; live computes 15:00 ET), but
+  earnings / insider filings / statements / news dated D were visible on bar D although they
+  are mostly published later. Findings + evidence:
+  `docs/superpowers/specs/2026-12-09-event-timing-lookahead.md`.
+- `src/strategies/event_visibility.py` (shared rule + kill switch
+  `OPENCLAW_EVENT_SAMEDAY_VISIBLE=1`, unset = strict). Backtest loader
+  (`aux_data_loader`: insider `bisect_left`, `financials_visible`, sentiment `date < ts`) and the
+  LIVE reader (`engine.load_aux_data` `_event_lag_rows` / `_event_lag_financials`,
+  `sentiment_aux.build_sentiment_aux`) apply the same cut. Backtest `config_json` stamps
+  `event_sameday_visible` (a run without the key predates the fix).
+- `S_earnings_sue_pead`: window `(prev_bar, asof]` → `[prev_bar, asof)` (first bar strictly
+  after the report date, exactly once; missing actual on that bar ⇒ never fires).
+- Dead `aux_data['earnings']` branches (`S_reversal_momentum_transition_earnings`,
+  `s_price_earnings_momentum_drift._compute_sue`) point-in-time guarded; key still not wired.
+- `activation_assigner`: `pipeline_config.activation_operator_hold` (JSON list of
+  `{strategy_id, reason, until_run_after}`) forces all cells ineligible (rule `operator_hold`)
+  until a primary run newer than `until_run_after` exists; fail-open, sleeves exempt.
+- STALE backtests (re-run before trusting): PEAD, the three insider strategies,
+  `S_news_sentiment_long_short`, every `aux['financials']` consumer (list in the findings note).
+- Not changed: macro (already strict), `asof_align(same_day='after_close')`,
+  `S_ast_earnings_announcements_combined_with_stock_repurchases` (realised report date used
+  as the schedule — no point-in-time calendar history exists; see the note).
+
 ## 2026-12-09 — Monte Carlo Stage 3 (signal-parameter search) + exit grid 7×7
 
 - Stage 3 merged (spec §17/§18): `strategy_tuned_params` (mig 175/176) read by
