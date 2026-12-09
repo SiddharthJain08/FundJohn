@@ -28,6 +28,11 @@ const https = require('https');
 const store = require('./store');
 const { runAlpaca } = require('../channels/api/alpaca_cli');
 
+// Source label of intraday partial bars. Literal (not store.SNAPSHOT_SOURCE)
+// because several tests load this module against a stubbed store; equality
+// with store.SNAPSHOT_SOURCE is pinned in tests/test_collector_snapshot_heal.test.js.
+const SNAPSHOT_SOURCE = 'alpaca-snapshot';
+
 const POLYGON_KEY = process.env.POLYGON_API_KEY;
 const FMP_KEY     = process.env.FMP_API_KEY;
 // AlphaVantage was removed 2026-04-28 — its capabilities are covered by
@@ -834,16 +839,20 @@ async function runHistoricalPrices(daysBack = 3650, tickers = null) {
   // per day). OPENCLAW_PRICES_MULTI_BARS=0 restores the per-ticker loop below
   // verbatim. Both paths share gap detection, per-ticker logRun/coverage
   // semantics and the 1000-ticker mid-flush.
+  // Snapshot self-heal: tickers still holding a partial intraday bar in the
+  // trailing sessions are re-requested whatever coverage says.
+  const heal = await _snapshotHealFor(tickers, '📊 Historical prices');
   const useMultiBars = process.env.OPENCLAW_PRICES_MULTI_BARS !== '0';
   if (useMultiBars) {
-    ({ skipped, totalCalls } = await _runHistoricalPricesBatched(tickers, fromDate, toDate));
+    ({ skipped, totalCalls } = await _runHistoricalPricesBatched(tickers, fromDate, toDate, heal));
   } else {
   for (let i = 0; i < tickers.length; i++) {
     const ticker = tickers[i];
     if (_paused) { notify('⏸️ Paused — waiting...'); while (_paused) await sleep(1000); }
 
     // ── Gap detection: only fetch what we don't already have ──────────────────
-    const gaps = await store.getGaps(ticker, 'prices', fromDate, toDate);
+    let gaps = await store.getGaps(ticker, 'prices', fromDate, toDate);
+    if (heal.has(ticker)) gaps = _mergeGaps(gaps, [heal.get(ticker)]);
 
     if (gaps.length === 0) {
       skipped++;
@@ -1158,7 +1167,7 @@ async function fillPricesAlpacaBatch(items, { onTicker = async () => {} } = {}) 
 // runHistoricalPrices body for the batched path: gap detection for every
 // ticker first (local DB/parquet work), then one batched fill with the same
 // per-ticker logRun / progress / mid-flush bookkeeping as the per-ticker loop.
-async function _runHistoricalPricesBatched(tickers, fromDate, toDate) {
+async function _runHistoricalPricesBatched(tickers, fromDate, toDate, heal = new Map()) {
   let skipped = 0;
   let done = 0;
   const items = [];
@@ -1166,7 +1175,8 @@ async function _runHistoricalPricesBatched(tickers, fromDate, toDate) {
 
   for (const ticker of tickers) {
     if (_paused) { notify('⏸️ Paused — waiting...'); while (_paused) await sleep(1000); }
-    const gaps = await store.getGaps(ticker, 'prices', fromDate, toDate);
+    let gaps = await store.getGaps(ticker, 'prices', fromDate, toDate);
+    if (heal.has(ticker)) gaps = _mergeGaps(gaps, [heal.get(ticker)]);
     if (gaps.length === 0) {
       skipped++;
       done++;
@@ -1372,15 +1382,68 @@ async function fillPricesFmpHistorical(ticker, fromDate, toDate) {
 // price, but re-running the daily collect can't get it (Alpaca finalizes the
 // daily bar post-close). So we fetch each asset class's INTRADAY snapshot,
 // whose `dailyBar` is today's partial OHLCV (`c` = current price), and write
-// it through the SAME append-dedup keep-last path runHistoricalPrices uses
-// (store.upsertPrices → store.flushPrices; updateCoverage advances date_to to
-// today because rows>0). NEVER deletes — the (ticker,date) keep-last dedup in
-// writePrices overwrites today's partial row on a later snapshot/EOD fetch.
+// it through the SAME append-dedup path runHistoricalPrices uses
+// (store.upsertPrices → store.flushPrices), labelled source 'alpaca-snapshot'
+// (index/forex rows come from an FMP quote but carry the same label: the label
+// means "partial intraday bar", not the provider). NEVER deletes.
+//
+// A snapshot row is NOT coverage (corrected 2026-12-09). The (ticker,date)
+// replace in writePrices does let a later final bar overwrite the partial row,
+// but only if something FETCHES that bar — and the fetch is driven by
+// data_coverage. This comment used to say the flush advances date_to to today
+// and "a later snapshot/EOD fetch overwrites the row"; in fact the advanced
+// date_to made the EOD collect see no gap and skip the ticker, so 231,921
+// partial bars (50 dates, 2026-06-09 → 12-08) were never replaced. Now:
+//   * store._commitPriceCoverage ignores 'alpaca-snapshot' rows, so day D stays
+//     a gap and the EOD collect fetches the final bar, which replaces this row;
+//   * the collect also re-requests any ticker still holding a snapshot row in
+//     the trailing sessions (snapshot self-heal, OPENCLAW_SNAPSHOT_BARS_HEAL_DAYS);
+//   * the freshness signal scripts/refetch_prices.py used to take from the
+//     coverage advance is the success sentinel written below.
+
+// Success sentinel of the last intraday-snapshot run — read by
+// scripts/refetch_prices.py (`_freshness_ok`). Written (tmp + rename) only
+// after the flush made rows durable; a failed, empty or dry-run flush leaves
+// the previous file as it was, and the reader rejects a sentinel that predates
+// its own run. A file under output/ (gitignored runtime state, same home as
+// premarket_deferred_exits.json) rather than Redis/pipeline_config: the writer
+// is this one-shot Node process and the reader a Python script on the same
+// box, and neither should need a second service up to agree on "it worked".
+function _snapshotSentinelPath(env = process.env) {
+  return env.OPENCLAW_SNAPSHOT_SENTINEL
+    || require('path').join(ROOT_DIR, 'output', 'intraday_snapshot_last.json');
+}
+
+function _writeSnapshotSentinel(payload, file = _snapshotSentinelPath()) {
+  const fs = require('fs');
+  const path = require('path');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(payload));
+  fs.renameSync(tmp, file);
+}
 
 // Pure: snapshot.dailyBar (today's partial OHLCV) → prices.parquet row, or null.
 function _snapshotToPriceRow(ticker, snap, dateStr) {
   const db = snap && snap.dailyBar;
   if (!db || db.c == null) return null;
+  // `dailyBar` is the symbol's LATEST daily bar, not necessarily today's: a
+  // name with no trade yet today returns its last session's bar. Filing that
+  // under today's date fabricates a bar for a non-trading day that no final
+  // bar can ever replace. `t` is the bar's session start (05:00Z/04:00Z for
+  // equities, 00:00Z for crypto), so its UTC date is the bar's own date.
+  //
+  // Effect on the redeploy that reads this snapshot (traced 2026-12-09): the
+  // name has NO row today, exactly as on every non-snapshot day — the 15:00 ET
+  // compute's close proxy already rejects a stale print by the same rule
+  // (close_proxy_snapshot._price_from_snap: "only nodes stamped that date
+  // qualify") and engine.load_prices does no forward-fill. Marks and P&L use
+  // the last non-NaN close (same number the stale copy carried); a strategy
+  // that needs today's price emits no fresh signal for the name.
+  // OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR=1 restores the old behaviour (the
+  // last session's bar filed under today).
+  if (process.env.OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR !== '1'
+      && typeof db.t === 'string' && db.t.length >= 10 && db.t.slice(0, 10) !== dateStr) return null;
   return { ticker, date: dateStr, open: db.o, high: db.h, low: db.l, close: db.c, volume: db.v };
 }
 
@@ -1526,24 +1589,50 @@ async function runIntradaySnapshotPrices(tickers = null) {
   let written = 0;
   for (const row of rows) {
     try {
-      // Coverage intentionally NOT written here — upsertPrices only buffers, so
-      // claiming coverage now would lie if the flush below never lands.
-      // store.flushPrices() commits it from the rows it actually wrote.
-      const n = await store.upsertPrices(row.ticker, [row], 'alpaca-snapshot');
+      // No coverage for these rows, here or at the flush: a partial bar is
+      // not coverage (store._commitPriceCoverage skips SNAPSHOT_SOURCE).
+      const n = await store.upsertPrices(row.ticker, [row], SNAPSHOT_SOURCE);
       written += n;
     } catch (err) {
       _stats.errors++;
       console.warn(`[collector] runIntradaySnapshotPrices: buffer ${row.ticker} failed (${err.message})`);
     }
   }
+  let durable = 0;
   try {
     const flushed = await store.flushPrices();
     if (flushed && flushed.flushed) {
+      durable = flushed.flushed;
       console.log(`[collector] Intraday-snapshot flush: ${flushed.flushed} rows → prices.parquet (total ${flushed.total_after})`);
     }
   } catch (err) {
     console.error(`[collector] Intraday-snapshot flush FAILED: ${err.message}`);
     throw err;
+  }
+  if (durable > 0) {
+    try {
+      // Per-class counts: the reader (scripts/refetch_prices.py) requires a
+      // minimum share of the requested EQUITY tickers before it calls the run
+      // fresh — a run where the equity call failed and only crypto/index rows
+      // landed must not open the redeploy gate. `built` = rows built from a
+      // provider answer dated today; `rows` = what the flush made durable.
+      const built = { equity: 0, crypto: 0, index: 0, forex: 0 };
+      for (const row of rows) {
+        const cls = _classifyMarketTicker(row.ticker);
+        const k = cls === 'etf' ? 'equity' : cls;
+        if (k in built) built[k]++;
+      }
+      _writeSnapshotSentinel({
+        date: dateStr, rows: durable, source: SNAPSHOT_SOURCE,
+        requested: { equity: buckets.etf.length, crypto: buckets.crypto.length, index: buckets.index.length, forex: buckets.forex.length },
+        built,
+        finished_at: new Date().toISOString(), pid: process.pid,
+      });
+    } catch (err) {
+      // Loud, not fatal: the rows are in the master; refetch_prices.py will
+      // report this run as not fresh and the redeploy gate aborts on it.
+      console.error(`[collector] Intraday-snapshot sentinel write FAILED: ${err.message}`);
+    }
   }
 
   console.log(`[collector] ✅ Intraday snapshot prices: ${written} rows written for ${dateStr} `
@@ -2037,6 +2126,198 @@ function _mergeGaps(a, b) {
 // Test seam: lets tests replace the network fill without touching exports.
 const _testHooks = {};
 
+// ── Snapshot self-heal (2026-12-09) ──────────────────────────────────────────
+// An 'alpaca-snapshot' row is today's PARTIAL daily bar, written intraday for a
+// regime redeploy. It no longer advances data_coverage, so the normal gap logic
+// fetches the final bar at the EOD collect. This is the second line of defence,
+// modelled on the crypto window above: any ticker that STILL holds a snapshot
+// row in the trailing N sessions is re-requested for the span of those rows
+// regardless of coverage (the parquet writer replaces on (ticker,date), so it is
+// idempotent). It catches what coverage cannot see: a final bar the provider had
+// not published yet at 16:15 ET, an aborted EOD collect, coverage advanced by
+// some other path, and index/forex/crypto rows.
+// OPENCLAW_SNAPSHOT_BARS_HEAL_DAYS: default 5 sessions, 0 disables, junk/negative -> 5.
+function snapshotHealDays(env = process.env) {
+  const raw = env.OPENCLAW_SNAPSHOT_BARS_HEAL_DAYS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 5;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 5;
+  return Math.floor(n);
+}
+
+// First date of the heal window: N weekdays before `todayIso` (today itself is
+// in the window on top of those N). Weekday arithmetic, no holiday calendar — a
+// holiday only makes the window one session longer.
+function _snapshotHealFrom(todayIso, n) {
+  let d = todayIso;
+  let left = n;
+  while (left > 0) {
+    d = _isoPlusDays(d, -1);
+    const dow = new Date(`${d}T00:00:00Z`).getUTCDay();
+    if (dow !== 0 && dow !== 6) left--;
+  }
+  return d;
+}
+
+// { byDate: {date: [tickers]}, splits: {ticker: [{ex_date, ratio}]} } — rows
+// whose stored source is still the snapshot label (dates inclusive) and the
+// split events of the window. Bounded: src/data/snapshot_bars.py streams the
+// hive year part(s) for the window with a pushed-down filter (≈1 s, ≈240 MB on
+// the 2026 part) — never the whole prices file.
+async function _readSnapshotKeys(fromDate, toDate) {
+  if (_testHooks.snapshotKeys) {
+    return {
+      byDate: (await _testHooks.snapshotKeys(fromDate, toDate)) || {},
+      splits: _testHooks.snapshotSplits ? await _testHooks.snapshotSplits(fromDate, toDate) : {},
+    };
+  }
+  const path = require('path');
+  const { execFile } = require('child_process');
+  const { promisify } = require('util');
+  const { stdout } = await promisify(execFile)(
+    process.env.PYTHON_BIN || 'python3',
+    [path.join(ROOT_DIR, 'src', 'data', 'snapshot_bars.py'), '--from', fromDate, '--to', toDate, '--with-splits'],
+    { cwd: ROOT_DIR, env: { ...process.env, PYTHONPATH: ROOT_DIR }, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 },
+  );
+  const j = JSON.parse(stdout);
+  return { byDate: j.by_date || {}, splits: j.splits || {} };
+}
+
+// Keys that legitimately keep their snapshot row — written by
+// `scripts/refill_price_gap.js --source alpaca-snapshot` (see there):
+// { 'TICKER|DATE': { reason: 'no_bar' | 'split_held' | 'basis_held', … } }.
+// A missing or unreadable file excuses nothing.
+function _snapshotExceptionsPath(env = process.env) {
+  const path = require('path');
+  return env.OPENCLAW_SNAPSHOT_EXCEPTIONS || path.join(ROOT_DIR, 'output', 'snapshot_bar_exceptions.json');
+}
+function _readSnapshotExceptions() {
+  if (_testHooks.snapshotExceptions) return _testHooks.snapshotExceptions() || {};
+  if (_testHooks.snapshotKeys) return {}; // a stubbed lookup never reads the real file
+  try {
+    const j = JSON.parse(require('fs').readFileSync(_snapshotExceptionsPath(), 'utf8'));
+    return (j && typeof j.keys === 'object' && j.keys) || {};
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.warn(`[collector] snapshot self-heal: exceptions file unreadable (${err.message}) — ignoring it`);
+    return {};
+  }
+}
+
+// → { ranges: Map<ticker, {from,to}>, rows, days, from, to, skipped }. Today's
+// snapshot rows are eligible only after the close (16:05 ET, the same threshold
+// as _eodFreshnessContext): before it the provider's daily bar for today is
+// itself partial. Never throws — a failed lookup heals nothing and says so.
+//
+// NOT healed (the row keeps its snapshot values):
+//   * split  — key_date < a split/stock-dividend ex_date <= today. Bars are
+//     stored split-adjusted as of the day they were fetched
+//     (docs/reference/sp7-adjustment-convention.md §4); a bar re-fetched after
+//     the ex-date is on the new basis while its stored neighbours are not.
+//     Left for the supersede re-backfill.
+//   * exceptions file — `no_bar` (the provider has none; do not ask every day),
+//     `split_held`, `basis_held`.
+// The fetch is one [from, to] span per ticker, so a held date must not lie
+// inside it: the span starts after the ticker's last split/basis-held date
+// (earlier eligible keys wait — counted under skipped.behind_hold).
+async function _snapshotHealRanges() {
+  const days = snapshotHealDays();
+  const skipped = { split: 0, no_bar: 0, held: 0, behind_hold: 0 };
+  const empty = { ranges: new Map(), rowsByTicker: new Map(), rows: 0, days, from: null, to: null, skipped };
+  if (days <= 0) return empty;
+  const now = _testHooks.now ? _testHooks.now() : new Date();
+  const { date: todayEt, hhmm } = _etParts(now);
+  const from = _snapshotHealFrom(todayEt, days);
+  let byDate; let splits;
+  try {
+    ({ byDate, splits } = await _readSnapshotKeys(from, todayEt));
+  } catch (err) {
+    console.warn(`[collector] snapshot self-heal: lookup failed (${err.message}) — nothing healed this run`);
+    return empty;
+  }
+  const exceptions = _readSnapshotExceptions();
+  const includeToday = hhmm >= '16:05';
+  const eligible = new Map(); // ticker → [dates]
+  const blocked = new Map();  // ticker → last date that must stay out of the span
+  const block = (t, d) => { if (!blocked.has(t) || d > blocked.get(t)) blocked.set(t, d); };
+  for (const date of Object.keys(byDate || {}).sort()) {
+    if (date < from || date > todayEt) continue;
+    if (date === todayEt && !includeToday) continue;
+    for (const ticker of byDate[date] || []) {
+      const evs = (splits && (splits[ticker] || splits[String(ticker).replace('.', '-')])) || [];
+      if (evs.some((e) => date < e.ex_date && e.ex_date <= todayEt)) { skipped.split++; block(ticker, date); continue; }
+      const exc = exceptions[`${ticker}|${date}`];
+      if (exc && exc.reason === 'no_bar') { skipped.no_bar++; continue; }
+      if (exc) { skipped.held++; block(ticker, date); continue; }
+      if (!eligible.has(ticker)) eligible.set(ticker, []);
+      eligible.get(ticker).push(date);
+    }
+  }
+  const ranges = new Map();
+  const rowsByTicker = new Map();
+  let rows = 0;
+  for (const [ticker, dates] of eligible) {
+    const after = blocked.has(ticker) ? dates.filter((d) => d > blocked.get(ticker)) : dates;
+    skipped.behind_hold += dates.length - after.length;
+    if (!after.length) continue;
+    rows += after.length;
+    rowsByTicker.set(ticker, after.length);
+    ranges.set(ticker, { from: after[0], to: after[after.length - 1] });
+  }
+  const nSkipped = skipped.split + skipped.no_bar + skipped.held + skipped.behind_hold;
+  if (nSkipped > 0) {
+    console.log(`[collector] snapshot self-heal: ${nSkipped} snapshot row(s) in ${from}→${todayEt} NOT re-requested — ` +
+      `split ex-date after the row ${skipped.split}, exceptions file no_bar ${skipped.no_bar} / held ${skipped.held}, behind a held date ${skipped.behind_hold}`);
+  }
+  return { ranges, rowsByTicker, rows, days, from, to: todayEt, skipped };
+}
+
+// Heal ranges restricted to one phase's tickers + its single notify line.
+async function _snapshotHealFor(tickers, label) {
+  const heal = await _snapshotHealRanges();
+  const mine = new Map();
+  if (heal.ranges.size > 0) {
+    for (const t of tickers) { const r = heal.ranges.get(t); if (r) mine.set(t, r); }
+  }
+  if (mine.size > 0) {
+    let n = 0;
+    for (const t of mine.keys()) n += heal.rowsByTicker.get(t) || 0;
+    notify(`${label}: snapshot self-heal — ${mine.size} ticker(s) / ${n} partial bar(s) in the trailing ${heal.days} sessions (${heal.from}→${heal.to}) re-requested regardless of coverage`);
+  }
+  return mine;
+}
+
+// Pre-cycle work-list ∪ (scope ∩ heal tickers), order of `needed` then of
+// `healTickers`. runDailyCollection narrows each price phase to the tickers
+// getGapSummary calls "needed"; a covered ticker never reaches the phase, so a
+// heal that lives inside the phase would never see it.
+function _withHealTickers(needed, scope, healTickers) {
+  const inScope = new Set(scope);
+  const out = [...needed];
+  const seen = new Set(needed);
+  for (const t of healTickers) {
+    if (inScope.has(t) && !seen.has(t)) { out.push(t); seen.add(t); }
+  }
+  return out;
+}
+
+// Market-phase tickers that must be offered to runMarketPricesNonEquity even
+// when coverage says "current": snapshot-heal tickers, plus every crypto ticker
+// while the crypto window is on. The crypto window (decision 4) lives INSIDE
+// runMarketPricesNonEquity, but the pre-cycle filter dropped every crypto
+// ticker whose coverage was current — on a snapshot day that was all of them
+// (12-08: "0 ETF + 1 crypto + 4 index + 1 forex"), so the 33 crypto snapshot
+// rows of 12-07 and 12-08 were never re-requested.
+function _marketHealTickers(marketTickers, healRanges, env = process.env) {
+  const out = marketTickers.filter((t) => healRanges.has(t));
+  if (cryptoHealDays(env) > 0) {
+    const seen = new Set(out);
+    for (const t of marketTickers) {
+      if (_classifyMarketTicker(t) === 'crypto' && !seen.has(t)) { out.push(t); seen.add(t); }
+    }
+  }
+  return out;
+}
+
 async function _fillMarketTicker(category, ticker, fromDate, toDate) {
   switch (category) {
     case 'etf':     return fillPricesAlpaca(ticker, fromDate, toDate);
@@ -2071,6 +2352,7 @@ async function runMarketPricesNonEquity(tickers, historyDays = 3650) {
   if (healDays > 0 && buckets.crypto.length > 0) {
     notify(`🌐 Market prices: crypto self-heal window ${healDays} d (coverage-range gaps cannot see holes)`);
   }
+  const snapHeal = await _snapshotHealFor(fetchable, '🌐 Market prices');
 
   notify(`🌐 Market prices: ${buckets.etf.length} ETF + ${buckets.crypto.length} crypto + ${buckets.index.length} index + ${buckets.forex.length} forex (${fromDate}→${toDate})`);
   _progress = { phase: '🌐 Market Prices', current: 0, total: fetchable.length, ticker: null, phaseStart: Date.now(), rowsThisPhase: 0 };
@@ -2087,6 +2369,7 @@ async function runMarketPricesNonEquity(tickers, historyDays = 3650) {
       const healFrom = _isoPlusDays(toDate, -healDays);
       gaps = _mergeGaps(gaps, [{ from: healFrom > fromDate ? healFrom : fromDate, to: toDate }]);
     }
+    if (snapHeal.has(ticker)) gaps = _mergeGaps(gaps, [snapHeal.get(ticker)]);
     if (gaps.length === 0) {
       skipped++;
       tickProgress('🌐 Market Prices', i + 1, fetchable.length, ticker, 0);
@@ -2616,8 +2899,16 @@ async function runDailyCollection() {
   }
 
   // Phase 2a: equity prices — only tickers with gaps (Alpaca P1; Task 15 wires bars API)
-  const priceEquityNeeded = gaps?.prices.tickers.filter(t => priceEquityTickers.includes(t)) ?? priceEquityTickers;
-  const priceMarketNeeded = gaps?.prices.tickers.filter(t => marketTickers.includes(t)) ?? marketTickers;
+  // The heal lists are added to the gap-scan work-lists: a ticker coverage calls
+  // "current" never reaches its phase otherwise (see _withHealTickers /
+  // _marketHealTickers — that filter is why the crypto window missed 12-07/08).
+  const cycleHeal = (await _snapshotHealRanges()).ranges;
+  const priceEquityNeeded = _withHealTickers(
+    gaps?.prices.tickers.filter(t => priceEquityTickers.includes(t)) ?? priceEquityTickers,
+    priceEquityTickers, [...cycleHeal.keys()]);
+  const priceMarketNeeded = _withHealTickers(
+    gaps?.prices.tickers.filter(t => marketTickers.includes(t)) ?? marketTickers,
+    marketTickers, _marketHealTickers(marketTickers, cycleHeal));
   if (cfg.collect_prices !== 'false' && priceEquityNeeded.length > 0) {
     await runHistoricalPrices(historyDays, priceEquityNeeded);
   } else if (priceEquityNeeded.length === 0) {
@@ -2974,4 +3265,4 @@ async function runIntegrityCheck() {
   }
 }
 
-module.exports = { start, pause, resume, isRunning, isSleeping, getNextRun, getStats, setBroadcast, setDiscordHooks, loadConfig, runSnapshots, runHistoricalPrices, runOptions, fetchOptionsChain, runFundamentals, runInsiderTransactions, runNewsCollection, runIntegrityCheck, runDailyCollection, runEodRefresh, readUnionUniverseFromRedis, applyResolverEnvelope, adoptedUnionScope, _signalsConsumedScope, fillPricesAlpaca, fillPricesAlpacaBatch, _groupGapItems, _multiBarsChunkSize, _isAlpacaStockSymbol, fillPricesAlpacaCrypto, fillPricesFmpHistorical, runIntradaySnapshotPrices, _snapshotToPriceRow, loadQuarantineSet, isQuarantined, _quarantineSet, _eodFreshnessContext, _verifyEquityFreshness, _etParts, _optionsFlushThreshold, _shouldFlushOptions, _httpError, _classifyFmpError, _capScope, _inCycleOptionsEnabled, _insiderWalkScope, runInsiderStreamMerge, _fmpCallOutcome, _makeHeartbeat, _withPhasePing, runMarketPricesNonEquity, cryptoHealDays, _mergeGaps, _testHooks };
+module.exports = { start, pause, resume, isRunning, isSleeping, getNextRun, getStats, setBroadcast, setDiscordHooks, loadConfig, runSnapshots, runHistoricalPrices, runOptions, fetchOptionsChain, runFundamentals, runInsiderTransactions, runNewsCollection, runIntegrityCheck, runDailyCollection, runEodRefresh, readUnionUniverseFromRedis, applyResolverEnvelope, adoptedUnionScope, _signalsConsumedScope, fillPricesAlpaca, fillPricesAlpacaBatch, _groupGapItems, _multiBarsChunkSize, _isAlpacaStockSymbol, fillPricesAlpacaCrypto, fillPricesFmpHistorical, runIntradaySnapshotPrices, _snapshotToPriceRow, loadQuarantineSet, isQuarantined, _quarantineSet, _eodFreshnessContext, _verifyEquityFreshness, _etParts, _optionsFlushThreshold, _shouldFlushOptions, _httpError, _classifyFmpError, _capScope, _inCycleOptionsEnabled, _insiderWalkScope, runInsiderStreamMerge, _fmpCallOutcome, _makeHeartbeat, _withPhasePing, runMarketPricesNonEquity, cryptoHealDays, _mergeGaps, _testHooks, SNAPSHOT_SOURCE, _snapshotSentinelPath, snapshotHealDays, _snapshotHealFrom, _snapshotHealRanges, _withHealTickers, _marketHealTickers };

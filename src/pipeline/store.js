@@ -59,10 +59,21 @@ async function _flush(name, writer) {
 // 12,157/12,699 = 95.73% PASS when the truth was 11,848 = 93.30% FAIL.
 //
 // Deriving date_from/date_to from the rows themselves fixes both defects at once.
+//
+// Intraday-snapshot rows are EXCLUDED (2026-12-09). runIntradaySnapshotPrices
+// writes TODAY's partial daily bar (source SNAPSHOT_SOURCE) so a regime redeploy
+// can size on the live price. Letting that row advance date_to to today made the
+// 16:15 ET EOD collect see no gap and skip the ticker (getGaps / getGapSummary
+// both read date_to), so the session's FINAL bar never replaced the partial one:
+// 231,921 partial-day rows on 50 dates, 2026-06-09 → 12-08. A partial bar is in
+// the master, but it is not coverage — only a final bar is.
+const SNAPSHOT_SOURCE = 'alpaca-snapshot';
+
 async function _commitPriceCoverage(rows) {
   const spans = new Map(); // ticker → {min, max, n}
   for (const r of rows) {
     if (!r || !r.ticker || !r.date) continue;
+    if (r.source === SNAPSHOT_SOURCE) continue;
     const e = spans.get(r.ticker);
     if (!e) { spans.set(r.ticker, { min: r.date, max: r.date, n: 1 }); continue; }
     if (r.date < e.min) e.min = r.date;
@@ -705,6 +716,7 @@ module.exports = {
   getConfig, setConfig, getAllConfig,
   getUniverseTickers, getActiveUniverse, getInactiveTickers, addToUniverse,
   upsertUniverse,
+  SNAPSHOT_SOURCE,
   upsertPrices, upsertOptions, upsertFundamentals,
   bufferInsider,
   flushPrices, flushOptions, flushFundamentals, flushInsider, flushMacro,

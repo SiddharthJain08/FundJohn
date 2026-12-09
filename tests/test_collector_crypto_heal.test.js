@@ -25,11 +25,14 @@ beforeEach(() => {
   store.logRun = async () => {};
   store.flushPrices = async () => ({ flushed: 0 });
   collector._testHooks.fillMarketTicker = async (category, ticker, from, to) => { fills.push({ category, ticker, from, to }); return 1; };
+  // No snapshot self-heal here (its own file covers it) — and never a read of the real master.
+  collector._testHooks.snapshotKeys = async () => ({});
   collector.setBroadcast((m) => msgs.push(m.message));
 });
 afterEach(() => {
   Object.assign(store, saved);
   delete collector._testHooks.fillMarketTicker;
+  delete collector._testHooks.snapshotKeys;
   collector.setBroadcast(null);
   if (savedEnv === undefined) delete process.env.OPENCLAW_CRYPTO_BARS_HEAL_DAYS;
   else process.env.OPENCLAW_CRYPTO_BARS_HEAL_DAYS = savedEnv;

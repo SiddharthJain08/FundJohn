@@ -3,7 +3,8 @@
 the regime prefetch (OPENCLAW_INTRADAY_15MIN_PREFETCH). Sets the prefetch
 sentinel, delegates the actual fetch to the JS collector's intraday-snapshot
 stage (today's partial daily bar across equity/ETF/crypto/index/forex), then
-verifies freshness. Never deletes master rows (collector is append-dedup).
+verifies freshness from the sentinel that stage writes (NOT data_coverage — a
+partial bar is not coverage). Never deletes master rows (collector is append-dedup).
 
 Exit 0 = fresh prices written + sentinel 'done'. Exit 1 = sentinel 'failed'.
 """
@@ -19,21 +20,23 @@ sys.path.insert(0, str(ROOT))
 
 from src.execution import intraday_prefetch as p   # noqa: E402
 
-# Freshness cutoff: date_to >= date (TODAY).
+# Freshness signal = the snapshot run's own success sentinel.
 #
-# Task 3.5 (2026-06-09): the fetch now runs the all-asset INTRADAY SNAPSHOT
-# stage (`--intraday-snapshot` → runIntradaySnapshotPrices), whose `dailyBar`
-# carries today's partial bar mid-session.  Because that fetch writes a row for
-# TODAY, `updateCoverage` advances date_to to today (rows > 0).  The old
-# date−1 lag rationale — that Alpaca's daily-bar endpoint only finalized after
-# close, so date_to never reached today — no longer applies on the snapshot
-# path.  We therefore require date_to >= today: a fresh snapshot must show up
-# as today-coverage, and a run that didn't reach today is genuinely stale.
-# rc == 0 from the collector remains the primary gate; this is the secondary
-# data-coverage guard.
-def _freshness_cutoff(date: str) -> str:
-    """Coverage cutoff for the freshness guard: require TODAY's row."""
-    return date
+# Until 2026-12-09 this read data_coverage (`date_to >= today`), relying on the
+# snapshot flush to advance coverage. That advance was the defect: a partial
+# intraday bar counted as coverage, the EOD collect saw no gap, and the final
+# daily bar never replaced it (231,921 partial rows, 06-09 -> 12-08). Snapshot
+# rows no longer touch data_coverage (store._commitPriceCoverage), so the
+# collector's `--intraday-snapshot` stage writes a sentinel after its flush made
+# rows durable (collector.js `_writeSnapshotSentinel`):
+#   {"date": "<ET date>", "rows": <durable rows>, "finished_at": "<ISO UTC>"}
+# rc == 0 from the collector remains the primary gate; the sentinel is the
+# secondary guard that rows for TODAY actually landed in THIS run.
+SENTINEL_DEFAULT = ROOT / 'output' / 'intraday_snapshot_last.json'
+
+
+def _sentinel_path() -> Path:
+    return Path(os.environ.get('OPENCLAW_SNAPSHOT_SENTINEL') or SENTINEL_DEFAULT)
 
 
 def _redis():
@@ -68,27 +71,57 @@ def _run_price_fill(date: str) -> int:
         return 125
 
 
-def _freshness_ok(date: str) -> tuple[bool, int]:
-    """True + covered-ticker-count if data_coverage shows union prices whose
-    date_to is at or past `_freshness_cutoff(date)` (TODAY).
+def _min_equity_frac() -> float:
+    try:
+        f = float(os.environ.get('OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC', '0.5'))
+    except ValueError:
+        return 0.5
+    return f if 0.0 <= f <= 1.0 else 0.5
 
-    The intraday-snapshot fetch writes today's partial bar, so date_to should
-    advance to today on a successful run (see module comment).
+
+def _freshness_ok(date: str, not_before: dt.datetime | None = None) -> tuple[bool, int]:
+    """True + durable-row-count when the snapshot sentinel says a snapshot for
+    `date` landed. With `not_before` (the start of the calling run) a sentinel
+    finished earlier is rejected, so a run whose snapshot failed or wrote
+    nothing cannot pass on an earlier run's sentinel. Without it (the redeploy
+    gate, already bound to its episode's `done` status) any snapshot of `date`
+    counts — the same meaning the old coverage test had.
+
+    Rows alone are not enough: the snapshot fetches equities, crypto and
+    index/forex separately and each class fails soft, so a run whose equity
+    call failed still writes a few crypto/index rows. The sentinel carries
+    per-class `requested` / `built` counts and the run is fresh only when at
+    least `OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC` (default 0.5) of the requested
+    equity tickers got a row (no equity requested -> rows > 0 suffices).
+
+    Missing / unreadable / other-day / zero-row / count-less / equity-starved
+    sentinel -> (False, 0).
     """
     try:
-        import psycopg2
-        uri = os.environ.get('POSTGRES_URI')
-        if not uri:
+        import json
+        s = json.loads(_sentinel_path().read_text())
+        rows = int(s.get('rows') or 0)
+        if s.get('date') != date or rows <= 0:
             return (False, 0)
-        cutoff = _freshness_cutoff(date)
-        conn = psycopg2.connect(uri, connect_timeout=5)
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT COUNT(*) FROM data_coverage WHERE data_type='prices' AND date_to >= %s",
-            (cutoff,))
-        n = int(cur.fetchone()[0])
-        cur.close(); conn.close()
-        return (n > 0, n)
+        req = int((s.get('requested') or {})['equity'])
+        got = int((s.get('built') or {})['equity'])
+        need = _min_equity_frac() * req
+        if req > 0 and got < need:
+            print(f'[refetch] snapshot not fresh: equity rows {got}/{req} requested '
+                  f'(< {_min_equity_frac():.0%})')
+            return (False, 0)
+        if not_before is not None:
+            fin = dt.datetime.fromisoformat(str(s.get('finished_at')).replace('Z', '+00:00'))
+            if fin.tzinfo is None:
+                fin = fin.replace(tzinfo=dt.timezone.utc)
+            if fin < not_before:
+                return (False, 0)
+        return (True, rows)
+    except FileNotFoundError:
+        return (False, 0)
+    except (KeyError, TypeError):
+        print('[refetch] snapshot sentinel has no per-class counts — not fresh')
+        return (False, 0)
     except Exception as e:
         print(f'[refetch] freshness check error: {e}')
         return (False, 0)
@@ -108,8 +141,9 @@ def run(date: str, episode: str | None = None) -> int:
             # Legacy/standalone refetch: only set running if no sentinel exists.
             p.set_prefetch_running(r, date, target_state='(refetch)',
                                    episode=f'{date}:refetch', started_at=now)
+        t0 = dt.datetime.now(dt.timezone.utc)
         rc = _run_price_fill(date)
-        fresh, n = _freshness_ok(date)
+        fresh, n = _freshness_ok(date, not_before=t0)
         fin = dt.datetime.now(dt.timezone.utc).isoformat()
         if rc == 0 and fresh:
             p.set_prefetch_done(r, date, n_tickers=n, finished_at=fin)

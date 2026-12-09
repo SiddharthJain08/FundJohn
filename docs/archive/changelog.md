@@ -37,6 +37,43 @@ architecture see /README.md and /ARCHITECTURE.md.
 - Not changed: macro (already strict), `asof_align(same_day='after_close')`,
   `S_ast_earnings_announcements_combined_with_stock_repurchases` (realised report date used
   as the schedule — no point-in-time calendar history exists; see the note).
+## 2026-12-09 — Partial-day bars in the prices master (intraday snapshot vs EOD collect)
+
+- Defect: the intraday snapshot (`run_collector_once.js --intraday-snapshot`,
+  spawned by `scripts/refetch_prices.py` on a candidate regime transition)
+  writes today's PARTIAL daily bar with source `alpaca-snapshot`; its flush
+  advanced `data_coverage.date_to` to today, so the 16:15 ET collect saw no
+  gap and the final bar never replaced it — 231,921 partial rows on 50 dates
+  (2026-06-09 → 12-08) in `prices.parquet` + hive.
+- `store._commitPriceCoverage` ignores `alpaca-snapshot` rows (still written;
+  a partial bar is not coverage). Other sources commit coverage as before.
+- `refetch_prices._freshness_ok` reads the snapshot run's success sentinel
+  `output/intraday_snapshot_last.json` (`OPENCLAW_SNAPSHOT_SENTINEL` overrides
+  the path; written tmp + rename only after a durable flush) and rejects one
+  that predates the calling run. No `data_coverage` read any more.
+- Snapshot self-heal at the collect: tickers still holding an
+  `alpaca-snapshot` row in the trailing `OPENCLAW_SNAPSHOT_BARS_HEAL_DAYS`
+  sessions (default 5, 0 off) are re-requested for the span of those rows
+  regardless of coverage (equity + market phases, one notify line each;
+  today's rows only after 16:05 ET). Lookup = `src/data/snapshot_bars.py`
+  (streamed 3-column scan of the hive year part, ≈ 1 s / ≈ 250 MB).
+- Crypto window bypass fixed: `runDailyCollection` narrowed the market phase
+  to the gap-scan "needed" list, so on a snapshot day (coverage = today) no
+  crypto ticker reached the phase that holds the 10-day crypto self-heal —
+  the 33 crypto snapshot rows of 12-07 and 12-08. Heal tickers, and all
+  crypto while its window is on, are now added to the work-lists.
+- `_snapshotToPriceRow` drops a `dailyBar` whose own date is not today (a name
+  with no trade yet today returns its last session's bar; it used to be filed
+  under today's date).
+- System check `snapshot_bars_stale` (storage, pipeline): FAIL on any
+  `alpaca-snapshot` row older than the latest completed session.
+- Repair: `scripts/refill_price_gap.js --source alpaca-snapshot [--from --to]
+  [--apply]` — replaces exactly the snapshot-sourced keys with 1Day bars from
+  the collector's own paths (multi-bars split/sip, crypto bars, FMP EOD for the
+  14 index/forex tickers), one flush per batch of dates, no deletes, report in
+  `logs/snapshot_repair_<ts>.json`. Dry run by default.
+
+**Fix wave (same day, after review).** (C1) A bar fetched today with `--adjustment split` for a date before a later split's ex-date is on the post-split basis while its stored neighbours are not (`docs/reference/sp7-adjustment-convention.md` §4): the repair no longer selects keys with `key_date < ex_date <= today` (union of `corporate_actions.parquet` and `data/.pending_split_rebackfills.txt`; 1,221 keys / 46 tickers on the live master, listed as `split_held`), every fetched bar is checked against the stored snapshot it would replace (`basis_held`: range containment ±5 %, high/low bounds, close ±35 % unless the bar's range contains the snapshot's), and the EOD snapshot self-heal applies the same split exclusion. (I2) Keys that legitimately keep their snapshot row (`split_held` / `basis_held` / `no_bar`) are merged into `output/snapshot_bar_exceptions.json` (`OPENCLAW_SNAPSHOT_EXCEPTIONS`); `snapshot_bars_stale` subtracts them and reports them apart, the self-heal skips them. (M2) The snapshot sentinel carries per-class requested/built counts; `refetch_prices` needs ≥ `OPENCLAW_SNAPSHOT_MIN_EQUITY_FRAC` (0.5) of the requested equity tickers. (I3) The stale-`dailyBar` drop stays (kill switch `OPENCLAW_SNAPSHOT_KEEP_STALE_DAILYBAR=1`). Repair `--deadline` = next occurrence of HH:MM UTC (default 12:00), capped at the next 09:00 ET; `--apply` refuses to start Mon–Fri 09:00–17:45 ET without `--allow-rth`.
 
 ## 2026-12-09 — Monte Carlo Stage 3 (signal-parameter search) + exit grid 7×7
 
