@@ -568,8 +568,16 @@ def load_cached(path, params: dict):
 _SCOPE_OK = None
 
 
+def _scope_props(memory_max: str = None) -> list:
+    """The -p properties of a variant scope. OOMScoreAdjust is NOT a scope
+    property (systemd rejects it: 'Unknown assignment'); the worker sets its
+    own oom_score_adj (scripts/mc_param_variant.py)."""
+    return ["-p", f"MemoryMax={memory_max or VARIANT_MEMORY_MAX}"]
+
+
 def _scope_available() -> bool:
-    """uid 0 and a transient memory-capped scope works (probed once)."""
+    """uid 0 and a transient scope with the variant's own properties works
+    (probed once)."""
     global _SCOPE_OK
     if _SCOPE_OK is None:
         import os
@@ -577,8 +585,8 @@ def _scope_available() -> bool:
         ok = False
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             try:
-                ok = subprocess.run(["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=64M",
-                                     "/bin/true"], capture_output=True, timeout=30).returncode == 0
+                ok = subprocess.run(["systemd-run", "--scope", "--quiet"] + _scope_props("64M")
+                                    + ["/bin/true"], capture_output=True, timeout=30).returncode == 0
             except Exception:
                 ok = False
         _SCOPE_OK = ok
@@ -690,8 +698,7 @@ def variant_cmd(plan: dict, params: dict, out_path, *, scope: bool) -> tuple:
         argv += ["--start-date", str(plan["start_date"])]
     argv = ["nice", "-n", "19"] + argv
     if scope:
-        argv = ["systemd-run", "--scope", "--quiet", "-p",
-                f"MemoryMax={VARIANT_MEMORY_MAX}", "-p", "OOMScoreAdjust=1000"] + argv
+        argv = ["systemd-run", "--scope", "--quiet"] + _scope_props() + argv
     env = {**os.environ, "PYTHONPATH": "src", "PYTHONHASHSEED": "0",
            "NUMEXPR_MAX_THREADS": "1", "OPENCLAW_MC_ON_PRIMARY_RUN": "0",
            "OPENCLAW_BT_TEARSHEET": "0"}
@@ -827,12 +834,12 @@ def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadlin
                 _log(f"{plan['strategy_id']}: variant {i} failed {attempts}x before; excluded "
                      f"{_canon(params)}")
             else:
+                if wait_until_idle():                # first: the wait must not eat the window lead
+                    raise SearchInterrupted("backtest_busy", i, out)
                 if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
                     raise SearchInterrupted("window", i, out)
                 if deadline is not None and deadline - time.monotonic() < est_s:
                     raise SearchInterrupted("deadline", i, out)
-                if wait_until_idle():
-                    raise SearchInterrupted("backtest_busy", i, out)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     ok = runner(plan, params, path, timeout_s=VARIANT_TIMEOUT_S)
@@ -1112,6 +1119,9 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
         return out
     if primary != str(out.get("base_run_id")):
         return _refuse("stale_base_run")
+    if wait_until_idle():                        # before the window check (lead kept)
+        out["superseded"] = True
+        return _refuse("backtest_busy", decision="interrupted")
     if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
         out["superseded"] = True
         return _refuse("window", decision="interrupted")
@@ -1127,9 +1137,6 @@ def confirm_and_apply(conn, result: dict, *, dry_run: bool, allow_live: bool, ba
 
     reverted = bool(out.get("baseline_idx")) and out.get("candidate_idx") == 0
     out["reverted_to_defaults"] = reverted
-    if wait_until_idle():
-        out["superseded"] = True
-        return _refuse("backtest_busy", decision="interrupted")
     backtest = backtest or _confirm_backtest
     c, run_id = None, None
     try:
@@ -1258,13 +1265,13 @@ def revert(conn, strategy_id: str, *, actor: str, backtest=None, window_hit=None
     out.update({"base_run_id": pr["run_id"], "universe_cap": _universe_cap(pr["config"]),
                 "end_date": pr["end_date"], "start_date": pr["start_date"],
                 "base_end_date": pr["end_date"]})
+    if wait_until_idle():                        # before the window check (lead kept)
+        out.update(decision="interrupted", superseded=True, apply_reason="backtest_busy")
+        out["reasons"].append("interrupted:backtest_busy before the revert backtest")
+        return out
     if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
         out.update(decision="interrupted", superseded=True, apply_reason="window")
         out["reasons"].append("interrupted:window before the revert backtest")
-        return out
-    if wait_until_idle():
-        out.update(decision="interrupted", superseded=True, apply_reason="backtest_busy")
-        out["reasons"].append("interrupted:backtest_busy before the revert backtest")
         return out
     backtest = backtest or _confirm_backtest
     c, run_id = None, None

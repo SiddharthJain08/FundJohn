@@ -90,7 +90,10 @@ def _load_worker():
 
 @pytest.fixture(scope="module")
 def worker():
-    return _load_worker()
+    mod = _load_worker()
+    mod._real_mark_oom_victim = mod._mark_oom_victim
+    mod._mark_oom_victim = lambda *a, **k: True     # never re-score the pytest process
+    return mod
 
 
 def _ss(run_id, n=40, parity_ok=True, status=None):
@@ -252,13 +255,13 @@ def test_default_cache_dir_env_override(monkeypatch, tmp_path):
 def test_variant_cmd_scope_nice_env():
     p = dict(_plan(), universe_cap="tier_liquid")
     argv, env, cwd = ps.variant_cmd(p, {"a": 2}, "/x/v.npz", scope=True)
-    assert argv[:7] == ["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=4500M",
-                        "-p", "OOMScoreAdjust=1000"]
-    assert argv[7:10] == ["nice", "-n", "19"]
+    assert argv[:5] == ["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=4500M"]
+    assert "OOMScoreAdjust=1000" not in " ".join(argv)       # systemd rejects it on scopes
+    assert argv[5:8] == ["nice", "-n", "19"]
     assert argv[argv.index("--params") + 1] == '{"a":2}'
     assert argv[argv.index("--universe-cap") + 1] == "tier_liquid"
     assert argv[argv.index("--end-date") + 1] == "2026-11-30"
-    assert argv[11].endswith("scripts/mc_param_variant.py")
+    assert argv[9].endswith("scripts/mc_param_variant.py")
     for k, v in (("PYTHONHASHSEED", "0"), ("NUMEXPR_MAX_THREADS", "1"),
                  ("OPENCLAW_MC_ON_PRIMARY_RUN", "0"), ("OPENCLAW_BT_TEARSHEET", "0"),
                  ("PYTHONPATH", "src")):
@@ -1490,3 +1493,52 @@ def test_search_with_incumbent_skips_base_reproduction(penv, monkeypatch, tmp_pa
                                                    "budget_mins": 300},
                              runner=_series_writer(worker, lambda pr: None))
     assert res["decision"] == "keep_defaults" and seen
+
+
+# ── F5 follow-up: oom_score_adj from the worker; busy wait before the window ─
+def test_worker_marks_itself_oom_victim(worker, tmp_path):
+    f = tmp_path / "oom_score_adj"
+    f.write_text("0")
+    assert worker._real_mark_oom_victim(str(f)) is True and f.read_text() == "1000"
+    assert worker._real_mark_oom_victim(str(tmp_path / "nope" / "x")) is False
+
+
+def test_worker_main_calls_mark(worker, wenv, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(worker, "_mark_oom_victim", lambda *a, **k: seen.append(1) or True)
+    worker.main(["--strategy", SID, "--params", '{"a": 1}', "--out", str(tmp_path / "v.npz")])
+    assert seen == [1]
+
+
+def test_scope_probe_uses_the_variant_properties(monkeypatch):
+    import os
+    seen = []
+    monkeypatch.setattr(ps, "_SCOPE_OK", None)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **k: seen.append(argv) or
+                        types.SimpleNamespace(returncode=0))
+    assert ps._scope_available() is True
+    assert seen[0][:3] == ["systemd-run", "--scope", "--quiet"]
+    assert seen[0][3:-1] == ps._scope_props("64M") and seen[0][-1] == "/bin/true"
+    monkeypatch.setattr(ps, "_SCOPE_OK", None)
+
+
+def test_busy_wait_happens_before_the_window_check(worker, tmp_path, monkeypatch):
+    order = []
+    monkeypatch.setattr(ps, "wait_until_idle", lambda: order.append("idle") or [])
+    ps.run_variants(_plan(n=1), cache_dir=tmp_path, runner=_writer(worker, []),
+                    window_hit=lambda lead: order.append("window") or False)
+    assert order == ["idle", "window"]
+
+
+def test_confirm_and_revert_wait_before_the_window(aenv, renv, monkeypatch):
+    order = []
+    monkeypatch.setattr(ps, "wait_until_idle", lambda: order.append("idle") or [])
+    ps.confirm_and_apply(FakeConn(), cand(), dry_run=False, allow_live=False,
+                         backtest=aenv["backtest"],
+                         window_hit=lambda lead: order.append("window") or False)
+    assert order == ["idle", "window"]
+    order.clear()
+    ps.revert(FakeConn(), SID, actor="operator:t", backtest=renv["backtest"],
+              window_hit=lambda lead: order.append("window") or False)
+    assert order == ["idle", "window"]

@@ -120,6 +120,21 @@ def run(strategy_id: str, params: dict, out, *, universe_cap=None, end_date=None
     return 0
 
 
+OOM_SCORE_ADJ_PATH = "/proc/self/oom_score_adj"
+
+
+def _mark_oom_victim(path: str = OOM_SCORE_ADJ_PATH) -> bool:
+    """oom_score_adj=1000 for this worker only (best-effort; systemd scopes
+    reject OOMScoreAdjust): on the no-swap box the kernel evicts a variant
+    before the live engine."""
+    try:
+        with open(path, "w") as fh:
+            fh.write("1000")
+        return True
+    except OSError:
+        return False
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--strategy", required=True)
@@ -129,6 +144,7 @@ def main(argv=None) -> int:
     ap.add_argument("--end-date", default=None)
     ap.add_argument("--start-date", default=None)
     a = ap.parse_args(argv)
+    _mark_oom_victim()
     try:
         params = json.loads(a.params)
         if not isinstance(params, dict):
