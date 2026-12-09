@@ -802,7 +802,7 @@ def _series_writer(worker, per):
     def runner(plan, params, out_path, timeout_s=None):
         kw = dict(n_trades=50, sharpe=0.1, engine_sharpe=0.2, parity_ok=True, status=None)
         kw.update(per(params) or {})
-        worker.write_npz(out_path, dates=["2026-01-02"], returns=[0.0], elapsed_s=1.0,
+        worker.write_npz(out_path, dates=["2026-01-02"], returns=[0.0], elapsed_s=900.0,
                          params=params, **kw)
         return True
     return runner
@@ -1107,7 +1107,7 @@ def _planted_writer(worker, excluded_a=None):
         mu = 0.0025 * np.exp(-((a - 30) / 8.0) ** 2)
         r = mu + 0.006 * rng.standard_normal(len(dates))
         worker.write_npz(out_path, dates=list(dates), returns=r, n_trades=400, sharpe=None,
-                         elapsed_s=1.0, params=params, engine_sharpe=a / 1000.0,
+                         elapsed_s=900.0, params=params, engine_sharpe=a / 1000.0,
                          parity_ok=(a != excluded_a), status=None)
         return True
     return runner
@@ -1296,3 +1296,86 @@ def test_confirm_stores_code_sha_and_space_fingerprint(aenv):
     assert res["decision"] == "applied"
     sp = [e for e in aenv["events"] if not isinstance(e, str) and e[0] == "set_params"][-1]
     assert sp[3]["code_sha"] == "sha-strat" and sp[3]["space_fingerprint"] == "fp-space"
+
+
+# ── F6: budget re-estimate, failure markers, double truncation ─────────────
+def _timed_writer(worker, calls, elapsed):
+    def runner(plan, params, out_path, timeout_s=None):
+        calls.append(params["a"])
+        worker.write_npz(out_path, dates=["2026-01-02"], returns=[0.0], n_trades=50, sharpe=0.1,
+                         elapsed_s=elapsed, params=params, engine_sharpe=0.2, parity_ok=True)
+        return True
+    return runner
+
+
+def test_reestimate_after_variant0_trims_keeps_order(worker, tmp_path):
+    calls = []
+    p = dict(_plan(n=10), budget_mins=100, est_minutes_per_run=5.0)
+    res = ps.run_variants(p, cache_dir=tmp_path, runner=_timed_writer(worker, calls, 25 * 60))
+    assert calls == [1, 2, 3, 4] and len(res) == 4 and p["variants"] == [{"a": i} for i in range(1, 5)]
+    assert p["est_minutes_per_run"] == 25.0 and p["retrimmed"] and p["n_planned"] == 4
+
+
+def test_reestimate_uses_cached_variant0_and_never_drops_baseline(worker, tmp_path):
+    calls = []
+    p = dict(_plan(n=6), budget_mins=10, baseline_idx=1)
+    ps.run_variants(dict(p, variants=p["variants"][:1]), cache_dir=tmp_path,
+                    runner=_timed_writer(worker, calls, 60 * 60))
+    calls.clear()
+    res = ps.run_variants(p, cache_dir=tmp_path, runner=_timed_writer(worker, calls, 60))
+    assert len(res) == 2 and calls == [2]                # v0 cached (60 min) ⇒ keep v0 + baseline
+
+
+def test_reestimate_faster_never_grows_list(worker, tmp_path):
+    calls = []
+    p = dict(_plan(n=4), budget_mins=300)
+    ps.run_variants(p, cache_dir=tmp_path, runner=_timed_writer(worker, calls, 30))
+    assert calls == [1, 2, 3, 4] and not p.get("retrimmed")
+
+
+def test_search_retrimmed_below_min_is_insufficient_budget(penv, tmp_path, worker):
+    calls = []
+    res = ps.search_strategy(FakeConn(), SID, cfg={"cache_dir": tmp_path, "n_variants": 16,
+                                                   "budget_mins": 100},
+                             runner=_timed_writer(worker, calls, 40 * 60))
+    assert res["decision"] == "insufficient_budget" and not res.get("superseded")
+    assert "re-estimated after variant 0" in res["reasons"][-1] and len(calls) == 2
+
+
+def test_failed_variant_marker_and_no_third_attempt(worker, tmp_path):
+    calls = []
+    p = _plan(n=3)
+    for _ in range(3):
+        res = ps.run_variants(p, cache_dir=tmp_path, runner=_writer(worker, calls, fail={2}))
+        assert res[1] is None
+    assert calls.count(2) == 2 and calls.count(1) == 1 and calls.count(3) == 1
+    m = ps._fail_marker(ps.cache_path(p, {"a": 2}, tmp_path))
+    assert ps._read_json(m)["attempts"] == 2
+
+
+def test_failed_once_then_success_clears_marker(worker, tmp_path):
+    calls = []
+    p = _plan(n=2)
+    ps.run_variants(p, cache_dir=tmp_path, runner=_writer(worker, calls, fail={2}))
+    m = ps._fail_marker(ps.cache_path(p, {"a": 2}, tmp_path))
+    assert m.exists()
+    res = ps.run_variants(p, cache_dir=tmp_path, runner=_writer(worker, calls))
+    assert res[1] is not None and not m.exists()
+
+
+def test_second_truncation_same_cache_dir_is_terminal(penv, monkeypatch, tmp_path, worker):
+    t = _clock(monkeypatch, 0)
+    base = _series_writer(worker, lambda pr: None)
+
+    def runner(plan, params, out_path, timeout_s=None):
+        t["now"] += 15 * 60
+        return base(plan, params, out_path)
+    cfg = {"cache_dir": tmp_path, "n_variants": 16, "budget_mins": 300}
+    r1 = ps.search_strategy(FakeConn(), SID, cfg=dict(cfg, deadline=t["now"] + 40 * 60),
+                            runner=runner)
+    assert r1["decision"] == "insufficient_budget" and r1["superseded"] is True
+    r2 = ps.search_strategy(FakeConn(), SID, cfg=dict(cfg, deadline=t["now"] + 40 * 60),
+                            runner=runner)
+    assert r2["decision"] == "insufficient" and not r2.get("superseded")
+    assert "budget_exhausted_twice" in r2["reasons"]
+    assert any("budget_truncated" in r for r in r2["reasons"])      # the CLI batch still stops

@@ -738,40 +738,123 @@ def default_runner(plan: dict, params: dict, out_path, *, timeout_s: int = VARIA
                 pass
 
 
+MAX_VARIANT_ATTEMPTS = 2
+
+
+def _fail_marker(path):
+    from pathlib import Path
+    path = Path(path)
+    return path.with_name(path.name[:-len(".npz")] + ".fail.json")
+
+
+def _read_json(path) -> dict:
+    try:
+        with open(path) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json(path, obj: dict) -> None:
+    import os
+    from pathlib import Path
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _reestimate(plan: dict, s, done: int) -> None:
+    """After variant 0: est_minutes_per_run from its own elapsed_s and the
+    planned list re-trimmed to the budget (order kept; never below what is
+    finished, nor below the baseline)."""
+    if s is None or not plan.get("budget_mins"):
+        return
+    try:
+        el = float(s.get("elapsed_s"))
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(el) or el <= 0:
+        return
+    est = max(el / 60.0, 1.0)
+    n = int(math.floor(float(plan["budget_mins"]) / est))
+    keep = max(done, int(plan.get("baseline_idx") or 0) + 1, min(len(plan["variants"]), n))
+    old_est = plan.get("est_minutes_per_run")
+    plan["est_minutes_per_run"] = est
+    if keep < len(plan["variants"]):
+        plan["n_planned"] = keep
+        _log(f"{plan['strategy_id']}: variant 0 took {est:.1f} min (plan {old_est} min) — "
+             f"trimming {len(plan['variants'])} -> {keep} variants for the "
+             f"{plan['budget_mins']}-min budget")
+        plan["variants"] = list(plan["variants"][:keep])
+        plan["retrimmed"] = True
+
+
 def run_variants(plan: dict, *, cache_dir, runner=None, window_hit=None, deadline=None) -> list:
     """One series dict (or None) per plan variant, serially. Cached variants
     are loaded. Before each uncached variant: window_hit(WINDOW_LEAD_MIN) ⇒
     SearchInterrupted('window'); less than one est_minutes_per_run left
     before `deadline` (time.monotonic() seconds) ⇒ SearchInterrupted
-    ('deadline'). Either carries the finished series; finished variants stay
-    cached for the retry."""
+    ('deadline'); another backtest keeping the box busy ⇒
+    SearchInterrupted('backtest_busy'). Each carries the finished series;
+    finished variants stay cached for the retry. After variant 0 the
+    estimate is re-derived from its elapsed_s and plan['variants'] re-trimmed
+    (MUTATES the plan). A variant that failed MAX_VARIANT_ATTEMPTS times
+    (`<key>.fail.json`) is not run again (None = excluded column)."""
+    import os
     import time
     runner = runner or default_runner
-    est_s = float(plan.get("est_minutes_per_run") or DEFAULT_EST_MINUTES) * 60.0
     out = []
-    for i, params in enumerate(plan["variants"]):
+    i = 0
+    while i < len(plan["variants"]):
+        params = plan["variants"][i]
+        est_s = float(plan.get("est_minutes_per_run") or DEFAULT_EST_MINUTES) * 60.0
         path = cache_path(plan, params, cache_dir)
         s = load_cached(path, params)
-        if s is not None:
-            out.append(s)
-            continue
-        if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
-            raise SearchInterrupted("window", i, out)
-        if deadline is not None and deadline - time.monotonic() < est_s:
-            raise SearchInterrupted("deadline", i, out)
-        if wait_until_idle():
-            raise SearchInterrupted("backtest_busy", i, out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            ok = runner(plan, params, path, timeout_s=VARIANT_TIMEOUT_S)
-        except Exception as e:  # noqa: BLE001
-            _log(f"{plan['strategy_id']}: variant {i} runner raised ({type(e).__name__}: {e})")
-            ok = False
-        s = load_cached(path, params) if ok else None
         if s is None:
-            _log(f"{plan['strategy_id']}: variant {i} failed {_canon(params)}")
+            marker = _fail_marker(path)
+            attempts = int(_read_json(marker).get("attempts") or 0)
+            if attempts >= MAX_VARIANT_ATTEMPTS:
+                _log(f"{plan['strategy_id']}: variant {i} failed {attempts}x before; excluded "
+                     f"{_canon(params)}")
+            else:
+                if window_hit is not None and window_hit(WINDOW_LEAD_MIN):
+                    raise SearchInterrupted("window", i, out)
+                if deadline is not None and deadline - time.monotonic() < est_s:
+                    raise SearchInterrupted("deadline", i, out)
+                if wait_until_idle():
+                    raise SearchInterrupted("backtest_busy", i, out)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    ok = runner(plan, params, path, timeout_s=VARIANT_TIMEOUT_S)
+                except Exception as e:  # noqa: BLE001
+                    _log(f"{plan['strategy_id']}: variant {i} runner raised "
+                         f"({type(e).__name__}: {e})")
+                    ok = False
+                s = load_cached(path, params) if ok else None
+                if s is None:
+                    _log(f"{plan['strategy_id']}: variant {i} failed {_canon(params)}")
+                    try:
+                        _write_json(marker, {"attempts": attempts + 1, "params": _py(params)})
+                    except Exception as e:  # noqa: BLE001
+                        _log(f"failure marker not written ({e})")
+                elif attempts:
+                    try:
+                        os.unlink(marker)
+                    except OSError:
+                        pass
         out.append(s)
+        if i == 0:
+            _reestimate(plan, s, len(out))
+        i += 1
     return out
+
+
+def _truncations_path(plan: dict, cache_dir):
+    return cache_path(plan, {}, cache_dir).parent / "truncations.json"
 
 
 def _representative(s) -> bool:
@@ -821,26 +904,48 @@ def search_strategy(conn, strategy_id: str, *, cfg: dict, runner=None, window_hi
             "incumbent": p.get("incumbent")}
     if p["decision"]:
         return _done({**base, **meta, "decision": p["decision"], "reasons": list(p["reasons"])})
-    variants, extra = p["variants"], []
+    extra = []
+    cdir = cfg.get("cache_dir") or default_cache_dir()
     try:
-        series = run_variants(p, cache_dir=cfg.get("cache_dir") or default_cache_dir(),
+        series = run_variants(p, cache_dir=cdir,
                               runner=runner, window_hit=window_hit, deadline=deadline)
+        variants = p["variants"]
     except SearchInterrupted as e:
+        variants = p["variants"]
         if e.reason in ("window", "backtest_busy"):
             return _done({**base, **meta, "decision": "interrupted", "superseded": True,
                           "reasons": [f"interrupted:{e.reason} after {e.done} variant(s)"]})
         series, variants = e.series, variants[:e.done]
         n_ok = sum(1 for x in series if _usable(x) and _representative(x))
         if n_ok < MIN_VARIANTS:
+            why = (f"budget_truncated after {e.done} variant(s): "
+                   f"{n_ok} usable < {MIN_VARIANTS}")
+            tpath = _truncations_path(p, cdir)
+            n_trunc = int(_read_json(tpath).get("count") or 0) + 1
+            try:
+                _write_json(tpath, {"count": n_trunc})
+            except Exception as e2:  # noqa: BLE001
+                _log(f"truncation marker not written ({e2})")
+            if n_trunc >= 2:
+                # terminal: the same cache dir was cut short twice — a live row,
+                # the backlog no longer retries this primary run
+                return _done({**base, **meta, "decision": "insufficient",
+                              "n_variants": len(variants), "n_usable": n_ok,
+                              "reasons": [why, "budget_exhausted_twice"]})
             # superseded: the finished variants are cached, the backlog retries
             # (only the PLAN-stage insufficient_budget is a live row)
             return _done({**base, **meta, "decision": "insufficient_budget",
                           "superseded": True,
                           "n_variants": len(variants), "n_usable": n_ok,
-                          "reasons": [f"budget_truncated after {e.done} variant(s): "
-                                      f"{n_ok} usable < {MIN_VARIANTS}"]})
+                          "reasons": [why]})
         extra.append(f"budget_truncated after {e.done} of {len(p['variants'])} variant(s)")
     meta["n_variants"] = len(variants)
+    meta["est_minutes_per_run"] = p["est_minutes_per_run"]
+    if p.get("retrimmed") and len(variants) < MIN_VARIANTS:
+        return _done({**base, **meta, "decision": "insufficient_budget",
+                      "reasons": extra + [f"re-estimated after variant 0: n={len(variants)}<"
+                                          f"{MIN_VARIANTS} (budget {p.get('budget_mins')} min / "
+                                          f"{p['est_minutes_per_run']:.1f} min per run)"]})
     eng = [None if x is None else x.get("engine_sharpe") for x in series]
     meta["variant_sharpes_engine"] = eng
     meta["variant_sharpes_rebuilt"] = [None if x is None else x.get("sharpe") for x in series]
