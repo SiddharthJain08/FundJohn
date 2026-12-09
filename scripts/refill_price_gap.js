@@ -103,7 +103,9 @@
  * See the block comment above runSnapshotRepair(). Default is still a dry run.
  *   node scripts/refill_price_gap.js --source alpaca-snapshot                       # dry run: key counts per date
  *   node scripts/refill_price_gap.js --source alpaca-snapshot --from 2026-12-07 --to 2026-12-08 --apply
- *   node scripts/refill_price_gap.js --source alpaca-snapshot --apply --deadline 12:00 [--batch-dates 10] [--skip-fmp] [--report FILE]
+ *   node scripts/refill_price_gap.js --source alpaca-snapshot --apply [--deadline 12:00] [--batch-dates 10] [--skip-fmp] [--report FILE] [--exceptions FILE] [--allow-rth]
+ *     (--deadline here = NEXT occurrence of HH:MM UTC, default 12:00, capped at the next
+ *      Mon–Fri 09:00 ET; --apply refuses to start Mon–Fri 09:00–17:45 ET without --allow-rth)
  *   node scripts/refill_price_gap.js --source alpaca-snapshot --master-dir /root/openclaw/data/master   # dry run from a worktree
  */
 
@@ -171,9 +173,12 @@ function parseArgs(argv) {
     if (!Number.isFinite(wm)) throw new Error('--write-margin must be a number of minutes');
     return {
       source, from, to, apply, dryRun: !apply,
-      deadline: String(arg('deadline', '19:30')),
+      // Next occurrence of HH:MM UTC (rolls to tomorrow — see repairStopAt):
+      // start after the EOD collect, stop well before the next session.
+      deadline: String(arg('deadline', '12:00')),
       writeMarginMs: Math.max(1, wm) * 60_000,
       batchDates, masterDir, report: arg('report', null), skipFmp: has('skip-fmp'),
+      allowRth: has('allow-rth'), exceptions: arg('exceptions', null),
     };
   }
 
@@ -711,12 +716,21 @@ async function run(opts, deps = {}) {
 // fenced accordingly:
 //   * selection = exactly the (ticker, date) keys whose stored source is the
 //     snapshot label right now (bounded read, src/data/snapshot_bars.py);
-//   * only a returned bar whose key is in that set reaches the store buffer
-//     (wrapKeySetUpsert) — a neighbouring date can never be overwritten;
+//   * SPLIT HOLD: a key whose ticker has a forward/reverse split or stock
+//     dividend with key_date < ex_date <= today is NOT selected. Bars are
+//     stored split-adjusted as of the day they were fetched
+//     (docs/reference/sp7-adjustment-convention.md §4); a bar fetched today for
+//     a pre-split date comes back on the post-split basis while its stored
+//     neighbours are on the old one (SNDK 8-for-1 on 2026-11-20: stored 06-08
+//     close 1642.00, a refetched 06-09 would be ≈ 205.8). Those keys wait for
+//     the audited supersede re-backfill and are listed under `split_held`;
+//   * BASIS BACKSTOP (heldByBasis): whatever the split tables miss, a fetched
+//     bar is refused unless it is compatible with the stored snapshot it would
+//     replace — a final daily bar's range must contain the intraday snapshot;
+//   * only a returned bar whose key is in the selected set reaches the store
+//     buffer (wrapKeySetUpsert) — a neighbouring date can never be overwritten;
 //   * no deletes: a key the provider has no bar for keeps its snapshot row and
-//     is listed in the report (`left_keys`). Many of those are days the name
-//     did not trade — the snapshot filed the previous session's bar under the
-//     new date — so no final bar exists for them;
+//     is listed in the report (`left_keys`);
 //   * same client, feed and adjustment as the EOD collect: equities through
 //     collector.fillPricesAlpacaBatch (multi-bars, 1Day, --adjustment split,
 //     --feed sip → source 'alpaca'), crypto through fillPricesAlpacaCrypto
@@ -724,6 +738,10 @@ async function run(opts, deps = {}) {
 //     their snapshot rows came from an FMP quote and are never sent to Alpaca);
 //   * one flush per BATCH of dates (--batch-dates, default 10 ≈ 50k rows): each
 //     flush rewrites the whole master (tmp + os.replace) and the hive year part;
+//   * keys that legitimately keep their snapshot row (split_held, basis_held,
+//     no_bar) are recorded in a durable exceptions file that the
+//     `snapshot_bars_stale` system check subtracts and the collector's snapshot
+//     self-heal skips (no_bar);
 //   * idempotent / resumable with no checkpoint: a re-run selects whatever is
 //     still snapshot-sourced.
 function classifySnapshotTicker(ticker) {
@@ -739,10 +757,52 @@ function _plusDays(iso, n) {
   return new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86400_000).toISOString().slice(0, 10);
 }
 
+function _etParts(ms) {
+  const d = new Date(ms);
+  const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(d);
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', hour12: false, weekday: 'short', hour: '2-digit', minute: '2-digit',
+  }).formatToParts(d).map((p) => [p.type, p.value]));
+  return { date, weekday: parts.weekday, hhmm: `${parts.hour === '24' ? '00' : parts.hour}:${parts.minute}` };
+}
+
+// The hours in which something else writes prices.parquet: intraday snapshots
+// during RTH and the 16:15 ET EOD collect (≈ 70 min). A replace flush holds the
+// master's file lock for the whole rewrite; a collector that waits on it longer
+// than 30 s fails its cycle. Mon–Fri 09:00–17:45 ET.
+const PRICE_WRITE_WINDOW_ET = ['09:00', '17:45'];
+function inPriceWriteWindow(ms) {
+  const { weekday, hhmm } = _etParts(ms);
+  if (weekday === 'Sat' || weekday === 'Sun') return false;
+  return hhmm >= PRICE_WRITE_WINDOW_ET[0] && hhmm < PRICE_WRITE_WINDOW_ET[1];
+}
+
+// Next instant (strictly after `ms`) at which the price-write window opens.
+function nextPriceWriteWindowStart(ms) {
+  for (let k = 0; k <= 8; k++) {
+    const day = new Date(ms + k * 86400_000);
+    for (const utcHour of [13, 14]) { // 09:00 ET is 13:00Z (EDT) or 14:00Z (EST)
+      const cand = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), utcHour, 0, 0);
+      const p = _etParts(cand);
+      if (cand > ms && p.hhmm === PRICE_WRITE_WINDOW_ET[0] && p.weekday !== 'Sat' && p.weekday !== 'Sun') return cand;
+    }
+  }
+  return ms + 86400_000;
+}
+
+// Repair-mode stop time: the NEXT occurrence of --deadline HH:MM UTC (this mode
+// is meant to start in the evening and run overnight, so unlike the gap mode
+// the deadline rolls to tomorrow), capped at the next price-write window.
+function repairStopAt(deadlineStr, ms) {
+  let stop = deadlineTs(deadlineStr, ms);
+  if (stop <= ms) stop += 86400_000;
+  return Math.min(stop, nextPriceWriteWindowStart(ms));
+}
+
 // byDate: { date: [tickers] } → dates (sorted), per-date tickers by class,
 // per-ticker date spans for the per-ticker providers, and class counts.
 function planSnapshotRepair(byDate) {
-  const dates = Object.keys(byDate).sort();
+  const dates = Object.keys(byDate).filter((d) => byDate[d].length).sort();
   const perDate = {};
   const counts = { equity: 0, crypto: 0, fmp: 0, futures: 0, total: 0 };
   const spans = { crypto: {}, fmp: {} };
@@ -764,19 +824,82 @@ function planSnapshotRepair(byDate) {
   return { dates, perDate, counts, spans };
 }
 
-// Bounded reader (real I/O — tests stub it): three columns, source + date
-// filter, streamed. layout: 'auto' (hive when at least as new as the file),
-// 'file', 'hive'.
-function readSnapshotKeys({ from, to, masterDir, layout = 'auto', root = ROOT, pythonBin = PYTHON_BIN }) {
+// SPLIT HOLD (pure). splits: { ticker: [{ex_date, ratio, source}] } in universe
+// form. → { byDate (selection without the held keys), held: [{ticker, date,
+// ex_date, ratio, source}] }. A key is held when key_date < ex_date <= today;
+// with several such events the LATEST is reported.
+function applySplitHold(byDate, splits, today) {
+  const out = {};
+  const held = [];
+  for (const [d, tickers] of Object.entries(byDate || {})) {
+    out[d] = [];
+    for (const t of tickers) {
+      const evs = (splits && (splits[t] || splits[String(t).replace('.', '-')])) || [];
+      let hit = null;
+      for (const e of evs) {
+        if (d < e.ex_date && e.ex_date <= today && (!hit || e.ex_date > hit.ex_date)) hit = e;
+      }
+      if (hit) held.push({ ticker: t, date: d, ex_date: hit.ex_date, ratio: hit.ratio, source: hit.source });
+      else out[d].push(t);
+    }
+  }
+  return { byDate: out, held };
+}
+
+// BASIS BACKSTOP (pure). stored = [high, low, close] of the snapshot row a
+// fetched bar would replace; bar = the fetched daily bar. Returns null (ok) or
+// the name of the rule that holds it. The snapshot is a prefix of the session,
+// so on the same price basis the final bar's range CONTAINS the snapshot's.
+//   range_miss — [low, high] misses the stored snapshot close by more than 5 %
+//                (tolerance for feed differences: the snapshot is the CLI's
+//                default feed, the bar is SIP);
+//   high_below — high < 0.65 × snapshot high;   low_above — low > 1.5 × snapshot low;
+//   close_dev  — close more than ±35 % from the snapshot close, UNLESS the bar's
+//                range contains the snapshot's whole [low, high] (within 5 %):
+//                then the move happened after the snapshot on the same basis.
+// Measured on real final bars vs the stored snapshots (2026-06-11, 08-05, 12-08;
+// 11,362 keys after the split hold): close deviation p99 3–9 %, max 36.4 % (GNLX
+// 12-08, 2.42 → 1.54 with the session range 1.07–2.57 containing the snapshot —
+// legitimate, hence the exemption); 4 holds, all range_miss — SUPN on both
+// dates at a constant ≈ 0.84× (a basis change the split tables do not carry),
+// DGZ and MSC 08-05 (final range 9 % below the stored close).
+// A 2-for-1 fails close_dev/high_below; a 3-for-2, 5-for-4 or small reverse
+// split that stays inside ±35 % fails range_miss.
+const BASIS_RULES = { closeDev: 0.35, highMin: 0.65, lowMax: 1.5, contain: 0.05 };
+function basisHoldReason(stored, bar) {
+  if (!stored) return null;
+  const [sh, sl, sc] = stored;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+  const h = num(bar.h ?? bar.high);
+  const l = num(bar.l ?? bar.low);
+  const c = num(bar.c ?? bar.close);
+  const SH = num(sh); const SL = num(sl); const SC = num(sc);
+  const lo = l ? l * (1 - BASIS_RULES.contain) : null;
+  const hi = h ? h * (1 + BASIS_RULES.contain) : null;
+  if (SC && lo && hi && (SC > hi || SC < lo)) return 'range_miss';
+  if (SH && h && h < SH * BASIS_RULES.highMin) return 'high_below';
+  if (SL && l && l > SL * BASIS_RULES.lowMax) return 'low_above';
+  if (SC && c && Math.abs(c / SC - 1) > BASIS_RULES.closeDev) {
+    const containsSnapshotRange = SH && SL && lo && hi && SL >= lo && SH <= hi;
+    if (!containsSnapshotRange) return 'close_dev';
+  }
+  return null;
+}
+
+// Bounded reader (real I/O — tests stub it): streamed columns, source + date
+// filter. layout: 'auto' (hive when at least as new as the file), 'file', 'hive'.
+function readSnapshotKeys({ from, to, masterDir, layout = 'auto', withOhlc = false, withSplits = false, root = ROOT, pythonBin = PYTHON_BIN }) {
   const { spawnSync } = require('child_process');
   const args = [path.join(root, 'src', 'data', 'snapshot_bars.py'), '--source', SNAPSHOT_SOURCE, '--layout', layout];
   if (from) args.push('--from', from);
   if (to) args.push('--to', to);
   if (masterDir) args.push('--master-dir', masterDir);
+  if (withOhlc) args.push('--with-ohlc');
+  if (withSplits) args.push('--with-splits');
   const r = spawnSync(pythonBin, args, {
     cwd: root,
     env: { ...process.env, PYTHONPATH: root },
-    maxBuffer: 256 * 1024 * 1024,
+    maxBuffer: 512 * 1024 * 1024,
     encoding: 'utf8',
   });
   if (r.error) throw r.error;
@@ -784,22 +907,32 @@ function readSnapshotKeys({ from, to, masterDir, layout = 'auto', root = ROOT, p
   return JSON.parse(r.stdout);
 }
 
-// Only bars whose (ticker, date) is in `keySet` reach the store buffer.
-function wrapKeySetUpsert(store, keySet) {
+// Only bars whose (ticker, date) is in `keySet` reach the store buffer, and —
+// when `stored` (Map key → [high, low, close]) is given — only bars that pass
+// the basis backstop. Refused bars are kept in `held` for the report.
+function wrapKeySetUpsert(store, keySet, stored = null) {
   const original = store.upsertPrices;
   let dropped = 0;
   const accepted = new Set();
+  const held = new Map(); // key → { rule, stored, fetched }
   store.upsertPrices = async function keySetUpsertPrices(ticker, bars, source) {
     const keep = [];
     for (const b of bars || []) {
       const d = _deriveBarDate(b);
       const k = d === null ? null : `${ticker}|${String(d).slice(0, 10)}`;
-      if (k !== null && keySet.has(k)) { keep.push(b); accepted.add(k); } else dropped++;
+      if (k === null || !keySet.has(k)) { dropped++; continue; }
+      const rule = stored ? basisHoldReason(stored.get(k), b) : null;
+      if (rule) {
+        held.set(k, { rule, stored: stored.get(k), fetched: [b.h ?? b.high ?? null, b.l ?? b.low ?? null, b.c ?? b.close ?? null] });
+        continue;
+      }
+      keep.push(b);
+      accepted.add(k);
     }
     if (!keep.length) return 0;
     return original.call(store, ticker, keep, source);
   };
-  return { restore() { store.upsertPrices = original; }, dropped: () => dropped, accepted };
+  return { restore() { store.upsertPrices = original; }, dropped: () => dropped, accepted, held };
 }
 
 function _keySet(byDate) {
@@ -808,20 +941,51 @@ function _keySet(byDate) {
   return out;
 }
 
+// ── Exceptions file ─────────────────────────────────────────────────────────
+// Keys that legitimately KEEP their snapshot row, with the reason:
+//   split_held — waits for the supersede re-backfill;
+//   basis_held — the provider's bar is on another price basis than the row;
+//   no_bar     — the provider has no daily bar for that ticker/date.
+// Read by the `snapshot_bars_stale` system check (subtracted, counted apart)
+// and by the collector's snapshot self-heal (no_bar keys are not re-requested
+// every day). Runtime state beside the snapshot sentinel under output/;
+// OPENCLAW_SNAPSHOT_EXCEPTIONS overrides. Merged across runs, tmp + rename.
+function exceptionsPath(env = process.env) {
+  return env.OPENCLAW_SNAPSHOT_EXCEPTIONS || path.join(ROOT, 'output', 'snapshot_bar_exceptions.json');
+}
+
+function loadExceptions(file) {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return { version: 1, keys: (j && typeof j.keys === 'object' && j.keys) || {} };
+  } catch (e) {
+    if (e.code === 'ENOENT') return { version: 1, keys: {} };
+    throw new Error(`exceptions file ${file} is unreadable (${e.message}) — fix or move it; refusing to overwrite`);
+  }
+}
+
+function saveExceptions(file, data, nowMs) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ version: 1, updated_at: new Date(nowMs).toISOString(), keys: data.keys }));
+  fs.renameSync(tmp, file);
+}
+
 async function runSnapshotRepair(opts, deps = {}) {
   const now = deps.now || (() => Date.now());
   const masterDir = opts.masterDir || deps.masterDir || path.dirname(deps.pricesPath || PRICES_PATH);
   const pricesPath = path.join(masterDir, 'prices.parquet');
   const readKeys = deps.readKeys || ((a) => readSnapshotKeys({ ...a, masterDir }));
   const writeMarginMs = deps.writeMarginMs ?? opts.writeMarginMs ?? DEFAULT_WRITE_MARGIN_MS;
+  const today = _etParts(now()).date;
 
-  const STOP_AT = deadlineTs(opts.deadline, now());
-  if (!opts.dryRun && now() >= STOP_AT) {
+  if (!opts.dryRun && !opts.allowRth && inPriceWriteWindow(now())) {
     throw new Error(
-      `deadline ${opts.deadline} UTC has already passed for today — refusing to start ` +
-        `(a rollover to tomorrow would risk running through the collect/fleet window)`
+      `inside the price-write window (Mon–Fri ${PRICE_WRITE_WINDOW_ET[0]}–${PRICE_WRITE_WINDOW_ET[1]} ET: intraday snapshots + EOD collect) — ` +
+        `a replace flush would hold the master lock against them. Run it after the collect, or pass --allow-rth.`
     );
   }
+  const STOP_AT = repairStopAt(opts.deadline, now());
   if (!deps.skipPreflight) {
     if (!fs.existsSync(pricesPath)) throw new Error(`prices master not found at ${pricesPath} — refusing to run (wrong ROOT / worktree? pass --master-dir for a dry run)`);
     const sz = fs.statSync(pricesPath).size;
@@ -829,25 +993,41 @@ async function runSnapshotRepair(opts, deps = {}) {
   }
 
   console.log(`[repair] master: ${pricesPath}`);
-  console.log(`[repair] select: source='${SNAPSHOT_SOURCE}' window ${opts.from || '(open)'} .. ${opts.to || '(open)'} | mode ${opts.dryRun ? 'DRY-RUN' : 'APPLY'}`);
+  console.log(`[repair] select: source='${SNAPSHOT_SOURCE}' window ${opts.from || '(open)'} .. ${opts.to || '(open)'} | mode ${opts.dryRun ? 'DRY-RUN' : 'APPLY'}` +
+    `${opts.dryRun ? '' : ` | stop at ${new Date(STOP_AT).toISOString()}`}`);
 
-  const sel = readKeys({ from: opts.from, to: opts.to, layout: 'auto' });
-  const plan = planSnapshotRepair(sel.by_date || {});
-  const selectedKeys = _keySet(sel.by_date);
+  const sel = readKeys({ from: opts.from, to: opts.to, layout: 'auto', withSplits: true, withOhlc: !opts.dryRun });
+  const found = _keySet(sel.by_date).size;
+  const hold = applySplitHold(sel.by_date || {}, sel.splits || {}, today);
+  const plan = planSnapshotRepair(hold.byDate);
+  const selectedKeys = _keySet(hold.byDate);
   const selected = selectedKeys.size;
+  const splitHeldByDate = {};
+  for (const h of hold.held) splitHeldByDate[h.date] = (splitHeldByDate[h.date] || 0) + 1;
+  const allDates = Object.keys(sel.by_date || {}).sort();
+
   console.log(`[repair] reader: layout=${sel.layout} | peak RSS ${sel.peak_rss_kb} KB | master rows ${sel.total_rows}`);
-  for (const d of plan.dates) {
-    const r = plan.perDate[d];
+  for (const d of allDates) {
+    const r = plan.perDate[d] || { equity: [], crypto: [], fmp: [], futures: [] };
     console.log(`[repair]   ${d}  equity=${r.equity.length}  crypto=${r.crypto.length}  index_fx=${r.fmp.length}` +
-      `${r.futures.length ? `  futures=${r.futures.length}` : ''}  total=${sel.by_date[d].length}`);
+      `${r.futures.length ? `  futures=${r.futures.length}` : ''}  selected=${hold.byDate[d].length}  split_held=${splitHeldByDate[d] || 0}`);
   }
   const estCalls = plan.dates.reduce((a, d) => a + Math.ceil(plan.perDate[d].equity.length / 200), 0)
     + Object.keys(plan.spans.crypto).length + (opts.skipFmp ? 0 : Object.keys(plan.spans.fmp).length);
   console.log(
-    `[repair] selected=${selected} on ${plan.dates.length} date(s): equity=${plan.counts.equity} crypto=${plan.counts.crypto} ` +
-      `index_fx=${plan.counts.fmp} futures=${plan.counts.futures} | est. provider calls ${estCalls} | ` +
-      `flushes ${Math.ceil(plan.dates.length / opts.batchDates)}`
+    `[repair] snapshot keys found=${found} | split_held=${hold.held.length} | selected=${selected} on ${plan.dates.length} date(s): ` +
+      `equity=${plan.counts.equity} crypto=${plan.counts.crypto} index_fx=${plan.counts.fmp} futures=${plan.counts.futures} | ` +
+      `est. provider calls ${estCalls} | flushes ${Math.ceil(plan.dates.length / opts.batchDates)}`
   );
+  if (hold.held.length) {
+    const byT = new Map();
+    for (const h of hold.held) { const e = byT.get(h.ticker) || { n: 0, ex: h.ex_date, ratio: h.ratio }; e.n++; byT.set(h.ticker, e); }
+    console.log(`[repair] split_held: ${hold.held.length} key(s) on ${byT.size} ticker(s) have a split ex-date after the key date (as of ${today}) — NOT selected, left for the supersede re-backfill: ` +
+      [...byT.entries()].sort().map(([t, e]) => `${t}(${e.n}; ex ${e.ex} ${e.ratio})`).join(', '));
+  }
+  console.log(`[repair] basis backstop: active in --apply (needs fetched bars) — holds a bar when [low, high] misses the stored snapshot close by > ${BASIS_RULES.contain * 100}%, ` +
+    `high < ${BASIS_RULES.highMin}× snapshot high, low > ${BASIS_RULES.lowMax}× snapshot low, or close deviates > ${BASIS_RULES.closeDev * 100}% ` +
+    `without the bar's range containing the snapshot's range`);
   if (plan.counts.fmp) {
     console.log(`[repair] index/forex: ${plan.counts.fmp} key(s) on ${Object.keys(plan.spans.fmp).length} ticker(s) ` +
       `(${Object.keys(plan.spans.fmp).join(', ')}) — written from an FMP quote, right source = FMP historical-price-eod ('fmp'); ` +
@@ -856,12 +1036,8 @@ async function runSnapshotRepair(opts, deps = {}) {
   if (plan.counts.futures) console.log(`[repair] futures: ${plan.counts.futures} key(s) — no provider, left as-is`);
 
   if (opts.dryRun) {
-    console.log('[repair] DRY RUN — nothing fetched, nothing written (no report file either).');
-    return { dryRun: true, selected, plan };
-  }
-  if (selected === 0) {
-    console.log('[repair] nothing to do.');
-    return { dryRun: false, selected: 0, replaced: 0, left: 0, errors: 0, byDate: {}, hiveOnlyLeft: 0, droppedOutOfSet: 0 };
+    console.log('[repair] DRY RUN — nothing fetched, nothing written (no report, no exceptions file).');
+    return { dryRun: true, found, selected, splitHeld: hold.held.length, splitHeldKeys: hold.held, plan };
   }
 
   // ---- apply path ----
@@ -876,6 +1052,16 @@ async function runSnapshotRepair(opts, deps = {}) {
         'replace would land in prices.parquet only and hive readers would keep the partial bars. Refusing.'
     );
   }
+  const excFile = deps.exceptionsPath || opts.exceptions || exceptionsPath();
+  const exceptions = loadExceptions(excFile); // before any fetch: an unreadable file must stop the run early
+
+  const stored = new Map();
+  for (const [d, m] of Object.entries(sel.ohlc || {})) for (const [t, v] of Object.entries(m)) stored.set(`${t}|${d}`, v);
+  const unchecked = [...selectedKeys].filter((k) => !stored.has(k)).length;
+  if (unchecked) {
+    throw new Error(`[repair] ${unchecked} selected key(s) have no stored snapshot values to check a fetched bar against — refusing to replace blind.`);
+  }
+
   const store = deps.store || require(path.join(ROOT, 'src/pipeline/store'));
   const collector = deps.collector || require(path.join(ROOT, 'src/pipeline/collector'));
   const FETCH_CUTOFF = STOP_AT - writeMarginMs;
@@ -885,7 +1071,10 @@ async function runSnapshotRepair(opts, deps = {}) {
   let totalCalls = 0;
   let stoppedOnDeadline = false;
   let flushes = 0;
-  const guard = wrapKeySetUpsert(store, selectedKeys);
+  const erroredTickers = new Set();
+  const attemptedDates = new Set();
+  let perTickerAttempted = false;
+  const guard = wrapKeySetUpsert(store, selectedKeys, stored);
   const t0 = now();
   try {
     for (let i = 0; i < plan.dates.length; i += opts.batchDates) {
@@ -898,13 +1087,13 @@ async function runSnapshotRepair(opts, deps = {}) {
       if (i === 0) {
         for (const [ticker, sp] of Object.entries(plan.spans.crypto)) {
           try { await collector.fillPricesAlpacaCrypto(ticker, sp.from, _plusDays(sp.to, 1)); totalCalls++; } catch (e) {
-            errors++; console.warn(`[repair] ${ticker} (crypto): ${String(e.message || e).slice(0, 150)}`);
+            errors++; erroredTickers.add(ticker); console.warn(`[repair] ${ticker} (crypto): ${String(e.message || e).slice(0, 150)}`);
           }
         }
         if (!opts.skipFmp) {
           for (const [ticker, sp] of Object.entries(plan.spans.fmp)) {
             try { await collector.fillPricesFmpHistorical(ticker, sp.from, sp.to); totalCalls++; } catch (e) {
-              errors++; console.warn(`[repair] ${ticker} (index/forex): ${String(e.message || e).slice(0, 150)}`);
+              errors++; erroredTickers.add(ticker); console.warn(`[repair] ${ticker} (index/forex): ${String(e.message || e).slice(0, 150)}`);
             }
           }
         }
@@ -917,7 +1106,7 @@ async function runSnapshotRepair(opts, deps = {}) {
       if (items.length) {
         const { calls } = await collector.fillPricesAlpacaBatch(items, {
           onTicker: async (ticker, _written, err) => {
-            if (err) { errors++; console.warn(`[repair] ${ticker}: ${String(err.message || err).slice(0, 150)}`); }
+            if (err) { errors++; erroredTickers.add(ticker); console.warn(`[repair] ${ticker}: ${String(err.message || err).slice(0, 150)}`); }
           },
         });
         totalCalls += calls;
@@ -948,9 +1137,11 @@ async function runSnapshotRepair(opts, deps = {}) {
         console.log(
           `[repair] flushed ${res.flushed} rows (dates ${batch[0]}..${batch[batch.length - 1]}) | master total ${res.total_after} | ` +
             `${Math.min(i + opts.batchDates, plan.dates.length)}/${plan.dates.length} dates | ${errors} err | ${totalCalls} calls | ` +
-            `rss=${Math.round(process.memoryUsage().rss / 1048576)}MB | ${Math.round((now() - t0) / 1000)}s`
+            `basis_held ${guard.held.size} | rss=${Math.round(process.memoryUsage().rss / 1048576)}MB | ${Math.round((now() - t0) / 1000)}s`
         );
       }
+      for (const d of batch) attemptedDates.add(d);
+      if (i === 0) perTickerAttempted = true;
     }
   } finally {
     guard.restore();
@@ -961,13 +1152,27 @@ async function runSnapshotRepair(opts, deps = {}) {
   const stillFile = _keySet(readKeys({ from: opts.from, to: opts.to, layout: 'file' }).by_date);
   const leftKeys = {};
   const byDate = {};
+  const reasons = { basis_held: {}, no_bar: {}, unresolved: {} };
   let left = 0;
+  const reasonOf = (t, d) => {
+    const k = `${t}|${d}`;
+    if (guard.held.has(k)) return 'basis_held';
+    const cls = classifySnapshotTicker(t);
+    const attempted = cls === 'equity' ? attemptedDates.has(d)
+      : cls === 'crypto' ? perTickerAttempted
+        : cls === 'fmp' ? (perTickerAttempted && !opts.skipFmp) : false;
+    // no_bar only when the provider was really asked and answered without one.
+    return attempted && !erroredTickers.has(t) ? 'no_bar' : 'unresolved';
+  };
   for (const d of plan.dates) {
-    const l = sel.by_date[d].filter((t) => stillFile.has(`${t}|${d}`));
-    byDate[d] = { selected: sel.by_date[d].length, replaced: sel.by_date[d].length - l.length, left: l.length };
+    const l = hold.byDate[d].filter((t) => stillFile.has(`${t}|${d}`));
+    byDate[d] = { selected: hold.byDate[d].length, replaced: hold.byDate[d].length - l.length, left: l.length, split_held: splitHeldByDate[d] || 0 };
     if (l.length) { leftKeys[d] = l; left += l.length; }
+    for (const t of l) { const r = reasonOf(t, d); (reasons[r][d] = reasons[r][d] || []).push(t); }
   }
+  for (const d of allDates) if (!byDate[d]) byDate[d] = { selected: 0, replaced: 0, left: 0, split_held: splitHeldByDate[d] || 0 };
   const replaced = selected - left;
+  const count = (m) => Object.values(m).reduce((a, v) => a + v.length, 0);
   let hiveOnlyLeft = 0;
   const hiveOnly = {};
   if (hasHive) {
@@ -981,11 +1186,33 @@ async function runSnapshotRepair(opts, deps = {}) {
     }
   }
 
+  // ---- exceptions file: merge this run's verdicts ----
+  const stamp = new Date(now()).toISOString();
+  for (const k of selectedKeys) if (!stillFile.has(k)) delete exceptions.keys[k]; // replaced → no longer an exception
+  for (const h of hold.held) exceptions.keys[`${h.ticker}|${h.date}`] = { reason: 'split_held', ex_date: h.ex_date, ratio: h.ratio, recorded_at: stamp };
+  for (const [d, ts] of Object.entries(reasons.basis_held)) for (const t of ts) {
+    const g = guard.held.get(`${t}|${d}`);
+    exceptions.keys[`${t}|${d}`] = { reason: 'basis_held', rule: g.rule, stored_hlc: g.stored, fetched_hlc: g.fetched, recorded_at: stamp };
+  }
+  for (const [d, ts] of Object.entries(reasons.no_bar)) for (const t of ts) exceptions.keys[`${t}|${d}`] = { reason: 'no_bar', recorded_at: stamp };
+  (deps.saveExceptions || saveExceptions)(excFile, exceptions, now());
+
+  const basisHeld = [...guard.held.entries()].filter(([k]) => stillFile.has(k)).map(([k, g]) => {
+    const [t, d] = k.split('|');
+    return { ticker: t, date: d, rule: g.rule, stored_hlc: g.stored, fetched_hlc: g.fetched };
+  });
+  const basisByRule = {};
+  for (const b of basisHeld) basisByRule[b.rule] = (basisByRule[b.rule] || 0) + 1;
   const fmpLeft = Object.entries(leftKeys).reduce((a, [, ts]) => a + ts.filter((t) => classifySnapshotTicker(t) === 'fmp').length, 0);
   const report = {
-    finished_at: new Date(now()).toISOString(),
+    finished_at: stamp,
     window: { from: opts.from, to: opts.to },
-    selected, replaced, left,
+    found, selected, replaced, left,
+    split_held: hold.held,
+    basis_held: basisHeld,
+    basis_held_by_rule: basisByRule,
+    no_bar: reasons.no_bar,
+    unresolved: reasons.unresolved,
     by_date: byDate,
     left_keys: leftKeys,
     index_forex: {
@@ -994,24 +1221,30 @@ async function runSnapshotRepair(opts, deps = {}) {
     },
     crypto: { keys: plan.counts.crypto, tickers: Object.keys(plan.spans.crypto) },
     hive_only_left: hiveOnly,
+    exceptions_file: excFile,
     errors, provider_calls: totalCalls, flushes, dropped_out_of_set: guard.dropped(), stopped_on_deadline: stoppedOnDeadline,
   };
-  const stamp = new Date(now()).toISOString().replace(/[-:]/g, '').replace(/\..*/, 'Z');
-  const reportPath = opts.report || path.join(ROOT, 'logs', `snapshot_repair_${stamp}.json`);
+  const fileStamp = stamp.replace(/[-:]/g, '').replace(/\..*/, 'Z');
+  const reportPath = opts.report || path.join(ROOT, 'logs', `snapshot_repair_${fileStamp}.json`);
   (deps.writeReport || ((file, obj) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(obj, null, 1));
   }))(reportPath, report);
 
-  for (const d of plan.dates) console.log(`[repair]   ${d}  selected=${byDate[d].selected}  replaced=${byDate[d].replaced}  left=${byDate[d].left}`);
+  for (const d of allDates) console.log(`[repair]   ${d}  selected=${byDate[d].selected}  replaced=${byDate[d].replaced}  left=${byDate[d].left}  split_held=${byDate[d].split_held}`);
   console.log(
-    `[repair] DONE — selected=${selected} replaced=${replaced} left(no bar)=${left} | ${errors} errors | ${totalCalls} provider calls | ` +
-      `${flushes} flushes | dropped_out_of_set=${guard.dropped()} | report ${reportPath}`
+    `[repair] DONE — selected=${selected} replaced=${replaced} left=${left} (no_bar=${count(reasons.no_bar)} basis_held=${basisHeld.length} ` +
+      `${JSON.stringify(basisByRule)} unresolved=${count(reasons.unresolved)}) | split_held=${hold.held.length} | ${errors} errors | ` +
+      `${totalCalls} provider calls | ${flushes} flushes | dropped_out_of_set=${guard.dropped()} | report ${reportPath} | exceptions ${excFile}`
   );
   if (hiveOnlyLeft) console.error(`[repair] HIVE MISMATCH: ${hiveOnlyLeft} key(s) replaced in prices.parquet are still snapshot-sourced in the hive tree (see hive_only_left in the report).`);
   if (stoppedOnDeadline) console.log('[repair] stopped early on the deadline guard — re-run to continue (idempotent).');
 
-  return { dryRun: false, selected, replaced, left, errors, byDate, hiveOnlyLeft, totalCalls, flushes, stoppedOnDeadline, droppedOutOfSet: guard.dropped(), reportPath };
+  return {
+    dryRun: false, found, selected, replaced, left, errors, byDate, hiveOnlyLeft, totalCalls, flushes, stoppedOnDeadline,
+    droppedOutOfSet: guard.dropped(), reportPath, splitHeld: hold.held.length, basisHeld: basisHeld.length,
+    noBar: count(reasons.no_bar), unresolved: count(reasons.unresolved),
+  };
 }
 
 // ── CLI entry ─────────────────────────────────────────────────────────────
@@ -1081,6 +1314,14 @@ module.exports = {
   selectMissing,
   classifySnapshotTicker,
   planSnapshotRepair,
+  applySplitHold,
+  basisHoldReason,
+  BASIS_RULES,
+  inPriceWriteWindow,
+  repairStopAt,
+  exceptionsPath,
+  loadExceptions,
+  saveExceptions,
   readSnapshotKeys,
   wrapKeySetUpsert,
   runSnapshotRepair,

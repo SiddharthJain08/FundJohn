@@ -88,3 +88,36 @@ def test_cli_json(tmp_path):
     out = json.loads(r.stdout)
     assert out['by_date'] == {'2026-12-08': ['AAA', 'BTC-USD']}
     assert out['total_rows'] == 6 and out['peak_rss_kb'] > 0
+
+
+def test_with_ohlc_returns_the_stored_snapshot_values(tmp_path):
+    rows = [dict(r, high=r['close'] + 1, low=r['close'] - 0.5) for r in ROWS]
+    _single(tmp_path, rows)
+    out = sb.snapshot_keys('2026-12-08', None, master_dir=tmp_path, with_ohlc=True)
+    assert out['ohlc'] == {'2026-12-08': {'AAA': [2.1, 0.6000000000000001, 1.1],
+                                           'BTC-USD': [10.0, 8.5, 9.0]}}
+    assert 'ohlc' not in sb.snapshot_keys(master_dir=tmp_path)
+
+
+def test_split_events_is_the_union_of_corporate_actions_and_the_pending_file(tmp_path):
+    master = tmp_path / 'data' / 'master'
+    master.mkdir(parents=True)
+    pd.DataFrame([
+        {'symbol': 'SNDK', 'action_type': 'forward_split', 'ex_date': '2026-11-20', 'new_rate': 8.0, 'old_rate': 1.0},
+        {'symbol': 'BRK.B', 'action_type': 'reverse_split', 'ex_date': '2026-08-03', 'new_rate': 1.0, 'old_rate': 10.0},
+        {'symbol': 'CBSH', 'action_type': 'stock_dividend', 'ex_date': '2026-12-01', 'new_rate': None, 'old_rate': None},
+        {'symbol': 'AAPL', 'action_type': 'cash_dividend', 'ex_date': '2026-11-05', 'new_rate': None, 'old_rate': None},
+        {'symbol': 'OLD', 'action_type': 'forward_split', 'ex_date': '2025-01-05', 'new_rate': 2.0, 'old_rate': 1.0},
+    ]).to_parquet(master / 'corporate_actions.parquet', index=False)
+    (tmp_path / 'data' / '.pending_split_rebackfills.txt').write_text(
+        '2026-11-20 SNDK ex=2026-11-20 ratio=8-for-1\n'
+        '2026-07-03 UVIX ex=2026-07-01 ratio=1-for-20 (REVERSE)\n'
+        'garbage line\n')
+    ev = sb.split_events(master_dir=master, date_from='2026-06-09')
+    assert ev == {
+        'SNDK': [{'ex_date': '2026-11-20', 'ratio': '8-for-1', 'source': 'corporate_actions'}],
+        'BRK-B': [{'ex_date': '2026-08-03', 'ratio': '1-for-10', 'source': 'corporate_actions'}],
+        'CBSH': [{'ex_date': '2026-12-01', 'ratio': 'stock_dividend', 'source': 'corporate_actions'}],
+        'UVIX': [{'ex_date': '2026-07-01', 'ratio': '1-for-20 (REVERSE)', 'source': 'pending_rebackfill'}],
+    }
+    assert sb.split_events(master_dir=tmp_path / 'nope') == {}

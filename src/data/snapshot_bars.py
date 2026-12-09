@@ -20,7 +20,7 @@ single file, else from the single file (row-group pruned on `date`).
 CLI (JSON on stdout):
   python3 src/data/snapshot_bars.py [--from YYYY-MM-DD] [--to YYYY-MM-DD]
                                     [--master-dir DIR] [--source NAME]
-                                    [--layout auto|file|hive]
+                                    [--layout auto|file|hive] [--with-ohlc] [--with-splits]
 """
 from __future__ import annotations
 
@@ -96,12 +96,16 @@ def pick_files(master_dir: Path, date_from: str | None, date_to: str | None,
 
 def snapshot_keys(date_from: str | None = None, date_to: str | None = None, *,
                   master_dir: Path | str | None = None,
-                  source: str = SNAPSHOT_SOURCE, layout: str = 'auto') -> dict:
+                  source: str = SNAPSHOT_SOURCE, layout: str = 'auto',
+                  with_ohlc: bool = False) -> dict:
     """-> {'by_date': {date: [tickers…]}, 'rows': n, 'layout': 'hive'|'file'|'none'}.
-    Dates are inclusive ISO strings; None leaves that side open."""
+    Dates are inclusive ISO strings; None leaves that side open. `with_ohlc`
+    adds 'ohlc': {date: {ticker: [high, low, close]}} — the STORED snapshot
+    values the repair tool compares a fetched bar against before replacing."""
     root = Path(master_dir) if master_dir is not None else _DEFAULT_MASTER
     files, layout = pick_files(root, date_from, date_to, layout)
     by_date: dict[str, list[str]] = {}
+    ohlc: dict[str, dict] = {}
     rows = 0
     if files:
         flt = pc.field('source') == source
@@ -112,7 +116,8 @@ def snapshot_keys(date_from: str | None = None, date_to: str | None = None, *,
         # Explicit file list, no partitioning: the hive parts carry `date` as a
         # real column, the `year=` directory key is not needed.
         dataset = ds.dataset([str(f) for f in files], format='parquet')
-        scanner = dataset.scanner(columns=['ticker', 'date'], filter=flt,
+        cols = ['ticker', 'date'] + (['high', 'low', 'close'] if with_ohlc else [])
+        scanner = dataset.scanner(columns=cols, filter=flt,
                                   batch_size=65_536, use_threads=False)
         for batch in scanner.to_batches():
             if batch.num_rows == 0:
@@ -121,12 +126,80 @@ def snapshot_keys(date_from: str | None = None, date_to: str | None = None, *,
             dates = batch.column(1).to_pylist()
             for t, d in zip(tickers, dates):
                 by_date.setdefault(str(d)[:10], []).append(t)
+            if with_ohlc:
+                hs, ls, cs = (batch.column(i).to_pylist() for i in (2, 3, 4))
+                for t, d, h, l, c in zip(tickers, dates, hs, ls, cs):
+                    ohlc.setdefault(str(d)[:10], {})[t] = [_num(h), _num(l), _num(c)]
             rows += batch.num_rows
-    return {
+    out = {
         'by_date': {d: sorted(set(v)) for d, v in sorted(by_date.items())},
         'rows': rows,
         'layout': layout,
     }
+    if with_ohlc:
+        out['ohlc'] = ohlc
+    return out
+
+
+def _num(x):
+    """JSON-safe float: None for null / NaN / inf."""
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float('inf'), float('-inf')) else None
+
+
+_SPLIT_TYPES = ('forward_split', 'reverse_split', 'stock_dividend')
+_PENDING_RE = None
+
+
+def split_events(*, master_dir: Path | str | None = None, date_from: str | None = None,
+                 pending_path: Path | str | None = None) -> dict:
+    """-> {ticker: [{'ex_date', 'ratio', 'source'}…]} for every forward / reverse
+    split and stock dividend with ex_date >= date_from, as the UNION of
+    corporate_actions.parquet and data/.pending_split_rebackfills.txt (the split
+    watcher's queue). Tickers are in universe form (BRK.B -> BRK-B).
+
+    Why the repair and the self-heal need it (docs/reference/
+    sp7-adjustment-convention.md §4): bars are stored split-adjusted AS OF THE
+    DAY THEY WERE FETCHED. A bar fetched today for a date before a later split's
+    ex-date comes back on the post-split basis while its stored neighbours are
+    still on the old one, until the audited supersede re-backfill restates the
+    whole history. So a key with key_date < ex_date <= today must not be
+    re-fetched piecemeal."""
+    import re
+    root = Path(master_dir) if master_dir is not None else _DEFAULT_MASTER
+    out: dict[str, list[dict]] = {}
+    seen: set = set()
+
+    def _add(ticker, ex_date, ratio, source):
+        t = str(ticker).strip().upper().replace('.', '-')
+        ex = str(ex_date)[:10]
+        if not t or len(ex) != 10 or (date_from and ex < date_from) or (t, ex) in seen:
+            return
+        seen.add((t, ex))
+        out.setdefault(t, []).append({'ex_date': ex, 'ratio': ratio, 'source': source})
+
+    ca = root / 'corporate_actions.parquet'
+    if ca.exists():
+        tab = pq.read_table(ca, columns=['symbol', 'action_type', 'ex_date', 'new_rate', 'old_rate'])
+        for r in tab.to_pylist():
+            if r['action_type'] not in _SPLIT_TYPES:
+                continue
+            n, o = _num(r.get('new_rate')), _num(r.get('old_rate'))
+            ratio = f'{n:g}-for-{o:g}' if n and o else r['action_type']
+            _add(r['symbol'], r['ex_date'], ratio, 'corporate_actions')
+    pend = Path(pending_path) if pending_path is not None else root.parent / '.pending_split_rebackfills.txt'
+    if pend.exists():
+        rx = re.compile(r'^\S+\s+(\S+)\s+ex=(\d{4}-\d{2}-\d{2})\s+ratio=(.+?)\s*$')
+        for line in pend.read_text(errors='replace').splitlines():
+            m = rx.match(line.strip())
+            if m:
+                _add(m.group(1), m.group(2), m.group(3), 'pending_rebackfill')
+    for v in out.values():
+        v.sort(key=lambda e: e['ex_date'])
+    return out
 
 
 def main(argv=None) -> int:
@@ -136,9 +209,15 @@ def main(argv=None) -> int:
     ap.add_argument('--master-dir', default=None)
     ap.add_argument('--source', default=SNAPSHOT_SOURCE)
     ap.add_argument('--layout', choices=['auto', 'file', 'hive'], default='auto')
+    ap.add_argument('--with-ohlc', action='store_true')
+    ap.add_argument('--with-splits', action='store_true')
     a = ap.parse_args(argv)
     out = snapshot_keys(a.date_from, a.date_to, master_dir=a.master_dir, source=a.source,
-                        layout=a.layout)
+                        layout=a.layout, with_ohlc=a.with_ohlc)
+    if a.with_splits:
+        dates = list(out['by_date'])
+        out['splits'] = split_events(master_dir=a.master_dir,
+                                     date_from=min(dates) if dates else a.date_from)
     root = Path(a.master_dir) if a.master_dir else _DEFAULT_MASTER
     single = root / 'prices.parquet'
     out['total_rows'] = pq.read_metadata(single).num_rows if single.exists() else None
